@@ -201,6 +201,13 @@ const char* PortVersion() { return PEGGLE2_VERSION; }
 void CheckForUpdates(HWND owner, bool interactive)
 {
     Settings& s = GetSettings();
+    // Started by RecompLauncher: it installs and updates the game, so never update ourselves.
+    if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0)
+    {
+        Log("[update] RecompLauncher keeps this game up to date: own update check off");
+        if (interactive) MessageBoxA(owner, "RecompLauncher keeps Peggle 2 recompiled up to date.", "Peggle 2 - updates", MB_ICONINFORMATION);
+        return;
+    }
     if (!interactive && s.updateMode == "off") return;
     Release rel;
     std::string error;

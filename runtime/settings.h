@@ -61,6 +61,7 @@ extern const int kKeyControlCount;
 Settings& GetSettings();
 std::filesystem::path SettingsPath();
 std::filesystem::path PortDir();           // folder of the executable
+int PrepareInstall(const std::filesystem::path& input);   // --prepare (RecompLauncher), install.cpp
 void LoadPortSettings();
 bool SavePortSettings();
 void ResetPortSettings();
