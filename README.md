@@ -359,3 +359,15 @@ GPU data through the `0xC0000000` alias. Built with placeholder reservations
    resolves that the CPU reads back. Play further into the game to find shaders and draw types not seen yet.
 2. **Instruction tests (optional):** the added opcodes were reviewed by hand; running Xenia's PPC
    tests through XenonTests would need a PowerPC assembler (binutils or an LLVM build with the PowerPC target).
+
+## License and credits
+
+Peggle 2 recompiled is licensed under the GNU General Public License v3.0 (see `LICENSE`). No game files
+are included: players provide their own copy, and everything made from it is made on their computer.
+
+The PS4 Magical Masters content support follows and reuses the work of
+[peggle2-nx](https://github.com/ChanseyIsTheBest/peggle2-nx) and its
+[installer](https://github.com/ChanseyIsTheBest/peggle2-nx-installer) by ChanseyIsTheBest (GPL-3.0):
+`tools/ps4_dlc/ps4pfs.py` is a Python port of the installer's PS4 package reader (`lib/ps4pkg.js`).
+"Peggle" is a trademark of PopCap Games / Electronic Arts; this project is not affiliated with them.
+
