@@ -738,6 +738,26 @@ int main(int argc, char** argv)
         freopen_s(&f, "CONOUT$", "w", stdout);
         freopen_s(&f, "CONOUT$", "w", stderr);
     }
+    // RecompLauncher's setup step (no window): --prepare [--game=<package or folder>], see install.cpp.
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--prepare") == 0)
+        {
+            std::filesystem::path game;
+            for (int j = 1; j < argc; j++)
+            {
+                if (strncmp(argv[j], "--game=", 7) == 0) game = std::filesystem::u8path(argv[j] + 7);
+                else if (strcmp(argv[j], "--game") == 0 && j + 1 < argc) game = std::filesystem::u8path(argv[++j]);
+            }
+            return PrepareInstall(game);
+        }
+    // Under RecompLauncher, keep the log, logs\ and crash reports in the game's folder whichever
+    // folder it was started from (the hidden title-art run keeps its own folder).
+    if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0 && !getenv("PEGGLE2_CAPTURE_TITLE"))
+    {
+        wchar_t self[MAX_PATH];
+        GetModuleFileNameW(nullptr, self, MAX_PATH);
+        SetCurrentDirectoryW(std::filesystem::path(self).parent_path().wstring().c_str());
+    }
     // 1 ms timer resolution for the whole run: the GPU thread's idle wait, the audio tick and
     // the guest's own Sleep()s otherwise last a 15.6 ms timer tick, which made frames late.
     timeBeginPeriod(1);

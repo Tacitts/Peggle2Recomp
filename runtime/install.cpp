@@ -227,6 +227,99 @@ bool InstallGamePackage(HWND owner)
     return InstallGamePackageFrom(owner, file);
 }
 
+// RecompLauncher's setup step: `Peggle2.exe --prepare --game=<package or folder>`. No window and
+// no questions: installs the player's copy into game\ (the same extraction as the Install button,
+// or a copy of an extracted folder with Default.xex) and prints `progress <0..1> <text>` lines.
+// Without --game, or when game\ already holds the install from that same package, it reports
+// "Already installed". Exit code 0 when the game is installed, 1 when it failed (reason last).
+namespace
+{
+    void PrintProgress(double f, const char* text)
+    {
+        printf("progress %.3f %s\n", f, text);
+        fflush(stdout);
+    }
+
+    int FailPrepare(const std::string& why)
+    {
+        printf("%s\n", why.c_str());
+        fflush(stdout);
+        return 1;
+    }
+
+    std::string SourceStamp(const std::filesystem::path& p)
+    {
+        std::error_code ec;
+        auto size = std::filesystem::file_size(p, ec);
+        auto time = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+        return std::to_string(size) + " " + std::to_string(time);
+    }
+}
+
+int PrepareInstall(const std::filesystem::path& input)
+{
+    namespace fs = std::filesystem;
+    fs::path out = PortDir() / "game", marker = out / ".installed_from";
+    std::error_code ec;
+    bool installed = fs::exists(out / "Default.xex", ec);
+    if (input.empty())
+    {
+        if (installed) { PrintProgress(1, "Already installed"); return 0; }
+        return FailPrepare("No copy of Peggle 2 was given: pick your Xbox Live Arcade package and set up again.");
+    }
+    if (!fs::exists(input, ec)) return FailPrepare("Your copy was not found: " + input.string());
+    std::string stamp = fs::is_directory(input, ec) ? "folder " + fs::absolute(input, ec).string() : SourceStamp(input);
+    if (installed)
+    {
+        std::ifstream m(marker);
+        std::string have;
+        std::getline(m, have);
+        if (have == stamp) { PrintProgress(1, "Already installed"); return 0; }
+    }
+    fs::remove(marker, ec);   // written again only once this install has finished
+
+    if (fs::is_directory(input, ec))
+    {
+        // An extracted copy: copy its files into game\ (unless it is that folder already).
+        if (!fs::exists(input / "Default.xex", ec)) return FailPrepare("That folder has no Default.xex: pick your Peggle 2 package or its extracted folder.");
+        if (fs::equivalent(input, out, ec)) { PrintProgress(1, "Already installed"); return 0; }
+        uint64_t total = 0, done = 0;
+        for (auto& e : fs::recursive_directory_iterator(input, ec)) if (e.is_regular_file(ec)) total += e.file_size(ec);
+        PrintProgress(0, "Copying the game files");
+        auto last = GetTickCount64();
+        for (auto& e : fs::recursive_directory_iterator(input, ec))
+        {
+            fs::path dst = out / fs::relative(e.path(), input, ec);
+            if (e.is_directory(ec)) { fs::create_directories(dst, ec); continue; }
+            fs::create_directories(dst.parent_path(), ec);
+            if (!fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec))
+                return FailPrepare("Could not copy " + e.path().filename().string() + " into the game folder (" + ec.message() + ").");
+            done += e.file_size(ec);
+            if (GetTickCount64() - last > 500) { PrintProgress(double(done) / std::max<uint64_t>(total, 1), "Copying the game files"); last = GetTickCount64(); }
+        }
+    }
+    else
+    {
+        g_done = 0;
+        g_total = 1;
+        g_finished = false;
+        g_error.clear();
+        PrintProgress(0, "Installing the game from your package");
+        std::thread worker(Extract, input, out);
+        while (!g_finished)
+        {
+            Sleep(500);
+            PrintProgress(double(g_done.load()) / double(std::max<uint64_t>(g_total.load(), 1)), "Installing the game from your package");
+        }
+        worker.join();
+        if (!g_error.empty()) return FailPrepare(g_error);
+    }
+    if (!fs::exists(out / "Default.xex", ec)) return FailPrepare("The install did not produce Default.xex.");
+    std::ofstream(marker) << stamp << "\n";
+    PrintProgress(1, "Installed");
+    return 0;
+}
+
 // Extract a package file (chosen above, or dropped onto the launcher).
 bool InstallGamePackageFrom(HWND owner, const std::filesystem::path& file)
 {
