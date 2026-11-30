@@ -136,6 +136,7 @@ namespace
         uint32_t startBit = 0;
         uint32_t feedBit = 0;      // next packet to feed the decoder (internal)
         uint64_t skip = 0, sinceStart = 0;
+        uint64_t passSkip = 0;   // leading samples of this pass dropped by a subframe skip (see BeginAt)
         uint32_t checkMismatches = 0, checkedPackets = 0;
         bool loopLogged = false;
         // PEGGLE2_XMA_DUMP=1 (debugging): the output of a looping voice, as written to the title's
@@ -293,12 +294,19 @@ namespace
 
     // (Re)start position R: the decoder resumes at the first frame starting in R's packet, so
     // drop the frames between that and R.
-    void BeginAt(HostContext& h, uint32_t r)
+    // Output in the hardware's subframes: 256-byte blocks, 128 samples per channel.
+    constexpr uint32_t kSamplesPerSubframe = 128;
+
+    // (Re)start decoding at bit offset r. subframeSkip: leading subframes of the first frame the
+    // hardware leaves out (loop_subframe_skip after a loop jump, output_buffer_padding at a decode
+    // position the title set; as in xenia-canary's XmaContextNew).
+    void BeginAt(HostContext& h, uint32_t r, uint32_t subframeSkip = 0)
     {
         h.startBit = r;
         h.feedBit = r;
         h.sinceStart = 0;
-        h.skip = 0;
+        h.skip = uint64_t(subframeSkip) * kSamplesPerSubframe;
+        h.passSkip = h.skip;
         h.needBegin = false;
         uint32_t p = r / kPacketBits;
         if (p >= h.map.firstStart.size()) return;
@@ -416,7 +424,14 @@ namespace
             }
             uint32_t inPtr = current ? d[6] : d[5];
             if (h.map.ptr != inPtr || h.map.count != count) BuildFrameMap(h.map, inPtr, count);
-            if (h.needBegin) BeginAt(h, readOffset);
+            if (h.needBegin)
+            {
+                // A decode position the title set: skip output_buffer_padding (d1 bits 24-26)
+                // leading subframes, then clear the field, as the hardware does.
+                uint32_t padding = Bits(d[1], 24, 3);
+                BeginAt(h, readOffset, padding);
+                if (padding) { d[1] = SetBits(d[1], 24, 3, 0); changed = true; }
+            }
             uint32_t packet = h.feedBit / kPacketBits;
             if (packet >= count)
             {
@@ -460,17 +475,36 @@ namespace
             // sound engine at the main menu.
             uint32_t nextPacket = h.feedBit / kPacketBits;
             uint32_t next = nextPacket < count && h.map.firstStart[nextPacket] != ~0u ? h.map.firstStart[nextPacket] : h.feedBit;
-            // Hardware loop: loop count (d0 bits 12-19, 255 = forever), loop start/end (d3/d4).
-            // Frame-accurate: once the frames from startBit up to the loop end have been decoded,
-            // cut the output exactly there and continue at the loop start. (Playing past the loop
-            // end desynchronised the sound engine and crashed it at the main menu.)
+            // Hardware loop: loop count (d0 bits 12-19, 255 = forever), loop start/end (d3/d4) and
+            // their subframes (d1: loop_subframe_end bits 12-13, loop_subframe_skip bits 17-19).
+            // loop_end is the bit offset where the loop's last frame starts: that frame is decoded
+            // and only its first loop_subframe_end + 1 subframes are output; the pass then
+            // continues at loop_start, leaving out loop_subframe_skip subframes of its first
+            // frame (xenia-canary's XmaContextNew). Sample-accurate: once the frames up to there
+            // have been decoded, the output is cut exactly. (Playing past the loop end
+            // desynchronised the sound engine and crashed it at the main menu.)
             uint32_t loops = Bits(d[0], 12, 8), loopStart = Bits(d[3], 0, 26), loopEnd = Bits(d[4], 0, 26);
+            uint32_t loopSubframeEnd = Bits(d[1], 12, 2), loopSubframeSkip = Bits(d[1], 17, 3);
             if (loops && loopEnd > loopStart && h.startBit < loopEnd)
             {
                 uint64_t target = 0;
                 uint32_t lastPacket = 0;
+                bool endFrameFound = false;
                 for (auto& [fs, fe] : h.map.frames)
-                    if (fs >= h.startBit && fe <= loopEnd) { target += kSamplesPerFrame; lastPacket = std::max(lastPacket, (fe - 1) / kPacketBits); }
+                {
+                    if (fs < h.startBit || fs > loopEnd) continue;
+                    lastPacket = std::max(lastPacket, (fe - 1) / kPacketBits);
+                    if (fs < loopEnd) target += kSamplesPerFrame;
+                    else { target += uint64_t(loopSubframeEnd + 1) * kSamplesPerSubframe; endFrameFound = true; }
+                }
+                if (!endFrameFound)   // no frame starts at loop_end: up to the frames ending there
+                {
+                    target = 0;
+                    lastPacket = 0;
+                    for (auto& [fs, fe] : h.map.frames)
+                        if (fs >= h.startBit && fe <= loopEnd) { target += kSamplesPerFrame; lastPacket = std::max(lastPacket, (fe - 1) / kPacketBits); }
+                }
+                target = target > h.passSkip ? target - h.passSkip : 0;   // the pass's skipped leading subframes
                 // The decoder holds back the last samples it decoded: once the packet with the
                 // loop's last frame is in, drain it so the whole loop has come out.
                 if (target && h.sinceStart < target && packet >= lastPacket)
@@ -504,7 +538,7 @@ namespace
                     if (loops != 255) d[0] = SetBits(d[0], 12, 8, loops - 1);
                     DumpEvent(h, "loop jump: pass samples / excess trimmed", target, excess);
                     avcodec_flush_buffers(h.codec);   // bitstream discontinuity; queued output is kept
-                    BeginAt(h, loopStart);
+                    BeginAt(h, loopStart, loopSubframeSkip);
                     next = loopStart;
                     static int loggedJumps = 0;
                     if (loggedJumps++ < 20)
@@ -558,6 +592,13 @@ namespace
         Store32(addr, c0);
         Store32(addr + 8, c2);
         Store32(addr + 16, c4);
+        // output_buffer_padding (d1 bits 24-26) consumed at a decode position: clear it, unless
+        // the title has written the field meanwhile.
+        if (Bits(d[1], 24, 3) != Bits(o[1], 24, 3))
+        {
+            uint32_t c1 = Load32(addr + 4);
+            if (Bits(c1, 24, 3) == Bits(o[1], 24, 3)) Store32(addr + 4, SetBits(c1, 24, 3, Bits(d[1], 24, 3)));
+        }
         finishIfDone();
     }
 #endif
