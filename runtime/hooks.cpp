@@ -3,7 +3,7 @@
 // Every recompiled function sub_X is a weak alias of __imp__sub_X. Defining a strong sub_X
 // here replaces it everywhere; calling __imp__sub_X runs the original code.
 //
-// Debugging recipe (see README "Debugging aids"):
+// Debugging recipe (see docs/DEVELOPMENT.md "Debugging aids"):
 //   TRACE_FUNC(addr, "label")      log arguments and return value of a guest function
 //   WatchGuestWrite(addr)          hardware write watchpoint (logs value + guest call chain)
 //   LogGuestBacktrace()            guest call chain from inside a hook
