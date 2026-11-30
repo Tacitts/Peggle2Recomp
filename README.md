@@ -56,14 +56,33 @@ original game works, not a bug.
 See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for build steps, how the port works and debugging
 tools.
 
-## License and credits
+## Credits
+
+- **[Tacitts](https://github.com/Tacitts):** project lead, testing and releases
+- **Claude (Anthropic):** co-developer of the runtime, renderer, audio and launcher
+- **PopCap Games:** made Peggle 2
+
+Built on the work of:
+
+- **[XenonRecomp](https://github.com/hedge-dev/XenonRecomp)** and
+  **[XenosRecomp](https://github.com/hedge-dev/XenosRecomp)** by hedge-dev: the recompilers
+  that turn the game's PowerPC code and shaders into C++ and HLSL
+- **[Xenia](https://github.com/xenia-project/xenia)** and
+  **[xenia-canary](https://github.com/xenia-canary/xenia-canary)**: the Xbox 360 emulator whose
+  research documents the console's kernel, GPU and audio hardware
+- **[peggle2-nx](https://github.com/ChanseyIsTheBest/peggle2-nx)** and
+  **[peggle2-nx-installer](https://github.com/ChanseyIsTheBest/peggle2-nx-installer)** by
+  ChanseyIsTheBest: the PS4 package reader is a Python port of the installer's
+- **[FFmpeg](https://ffmpeg.org):** decodes the game's XMA music and sound
+- **[zlib](https://zlib.net):** faster loading
+- **[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)** by
+  Microsoft: compiles the game's shaders at runtime (included in releases)
+
+And everyone who has tested the port and reported issues.
+
+## License
 
 Licensed under the GNU General Public License v3.0 (see [LICENSE](LICENSE)).
-
-Built with [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) and
-[XenosRecomp](https://github.com/hedge-dev/XenosRecomp). PS4 package reading is based on
-[peggle2-nx-installer](https://github.com/ChanseyIsTheBest/peggle2-nx-installer) by
-ChanseyIsTheBest (GPL-3.0). Releases include Microsoft's DirectX Shader Compiler.
 
 Peggle is a trademark of PopCap Games / Electronic Arts. This project isn't affiliated with or
 endorsed by them.
