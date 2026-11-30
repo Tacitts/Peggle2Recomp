@@ -18,6 +18,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 #define TRACE_FUNC(addr, label)                                                              \
     PPC_FUNC_IMPL(__imp__sub_##addr);                                                         \
@@ -208,3 +211,62 @@ PPC_FUNC(sub_825EEB90)
     if (len && dst != src) memmove(GuestPtr(dst), GuestPtr(src), len);
     // r3 (the return value) is already the destination.
 }
+
+// ---- PEGGLE2_XMA_DUMP: the sound engine's named commands (debugging) ----------------------------
+// Wwise turns event, state and switch names into IDs (AK::SoundEngine::GetIDFromString: 0x82521538
+// for char names, lowercased, 0x825213F8 for wide names; both hash with FNV-1 at 0x825213B0). With
+// the XMA dump on, every name and its ID is logged with a millisecond time (steady_clock, the
+// same clock as the [xmadump] lines), to line the game's sound commands up with the music voices.
+static bool SoundNamesLogged()
+{
+    static const bool on = getenv("PEGGLE2_XMA_DUMP") != nullptr;
+    return on;
+}
+PPC_FUNC_IMPL(__imp__sub_82521538);
+PPC_FUNC(sub_82521538)
+{
+    uint32_t name = ctx.r3.u32;
+    __imp__sub_82521538(ctx, base);
+    if (SoundNamesLogged() && name)
+        Log("[sndname] t=%llu \"%.120s\" -> %08X", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), (const char*)GuestPtr(name), ctx.r3.u32);
+}
+PPC_FUNC_IMPL(__imp__sub_825213F8);
+PPC_FUNC(sub_825213F8)
+{
+    uint32_t name = ctx.r3.u32;
+    __imp__sub_825213F8(ctx, base);
+    if (SoundNamesLogged() && name)
+    {
+        char buf[128];
+        size_t n = 0;
+        for (; n + 1 < sizeof(buf); n++)   // big-endian UTF-16, shown as ASCII
+        {
+            uint16_t c = Load16(name + uint32_t(n) * 2);
+            if (!c) break;
+            buf[n] = c < 128 ? char(c) : '?';
+        }
+        buf[n] = 0;
+        Log("[sndname] t=%llu L\"%s\" -> %08X", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), buf, ctx.r3.u32);
+    }
+}
+
+// Sound-engine parameters (RTPCs) set by name, with their values: AK::SoundEngine::SetRTPCValue(const char*,
+// float, ...) at 0x82521710 and the variant at 0x82524190 (both hash the name, value in f1). Logged with
+// PEGGLE2_XMA_DUMP when a parameter's value changes (the game sets several every frame).
+static void LogRtpc(uint32_t namePtr, double value, const char* which)
+{
+    if (!SoundNamesLogged() || !namePtr) return;
+    static std::mutex lock;
+    static std::unordered_map<std::string, double> last;
+    std::string name((const char*)GuestPtr(namePtr));
+    std::lock_guard<std::mutex> g(lock);
+    auto it = last.find(name);
+    if (it != last.end() && it->second == value) return;
+    last[name] = value;
+    Log("[sndrtpc] t=%llu %s \"%s\" = %g", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count(), which, name.c_str(), value);
+}
+PPC_FUNC_IMPL(__imp__sub_82521710);
+PPC_FUNC(sub_82521710) { LogRtpc(ctx.r3.u32, ctx.f1.f64, "set"); __imp__sub_82521710(ctx, base); }
+PPC_FUNC_IMPL(__imp__sub_82524190);
+PPC_FUNC(sub_82524190) { LogRtpc(ctx.r3.u32, ctx.f1.f64, "set2"); __imp__sub_82524190(ctx, base); }
