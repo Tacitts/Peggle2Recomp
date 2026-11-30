@@ -16,7 +16,9 @@
 //   d9: output read offset:5
 #include "runtime.h"
 
+#include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <cmath>
 #include <mutex>
 #include <unordered_map>
@@ -136,6 +138,20 @@ namespace
         uint64_t skip = 0, sinceStart = 0;
         uint32_t checkMismatches = 0, checkedPackets = 0;
         bool loopLogged = false;
+        // PEGGLE2_XMA_DUMP=1 (debugging): the output of a looping voice, as written to the title's
+        // ring, goes to xmadump/<context>_<n>_<rate>_<channels>.pcm (16-bit little-endian), and
+        // its loop jumps, seeks and restarts are logged at their sample position in that file.
+        FILE* dump = nullptr;
+        uint64_t dumped = 0;     // samples (per channel) written to the dump
+        uint32_t dumpAddr = 0;
+        // With PEGGLE2_XMA_DUMP: every voice start is logged ([xmavoice]), with its peak when it
+        // finishes; packets FFmpeg rejects are counted; a voice that decodes to pure silence has
+        // its compressed input saved once (xmadump/raw_<context>_<n>.xma).
+        float voicePeak = 0;
+        uint64_t voicePackets = 0;
+        uint32_t sendErrors = 0;
+        int lastSendError = 0;
+        bool rawSaved = false;
         ~HostContext()
         {
             av_frame_free(&frame);
@@ -191,7 +207,9 @@ namespace
             h.packetData.resize(kPacketBytes + AV_INPUT_BUFFER_PADDING_SIZE, 0);
             h.packet->data = h.packetData.data();
             h.packet->size = int(kPacketBytes);
-            if (avcodec_send_packet(h.codec, h.packet) < 0) return;
+            int err = avcodec_send_packet(h.codec, h.packet);
+            if (err < 0) { h.sendErrors++; h.lastSendError = err; return; }
+            h.voicePackets++;
         }
         else if (avcodec_send_packet(h.codec, nullptr) < 0) return;   // drain
         while (avcodec_receive_frame(h.codec, h.frame) == 0)
@@ -211,6 +229,7 @@ namespace
                     static const bool testTone = getenv("PEGGLE2_XMA_TEST") != nullptr;   // debugging: square wave
                     if (testTone) v = ((i / 64) & 1) ? 0.5f : -0.5f;
                     h.peak = std::max(h.peak, std::fabs(v));
+                    h.voicePeak = std::max(h.voicePeak, std::fabs(v));
                     int s = int(std::clamp(v, -1.0f, 1.0f) * 32767.0f);
                     h.pending.push_back(uint8_t(uint16_t(s) >> 8));
                     h.pending.push_back(uint8_t(s));
@@ -238,8 +257,35 @@ namespace
 
     // Start a sound over: the title re-armed the context (reset the output ring, moved the read
     // position, or gave new input after the previous sound ran out).
+    void DumpEvent(HostContext& h, const char* what, uint64_t a = 0, uint64_t b = 0)
+    {
+        // Every looping voice's events (also before its first block reaches the dump file).
+        static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
+        if (dumpOn && (h.dump || h.lastLoop[0]))
+            Log("[xmadump] t=%llu %08X at sample %llu (+%zu pending): %s %llu %llu", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), h.dumpAddr,
+                (unsigned long long)h.dumped, h.pending.size() / (2 * std::max<uint32_t>(h.channels, 1)), what,
+                (unsigned long long)a, (unsigned long long)b);
+    }
+
+    // A voice (re)starts on this context: log it (PEGGLE2_XMA_DUMP) and reset its per-voice counters.
+    void VoiceStart(HostContext& h, uint32_t addr, const uint32_t* d, const char* why)
+    {
+        static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
+        if (dumpOn)
+            Log("[xmavoice] t=%llu %08X start (%s): %u Hz %u ch, input %u+%u packets, loop count %u %u..%u, previous voice peak %.3f, %llu packets, %u rejected (last error %d)",
+                (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                addr, why, h.rate, h.channels, Bits(d[0], 0, 12), Bits(d[1], 0, 12), Bits(d[0], 12, 8), Bits(d[3], 0, 26), Bits(d[4], 0, 26),
+                h.voicePeak, (unsigned long long)h.voicePackets, h.sendErrors, h.lastSendError);
+        h.voicePeak = 0;
+        h.voicePackets = 0;
+        h.sendErrors = 0;
+        h.lastSendError = 0;
+        h.rawSaved = false;
+    }
+
     void Restart(HostContext& h)
     {
+        DumpEvent(h, "restart (pending output dropped)");
         avcodec_flush_buffers(h.codec);
         h.pending.clear();
         h.needBegin = true;
@@ -276,6 +322,7 @@ namespace
         {
             if (!OpenDecoder(h, rate, channels)) return;
             h.reopens++;
+            VoiceStart(h, addr, d, "decoder opened");
             h.needBegin = true;
             h.expectedReadOffset = 0xFFFFFFFF;
             h.lastWrite = 0xFFFFFFFF;
@@ -292,8 +339,9 @@ namespace
             h.loggedBadOffset = true;
         }
         if (h.lastWrite != 0xFFFFFFFF && write != h.lastWrite) { Restart(h); h.restarts++; }   // ring reset by the title
-        if (h.ended && Bits(d[0], current ? 21 : 20, 1)) { Restart(h); h.ended = false; }      // new input after the end
+        if (h.ended && Bits(d[0], current ? 21 : 20, 1)) { VoiceStart(h, addr, d, "new input after the end"); Restart(h); h.ended = false; }      // new input after the end
         h.lastLoop[0] = Bits(d[0], 12, 8);
+        h.dumpAddr = addr;
         h.lastLoop[1] = Bits(d[3], 0, 26);
         h.lastLoop[2] = Bits(d[4], 0, 26);
         bool changed = false;
@@ -316,6 +364,26 @@ namespace
                     break;
                 }
                 memcpy(GuestPtr(0xA0000000u | (outPtr + write * kBlockBytes)), h.pending.data(), kBlockBytes);
+                static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
+                if (dumpOn && !h.dump && h.lastLoop[0])
+                {
+                    static std::atomic<int> serial{ 0 };
+                    std::filesystem::create_directories("xmadump");
+                    char name[96];
+                    snprintf(name, sizeof(name), "xmadump/%08X_%03d_%u_%u.pcm", addr, serial++, h.rate, h.channels);
+                    h.dump = fopen(name, "wb");
+                    h.dumpAddr = addr;
+                    h.dumped = 0;
+                    if (h.dump) Log("[xmadump] t=%llu %08X -> %s (loop %u..%u, count %u)", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), addr, name, h.lastLoop[1], h.lastLoop[2], h.lastLoop[0]);
+                }
+                if (h.dump)
+                {
+                    uint8_t le[kBlockBytes];
+                    for (uint32_t i = 0; i < kBlockBytes; i += 2) { le[i] = h.pending[i + 1]; le[i + 1] = h.pending[i]; }
+                    fwrite(le, 1, kBlockBytes, h.dump);
+                    fflush(h.dump);
+                    h.dumped += kBlockBytes / (2 * h.channels);
+                }
                 h.pending.erase(h.pending.begin(), h.pending.begin() + kBlockBytes);
                 write = (write + 1) % blocks;
                 freeBlocks--;
@@ -343,6 +411,7 @@ namespace
             if (h.expectedReadOffset != 0xFFFFFFFF && readOffset != h.expectedReadOffset)
             {
                 h.seeks++;
+                DumpEvent(h, "seek: title moved the read offset from/to", h.expectedReadOffset, readOffset);
                 Restart(h);       // the title moved the read position
             }
             uint32_t inPtr = current ? d[6] : d[5];
@@ -359,6 +428,7 @@ namespace
                 d[2] = SetBits(d[2], 0, 26, 32);
                 h.expectedReadOffset = 32;
                 h.switches++;
+                DumpEvent(h, "input buffer switch to", current);
                 h.startBit = 0;
                 h.feedBit = 32;
                 h.sinceStart = 0;
@@ -367,6 +437,23 @@ namespace
             }
             DecodePacket(h, GuestPtr(0xA0000000u | (inPtr + packet * kPacketBytes)), packet);
             h.feedBit = (packet + 1) * kPacketBits + 32;
+            {   // a voice decoding to pure silence: keep its compressed input once, to tell real silence from a decoder failure
+                static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
+                if (dumpOn && !h.rawSaved && h.voicePackets >= 8 && h.voicePeak == 0.0f)
+                {
+                    h.rawSaved = true;
+                    static std::atomic<int> rawSerial{ 0 };
+                    std::filesystem::create_directories("xmadump");
+                    char name[96];
+                    snprintf(name, sizeof(name), "xmadump/raw_%08X_%03d.xma", addr, rawSerial++);
+                    const uint8_t* src = GuestPtr(0xA0000000u | inPtr);
+                    size_t bytes = size_t(count) * kPacketBytes, nonzero = 0;
+                    for (size_t i = 0; i < bytes; i++) nonzero += src[i] != 0;
+                    if (FILE* f = fopen(name, "wb")) { fwrite(src, 1, bytes, f); fclose(f); }
+                    Log("[xmavoice] %08X decodes to silence after %llu packets (%u rejected, last error %d): %zu of %zu input bytes non-zero, saved to %s; context %08X %08X %08X %08X %08X",
+                        addr, (unsigned long long)h.voicePackets, h.sendErrors, h.lastSendError, nonzero, bytes, name, d[0], d[1], d[2], d[3], d[4]);
+                }
+            }
             // Read offset as the hardware reports it: the next frame to be decoded, i.e. the first
             // frame starting in the next packet to feed (frame-accurate, ahead of the output, like
             // Xenia). Reporting the output's position instead (behind the input) crashed the
@@ -415,6 +502,7 @@ namespace
                         h.pending.clear();
                     }
                     if (loops != 255) d[0] = SetBits(d[0], 12, 8, loops - 1);
+                    DumpEvent(h, "loop jump: pass samples / excess trimmed", target, excess);
                     avcodec_flush_buffers(h.codec);   // bitstream discontinuity; queued output is kept
                     BeginAt(h, loopStart);
                     next = loopStart;
@@ -446,6 +534,11 @@ namespace
             if (Bits(c0, 27, 5) != Bits(c9, 0, 5)) return;                          // the title is still reading
             Store32(addr + 4, SetBits(c1, 31, 1, 0));
             h.finished++;
+            static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
+            if (dumpOn)
+                Log("[xmavoice] t=%llu %08X finished: peak %.3f, %llu packets, %u rejected (last error %d)",
+                    (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                    addr, h.voicePeak, (unsigned long long)h.voicePackets, h.sendErrors, h.lastSendError);
         };
         if (!changed) { finishIfDone(); return; }
 
