@@ -4,7 +4,7 @@ State at this commit, for whoever continues:
 
 - **Regenerate the guest code after pulling.** The XenonRecomp patch changed (fall-through fix),
   so re-apply `patches/xenonrecomp-peggle2-opcodes.patch` to a fresh XenonRecomp checkout,
-  rebuild it, and run the regeneration steps in the README (`gen_config.py`, `XenonRecomp.exe`,
+  rebuild it, and run the regeneration steps in docs/DEVELOPMENT.md (`gen_config.py`, `XenonRecomp.exe`,
   then rebuild `lib`). Expect 316 functions to end with "fall through into the next function".
 - **Soak results (this machine, `tools/soak.ps1`).** With the fall-through fix: XMA audio off,
   0 crashes in 17 runs (3 smoke, 10 x 60 s menu, 4 x 120 s level with `PEGGLE2_AUTOPRESS=A`).
@@ -96,7 +96,7 @@ State at this commit, for whoever continues:
   monitor / size, render resolution + FXAA + anisotropic filtering, letterbox/stretch + VSync,
   60 fps, F2/F3 overlay, trial, language, controller remap, keyboard rebinding, deadzone /
   invert / vibration, achievements + pop-ups, install from package, updater, crash dumps and
-  folder buttons). See the README's "Launcher and settings". Modules: `settings.cpp`,
+  folder buttons). See "Launcher and settings" in docs/DEVELOPMENT.md. Modules: `settings.cpp`,
   `launcher.cpp` (Win32), `install.cpp` (STFS, ported from tools/stfs_extract.py),
   `achievements.cpp` (XDBF from Default.xex: 28 achievements; awards arrive as XGI app 0xFB
   message 0x000B0008 in xmsg.cpp), `updater.cpp` (WinHTTP, GitHub releases, tar.exe), the
