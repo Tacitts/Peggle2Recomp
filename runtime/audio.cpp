@@ -29,12 +29,17 @@ namespace
     std::deque<float> g_out;                     // interleaved stereo, waiting for the device
     constexpr size_t kMaxQueued = kRate / 5 * 2; // 200 ms: beyond this, drop the oldest samples
     std::atomic<float> g_peak{ 0 };
+    // Diagnostics for the 10 s log line: each client's per-channel peak, and output samples clipped.
+    float g_clientPeak[4][6] = {};
+    uint64_t g_clipped = 0, g_samplesOut = 0;
+    std::atomic<uint64_t> g_underrunFrames{ 0 }, g_droppedFrames{ 0 }, g_underrunEvents{ 0 };
+    std::atomic<bool> g_wasapiRunning{ false };   // pacing by the device only once it plays
 
     void PushStereo(const float* lr, size_t frames)
     {
         std::lock_guard<std::mutex> g(g_outLock);
         g_out.insert(g_out.end(), lr, lr + frames * 2);
-        while (g_out.size() > kMaxQueued) g_out.pop_front();
+        while (g_out.size() > kMaxQueued) { g_out.pop_front(); g_out.pop_front(); g_droppedFrames++; }
     }
 
     void WasapiThread()
@@ -69,6 +74,7 @@ namespace
             return;
         }
         Log("[audio] WASAPI output started (48 kHz stereo, %u-frame buffer)", bufferFrames);
+        g_wasapiRunning = true;
         for (;;)
         {
             WaitForSingleObject(ev, 100);
@@ -87,6 +93,7 @@ namespace
                 g_out.erase(g_out.begin(), g_out.begin() + have * 2);
             }
             for (size_t i = have * 2; i < size_t(free) * 2; i++) out[i] = 0.0f;   // underrun: silence
+            if (have < free && padding < bufferFrames / 2) { g_underrunFrames += free - have; g_underrunEvents++; }
             render->ReleaseBuffer(free, 0);
         }
     }
@@ -119,8 +126,17 @@ namespace
                 float fl = c[0 * kFrameSamples + i], fr = c[1 * kFrameSamples + i], fc = c[2 * kFrameSamples + i];
                 float bl = c[4 * kFrameSamples + i], br = c[5 * kFrameSamples + i];
                 float l = fl + 0.7071f * (fc + bl), r = fr + 0.7071f * (fc + br);
-                lr[i * 2] = std::clamp(l, -1.0f, 1.0f);
-                lr[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+                g_clipped += (std::fabs(l) > 1.0f) + (std::fabs(r) > 1.0f);
+                g_samplesOut += 2;
+                // Limiter instead of hard clipping: the title mixes 5.1 (centre up to 0.8, rears
+                // up to ~0.35) and the downmix can pass full scale on loud moments. Gain drops at
+                // once to keep the peak at 0.98 and recovers over ~100 ms; below that, untouched.
+                static float gain = 1.0f;
+                float need = std::max(std::fabs(l), std::fabs(r)) * gain;
+                if (need > 0.98f) gain *= 0.98f / need;
+                else gain = std::min(1.0f, gain + (1.0f - gain) * 0.0002f);
+                lr[i * 2] = std::clamp(l * gain, -1.0f, 1.0f);
+                lr[i * 2 + 1] = std::clamp(r * gain, -1.0f, 1.0f);
                 peak = std::max({ peak, std::fabs(l), std::fabs(r) });
             }
             std::fill(std::begin(g_mix), std::end(g_mix), 0.0f);
@@ -168,6 +184,20 @@ namespace
                 nextPeakLog += std::chrono::seconds(10);
                 Log("[audio] peak level over the last 10 s: %.3f, XMA packets decoded: %llu", g_peak.exchange(0.0f),
                     (unsigned long long)XmaPacketsDecoded());
+                {
+                    std::lock_guard<std::mutex> g(g_mixLock);
+                    Log("[audio] output: %llu underruns (%llu frames of silence inserted), %llu frames dropped (queue over 200 ms), %zu frames queued",
+                        (unsigned long long)g_underrunEvents.exchange(0), (unsigned long long)g_underrunFrames.exchange(0),
+                        (unsigned long long)g_droppedFrames.exchange(0), [] { std::lock_guard<std::mutex> q(g_outLock); return g_out.size() / 2; }());
+                    Log("[audio] clipped %llu of %llu output samples; per client, channel peaks FL FR C LFE BL BR: "
+                        "0: %.2f %.2f %.2f %.2f %.2f %.2f | 1: %.2f %.2f %.2f %.2f %.2f %.2f | 2: %.2f %.2f %.2f %.2f %.2f %.2f",
+                        (unsigned long long)g_clipped, (unsigned long long)g_samplesOut,
+                        g_clientPeak[0][0], g_clientPeak[0][1], g_clientPeak[0][2], g_clientPeak[0][3], g_clientPeak[0][4], g_clientPeak[0][5],
+                        g_clientPeak[1][0], g_clientPeak[1][1], g_clientPeak[1][2], g_clientPeak[1][3], g_clientPeak[1][4], g_clientPeak[1][5],
+                        g_clientPeak[2][0], g_clientPeak[2][1], g_clientPeak[2][2], g_clientPeak[2][3], g_clientPeak[2][4], g_clientPeak[2][5]);
+                    memset(g_clientPeak, 0, sizeof(g_clientPeak));
+                    g_clipped = g_samplesOut = 0;
+                }
                 LogXmaContexts();
             }
             // Log on crossing thresholds (several clients advance the counter per tick).
@@ -180,8 +210,20 @@ namespace
                 Log("[audio] %llu frames requested, %llu submitted (%zu clients)", (unsigned long long)n,
                     (unsigned long long)g_framesSubmitted.load(), clients.size());
             }
+            // Paced by the sound card, as the console's driver is paced by its output: the timer
+            // gives the 5.33 ms rhythm, and the queue for the device decides whether a frame is
+            // due. Our timer and the device's 48 kHz clock differ slightly; without this the
+            // queue crept up (9 to 64 ms over 90 s) toward its 200 ms cap, where audio is dropped.
             auto now = std::chrono::steady_clock::now();
-            if (next > now) std::this_thread::sleep_until(next);
+            size_t queued;
+            { std::lock_guard<std::mutex> q(g_outLock); queued = g_out.size() / 2; }
+            constexpr size_t kTargetQueued = kRate * 50 / 1000;   // ~50 ms waiting for the device (absorbs loading hitches)
+            if (g_wasapiRunning && queued > kTargetQueued)   // ahead of the device: skip a tick's time
+            {
+                std::this_thread::sleep_for(kFramePeriod);
+                next = std::chrono::steady_clock::now();
+            }
+            else if (next > now) std::this_thread::sleep_until(next);
             else if (now - next > std::chrono::milliseconds(100)) next = now;   // fell behind: resync
         }
     }
@@ -226,7 +268,12 @@ IMPORT(XAudioSubmitRenderDriverFrame)
             uint32_t bits = Load32(p + i * 4);
             float f;
             memcpy(&f, &bits, 4);
-            if (std::isfinite(f)) g_mix[i] += f;
+            if (std::isfinite(f))
+            {
+                g_mix[i] += f;
+                uint32_t client = ctx.r3.u32 & 0xFFFF;
+                if (client < 4) g_clientPeak[client][i / kFrameSamples] = std::max(g_clientPeak[client][i / kFrameSamples], std::fabs(f));
+            }
         }
         g_mixHasData = true;
     }
