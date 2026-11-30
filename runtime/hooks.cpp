@@ -270,3 +270,17 @@ PPC_FUNC_IMPL(__imp__sub_82521710);
 PPC_FUNC(sub_82521710) { LogRtpc(ctx.r3.u32, ctx.f1.f64, "set"); __imp__sub_82521710(ctx, base); }
 PPC_FUNC_IMPL(__imp__sub_82524190);
 PPC_FUNC(sub_82524190) { LogRtpc(ctx.r3.u32, ctx.f1.f64, "set2"); __imp__sub_82524190(ctx, base); }
+
+// ---- XMA hardware sync point ----------------------------------------------------------------------
+// The sound engine's XMA code (callers at 0x82570A18-0x82571D24) waits at 0x8260BC70 until the
+// hardware has moved past a context (it polls CurrentContextIndex, register 0x606, against its
+// list) before changing that context. Our register window is plain memory, so the poll matched at
+// once (33,200 calls in 90 s, 0.3 ms in all) even while a decoder tick was working on the context.
+// The decoder works on every context under XmaDecoderLock: waiting for that lock is the same sync
+// point (uncontended almost always).
+PPC_FUNC_IMPL(__imp__sub_8260BC70);
+PPC_FUNC(sub_8260BC70)
+{
+    { std::lock_guard<std::mutex> sync(XmaDecoderLock()); }
+    __imp__sub_8260BC70(ctx, base);
+}
