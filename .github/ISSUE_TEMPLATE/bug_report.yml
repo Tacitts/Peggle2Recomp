@@ -52,7 +52,7 @@ body:
     id: files
     attributes:
       label: Log and crash files
-      description: Drag peggle2_runtime.log here. For a crash, also drag in a zip of the crash-<time>.txt and .dmp files from the crashes folder.
+      description: Drag peggle2_runtime.log here. For a crash, also drag in a zip of the crash .txt and .dmp files from the crashes folder.
     validations:
       required: true
   - type: input
