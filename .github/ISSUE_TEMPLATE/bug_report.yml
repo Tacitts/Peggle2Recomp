@@ -1,0 +1,63 @@
+name: Bug report
+description: Something is wrong in the game (graphics, sound, controls, crash, launcher...)
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! The log files are the most useful part of a report, so please attach them below.
+
+        - **Log:** `peggle2_runtime.log` next to `Peggle2.exe` (older runs are in the `logs` folder). Attach it for every problem, including sound problems.
+        - **Crashes:** the `crashes` folder next to `Peggle2.exe` holds `crash-<time>.txt` and a `.dmp` minidump. GitHub won't take `.dmp` files directly, so right-click the files → *Compress to ZIP file* and attach the zip.
+
+        To attach, drag the files into the box below or click it and paste.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Shown on the launcher's About page (for example v0.2.1).
+      placeholder: v0.2.1
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem?
+      options:
+        - Crash or freeze
+        - Sound / music
+        - Graphics
+        - Controls / input
+        - Launcher or updater
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw or heard, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: Which mode, stage or menu, and what you did. "Happens every time on level 2-3 when..." helps a lot.
+      placeholder: |
+        1. Adventure, stage 2
+        2. Down to 2 balls with one orange peg left
+        3. ...
+  - type: textarea
+    id: files
+    attributes:
+      label: Log and crash files
+      description: Drag peggle2_runtime.log here. For a crash, also drag in a zip of the crash-<time>.txt and .dmp files from the crashes folder.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: PC
+      description: Windows version, graphics card, and audio output if it's a sound problem (speakers, headset, Bluetooth...).
+      placeholder: Windows 11, RTX 3060, USB headset
