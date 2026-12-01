@@ -67,9 +67,6 @@ Built on the work of:
 - **[Xenia](https://github.com/xenia-project/xenia)** and
   **[xenia-canary](https://github.com/xenia-canary/xenia-canary)**: the Xbox 360 emulator whose
   research documents the console's kernel, GPU and audio hardware
-- **[peggle2-nx](https://github.com/ChanseyIsTheBest/peggle2-nx)** and
-  **[peggle2-nx-installer](https://github.com/ChanseyIsTheBest/peggle2-nx-installer)** by
-  ChanseyIsTheBest: the PS4 package reader is a Python port of the installer's
 - **[FFmpeg](https://ffmpeg.org):** decodes the game's XMA music and sound
 - **[zlib](https://zlib.net):** faster loading
 - **[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)** by
