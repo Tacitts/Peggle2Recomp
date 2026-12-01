@@ -40,10 +40,7 @@ the performance overlay.
 - Some gradient banding above 720p
 - Xbox Live features (leaderboards, online play) don't work
 - A full playthrough hasn't been confirmed yet, so later levels may have problems
-
-With one orange peg left, the music switches to the game's quiet "tense" mode. That's how the
-original game works, not a bug.
-
+- 
 ## Reporting problems
 
 [Open an issue](https://github.com/Tacitts/Peggle2Recomp/issues/new/choose) and attach:
