@@ -21,17 +21,28 @@ constexpr uint32_t kSocketError = 0xFFFFFFFF;
 
 namespace
 {
+    constexpr int kVdpProtocol = 254;
+    constexpr uint16_t kRakNetStartupPort = 1000;
+
+    struct GuestSocket
+    {
+        SOCKET host = INVALID_SOCKET;
+        bool isIpv4Vdp = false;
+    };
+
     std::mutex g_lock;
-    std::unordered_map<uint32_t, SOCKET> g_sockets;   // guest socket id -> host socket
+    std::unordered_map<uint32_t, GuestSocket> g_sockets;
     uint32_t g_nextSocket = 0x100;
     thread_local int t_lastError = 0;
 
-    SOCKET HostSocket(uint32_t s)
+    GuestSocket LookupSocket(uint32_t s)
     {
         std::lock_guard<std::mutex> g(g_lock);
         auto it = g_sockets.find(s);
-        return it == g_sockets.end() ? INVALID_SOCKET : it->second;
+        return it == g_sockets.end() ? GuestSocket{} : it->second;
     }
+
+    SOCKET HostSocket(uint32_t s) { return LookupSocket(s).host; }
 
     void ToHost(uint32_t guest, sockaddr_in& out)
     {
@@ -102,7 +113,7 @@ IMPORT(NetDll_socket)
 {
     EnsureWinsock();
     int af = int(ctx.r4.u32), type = int(ctx.r5.u32), proto = int(ctx.r6.u32);
-    int hostProto = proto == 254 ? IPPROTO_UDP : proto;
+    int hostProto = proto == kVdpProtocol ? IPPROTO_UDP : proto;
     SOCKET h = ::socket(af, type, hostProto);
     if (h == INVALID_SOCKET)
     {
@@ -113,7 +124,7 @@ IMPORT(NetDll_socket)
     std::lock_guard<std::mutex> g(g_lock);
     uint32_t id = g_nextSocket;
     g_nextSocket += 4;
-    g_sockets[id] = h;
+    g_sockets.emplace(id, GuestSocket{h, af == AF_INET && type == SOCK_DGRAM && proto == kVdpProtocol});
     Log("[net] socket(af %u, type %u, proto %u) -> 0x%X", ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, id);
     ctx.r3.u64 = id;
 }
@@ -126,7 +137,7 @@ IMPORT(NetDll_closesocket)
         std::lock_guard<std::mutex> g(g_lock);
         auto it = g_sockets.find(ctx.r4.u32);
         if (it == g_sockets.end()) { ctx.r3.u64 = kSocketError; return; }
-        h = it->second;
+        h = it->second.host;
         g_sockets.erase(it);
     }
     ctx.r3.u64 = ::closesocket(h) == 0 ? 0 : Fail();
@@ -135,12 +146,38 @@ IMPORT(NetDll_closesocket)
 // int bind(caller, s, sockaddr*, namelen)
 IMPORT(NetDll_bind)
 {
-    SOCKET h = HostSocket(ctx.r4.u32);
+    const uint32_t id = ctx.r4.u32;
+    const GuestSocket socket = LookupSocket(id);
     sockaddr_in a;
     ToHost(ctx.r5.u32, a);
-    int r = ::bind(h, (sockaddr*)&a, sizeof(a));
-    Log("[net] bind(0x%X, port %u) -> %s", ctx.r4.u32, ntohs(a.sin_port), r == 0 ? "ok" : "failed");
-    ctx.r3.u64 = r == 0 ? 0 : Fail();
+    const unsigned port = ntohs(a.sin_port);
+    if (::bind(socket.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+    {
+        Log("[net] bind(0x%X, port %u) -> ok", id, port);
+        ctx.r3.u64 = 0;
+        return;
+    }
+
+    int error = WSAGetLastError();
+    Log("[net] bind(0x%X, port %u) failed: host error %d", id, port, error);
+
+    // Offline RakNet can use any local port. A refused fixed port makes the title tear down
+    // its app object during startup and then use the freed object.
+    if (socket.isIpv4Vdp && a.sin_family == AF_INET && port == kRakNetStartupPort &&
+        (error == WSAEADDRINUSE || error == WSAEACCES))
+    {
+        a.sin_port = 0;
+        if (::bind(socket.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+        {
+            Log("[net] bind(0x%X) -> using a dynamically assigned port", id);
+            ctx.r3.u64 = 0;
+            return;
+        }
+        error = WSAGetLastError();
+        Log("[net] bind(0x%X, dynamic port) failed: host error %d", id, error);
+    }
+    t_lastError = error;
+    ctx.r3.u64 = kSocketError;
 }
 
 // int getsockname(caller, s, sockaddr* out, int* namelen)
