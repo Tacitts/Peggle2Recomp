@@ -402,15 +402,17 @@ namespace
             uint32_t validBit = current ? 21 : 20;
             if (!Bits(d[0], validBit, 1))
             {
+                // FFmpeg holds back decoded XMA samples until it sees the end of the stream.
+                // Drain once after both inputs are consumed, before padding the last block.
+                if (!h.ended && !Bits(d[0], 20, 2) && h.voicePackets)
+                    DecodePacket(h, nullptr, 0);
                 h.ended = true;   // starved or finished: the next valid input starts fresh
-                // Out of input with part of a block left: pad it with silence and write it, as the
-                // hardware flushes its last block. Otherwise a sound's final samples (less than a
-                // 256-byte block) were never written, the title never saw the voice drain, and
-                // finished voices were never freed (see finishIfDone below).
-                if (!h.pending.empty() && h.pending.size() < kBlockBytes)
+                // Write the drained samples as well as any partial final block. The title waits
+                // for the ring to empty before recycling the voice (see finishIfDone below).
+                if (!h.pending.empty())
                 {
-                    h.pending.resize(kBlockBytes, 0);
-                    continue;   // written at the top of the loop (a block is free)
+                    if (h.pending.size() < kBlockBytes) h.pending.resize(kBlockBytes, 0);
+                    continue;
                 }
                 break;
             }

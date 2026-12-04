@@ -787,6 +787,7 @@ int main(int argc, char** argv)
         return 1;
     }
     Log("[boot] game folder: %s", g_gameDir.string().c_str());
+    StartAudioOutput();   // open the endpoint while the game image is loading
 
     if (!ReserveGuestSpace())
     {

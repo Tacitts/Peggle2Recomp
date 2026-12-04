@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -26,6 +27,7 @@ namespace
 {
     constexpr uint32_t kRate = 48000, kFrameSamples = 256, kGuestChannels = 6;
     std::mutex g_outLock;
+    std::condition_variable g_outReady;
     std::deque<float> g_out;                     // interleaved stereo, waiting for the device
     constexpr size_t kMaxQueued = kRate / 5 * 2; // 200 ms: beyond this, drop the oldest samples
     std::atomic<float> g_peak{ 0 };
@@ -37,9 +39,31 @@ namespace
 
     void PushStereo(const float* lr, size_t frames)
     {
-        std::lock_guard<std::mutex> g(g_outLock);
-        g_out.insert(g_out.end(), lr, lr + frames * 2);
-        while (g_out.size() > kMaxQueued) { g_out.pop_front(); g_out.pop_front(); g_droppedFrames++; }
+        {
+            std::lock_guard<std::mutex> g(g_outLock);
+            g_out.insert(g_out.end(), lr, lr + frames * 2);
+            while (g_out.size() > kMaxQueued) { g_out.pop_front(); g_out.pop_front(); g_droppedFrames++; }
+        }
+        if (!g_wasapiRunning) g_outReady.notify_one();
+    }
+
+    HRESULT WriteOutput(IAudioRenderClient* render, UINT32 frames, UINT32& mixedFrames)
+    {
+        BYTE* data = nullptr;
+        const HRESULT result = render->GetBuffer(frames, &data);
+        if (FAILED(result)) return result;
+
+        auto* out = reinterpret_cast<float*>(data);
+        {
+            std::lock_guard<std::mutex> g(g_outLock);
+            mixedFrames = static_cast<UINT32>(std::min<size_t>(g_out.size() / 2, frames));
+            const auto end = g_out.begin() + mixedFrames * 2;
+            std::copy(g_out.begin(), end, out);
+            g_out.erase(g_out.begin(), end);
+        }
+        if (mixedFrames == 0) return render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
+        std::fill(out + mixedFrames * 2, out + frames * 2, 0.0f);
+        return render->ReleaseBuffer(frames, 0);
     }
 
     void WasapiThread()
@@ -67,34 +91,64 @@ namespace
                                       400000 /* 40 ms */, 0, &wf, nullptr)) ||
             FAILED(client->SetEventHandle(ev)) ||
             FAILED(client->GetBufferSize(&bufferFrames)) ||
-            FAILED(client->GetService(IID_PPV_ARGS(&render))) ||
-            FAILED(client->Start()))
+            FAILED(client->GetService(IID_PPV_ARGS(&render))))
         {
             Log("[audio] WASAPI output unavailable: sound is discarded");
             return;
         }
-        Log("[audio] WASAPI output started (48 kHz stereo, %u-frame buffer)", bufferFrames);
+        // Prime the endpoint with mixed frames before its clock starts. Leave some
+        // audio in the software queue to absorb scheduling delays during game startup.
+        REFERENCE_TIME devicePeriod = 0;
+        const UINT32 periodFrames = SUCCEEDED(client->GetDevicePeriod(&devicePeriod, nullptr))
+            ? UINT32((devicePeriod * kRate + 9'999'999) / 10'000'000) : kRate / 100;
+        const size_t reserve = std::max<UINT32>(periodFrames, kRate * 30 / 1000);
+        {
+            std::unique_lock<std::mutex> lock(g_outLock);
+            g_outReady.wait(lock, [] { return !g_out.empty(); });
+            const size_t target = std::min(kMaxQueued / 2, bufferFrames + reserve);
+            g_outReady.wait_for(lock, std::chrono::milliseconds(250), [target] { return g_out.size() / 2 >= target; });
+        }
+        UINT32 primedFrames = 0;
+        HRESULT result = WriteOutput(render, bufferFrames, primedFrames);
+        if (SUCCEEDED(result)) result = client->Start();
+        if (FAILED(result))
+        {
+            Log("[audio] WASAPI output failed to start (0x%08lX)", static_cast<unsigned long>(result));
+            render->Release();
+            client->Release();
+            dev->Release();
+            en->Release();
+            CloseHandle(ev);
+            CoUninitialize();
+            return;
+        }
+        Log("[audio] WASAPI output started (48 kHz stereo, %u-frame buffer, %u mixed frames preloaded)",
+            bufferFrames, primedFrames);
         g_wasapiRunning = true;
         for (;;)
         {
             WaitForSingleObject(ev, 100);
             UINT32 padding = 0;
             if (FAILED(client->GetCurrentPadding(&padding))) continue;
-            UINT32 free = bufferFrames - padding;
-            if (!free) continue;
-            BYTE* data = nullptr;
-            if (FAILED(render->GetBuffer(free, &data))) continue;
-            float* out = (float*)data;
-            size_t have;
+            if (padding >= bufferFrames) continue;
+            const UINT32 free = bufferFrames - padding;
+            UINT32 queued;
             {
-                std::lock_guard<std::mutex> g(g_outLock);
-                have = std::min<size_t>(g_out.size() / 2, free);
-                for (size_t i = 0; i < have * 2; i++) out[i] = g_out[i];
-                g_out.erase(g_out.begin(), g_out.begin() + have * 2);
+                std::lock_guard<std::mutex> lock(g_outLock);
+                queued = static_cast<UINT32>(g_out.size() / 2);
             }
-            for (size_t i = have * 2; i < size_t(free) * 2; i++) out[i] = 0.0f;   // underrun: silence
-            if (have < free && padding < bufferFrames / 2) { g_underrunFrames += free - have; g_underrunEvents++; }
-            render->ReleaseBuffer(free, 0);
+            // Fill with available audio. If the producer is late, insert only enough
+            // silence to cover the next engine period rather than the entire free space.
+            const UINT32 missing = periodFrames > padding ? periodFrames - padding : 0;
+            const UINT32 frames = std::min(free, std::max(queued, missing));
+            if (frames == 0) continue;
+            UINT32 mixedFrames = 0;
+            if (FAILED(WriteOutput(render, frames, mixedFrames))) continue;
+            if (mixedFrames < frames)
+            {
+                g_underrunFrames += frames - mixedFrames;
+                g_underrunEvents++;
+            }
         }
     }
 }
@@ -158,7 +212,6 @@ namespace
         PPCContext ctx{};
         InitGuestThread(ctx, 0x10000, 0xA0D10);   // runtime-owned "audio driver" thread
         Log("[audio] driver thread started (frame every %.2f ms)", kFramePeriod.count() / 1e6);
-        if (!getenv("PEGGLE2_CAPTURE_TITLE")) std::thread(WasapiThread).detach();   // art capture runs muted
         auto next = std::chrono::steady_clock::now();
         auto nextPeakLog = next + std::chrono::seconds(10);
         for (;;)
@@ -227,6 +280,11 @@ namespace
             else if (now - next > std::chrono::milliseconds(100)) next = now;   // fell behind: resync
         }
     }
+}
+
+void StartAudioOutput()
+{
+    if (!getenv("PEGGLE2_CAPTURE_TITLE")) std::thread(WasapiThread).detach();   // art capture runs muted
 }
 
 // XAudioRegisterRenderDriverClient(u32* callback /* {u32 fn, u32 arg} */, u32* driverOut)
