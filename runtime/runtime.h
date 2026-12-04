@@ -108,6 +108,7 @@ void XmaTick();                              // decode all live contexts (audio 
 std::mutex& XmaDecoderLock();
 std::vector<uint32_t> LiveXmaContexts();     // audio.cpp
 uint64_t XmaPacketsDecoded();
+void StartAudioOutput();
 
 // Save a shader container found at a guest address (gpu.cpp). Returns false if it isn't one.
 bool SaveShaderContainer(uint32_t addr, const char* source);
