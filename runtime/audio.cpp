@@ -11,8 +11,10 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -21,24 +23,57 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <wrl/client.h>
 
 // ---- Host output (WASAPI) ------------------------------------------------------------------------
 namespace
 {
     constexpr uint32_t kRate = 48000, kFrameSamples = 256, kGuestChannels = 6;
     std::mutex g_outLock;
-    std::condition_variable g_outReady;
+    std::condition_variable_any g_outReady;
     std::deque<float> g_out;                     // interleaved stereo, waiting for the device
     constexpr size_t kMaxQueued = kRate / 5 * 2; // 200 ms: beyond this, drop the oldest samples
+    constexpr size_t kStartupFrames = kRate / 10; // allow up to 100 ms of pre-roll during the first open
+    bool g_startupPending = false;              // guarded by g_outLock
     std::atomic<float> g_peak{ 0 };
     // Diagnostics for the 10 s log line: each client's per-channel peak, and output samples clipped.
     float g_clientPeak[4][6] = {};
     uint64_t g_clipped = 0, g_samplesOut = 0;
     std::atomic<uint64_t> g_underrunFrames{ 0 }, g_droppedFrames{ 0 }, g_underrunEvents{ 0 };
     std::atomic<bool> g_wasapiRunning{ false };   // pacing by the device only once it plays
+    std::jthread g_wasapiThread;
+
+    size_t QueuedFrames()
+    {
+        std::lock_guard<std::mutex> lock(g_outLock);
+        return g_out.size() / 2;
+    }
+
+    void EndStartupWait()
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_outLock);
+            if (!g_startupPending) return;
+            g_startupPending = false;
+        }
+        g_outReady.notify_all();
+    }
+
+    bool WaitForInitialOutput()
+    {
+        std::unique_lock<std::mutex> lock(g_outLock);
+        if (!g_startupPending || g_out.size() / 2 < kStartupFrames) return false;
+        // Pause the producer once at startup. If Windows has no working device, the game
+        // must still be able to advance while the endpoint thread tries to reconnect.
+        if (!g_outReady.wait_for(lock, std::chrono::milliseconds(750), [] { return !g_startupPending; }))
+            g_startupPending = false;
+        return true;
+    }
 
     void PushStereo(const float* lr, size_t frames)
     {
+        static const bool muted = getenv("PEGGLE2_CAPTURE_TITLE") != nullptr;
+        if (muted) return;
         {
             std::lock_guard<std::mutex> g(g_outLock);
             g_out.insert(g_out.end(), lr, lr + frames * 2);
@@ -47,7 +82,7 @@ namespace
         if (!g_wasapiRunning) g_outReady.notify_one();
     }
 
-    HRESULT WriteOutput(IAudioRenderClient* render, UINT32 frames, UINT32& mixedFrames)
+    HRESULT WriteOutput(IAudioRenderClient* render, UINT32 frames, UINT32& mixedFrames, bool muted)
     {
         BYTE* data = nullptr;
         const HRESULT result = render->GetBuffer(frames, &data);
@@ -58,23 +93,23 @@ namespace
             std::lock_guard<std::mutex> g(g_outLock);
             mixedFrames = static_cast<UINT32>(std::min<size_t>(g_out.size() / 2, frames));
             const auto end = g_out.begin() + mixedFrames * 2;
-            std::copy(g_out.begin(), end, out);
+            if (!muted) std::copy(g_out.begin(), end, out);
             g_out.erase(g_out.begin(), end);
         }
-        if (mixedFrames == 0) return render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
+        // Consume the mix at the device's normal rate during muted playtests.
+        if (muted || mixedFrames == 0) return render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
         std::fill(out + mixedFrames * 2, out + frames * 2, 0.0f);
         return render->ReleaseBuffer(frames, 0);
     }
 
-    void WasapiThread()
+    HRESULT PlayOnDefaultEndpoint(HANDLE ev, std::stop_token stop)
     {
-        NameHostThread("wasapi");
-        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        IMMDeviceEnumerator* en = nullptr;
-        IMMDevice* dev = nullptr;
-        IAudioClient* client = nullptr;
-        IAudioRenderClient* render = nullptr;
-        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool muted = getenv("PEGGLE2_TEST_MUTE") != nullptr;
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IMMDeviceEnumerator> en;
+        ComPtr<IMMDevice> dev;
+        ComPtr<IAudioClient> client;
+        ComPtr<IAudioRenderClient> render;
         WAVEFORMATEX wf{};
         wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
         wf.nChannels = 2;
@@ -83,19 +118,17 @@ namespace
         wf.nBlockAlign = 8;
         wf.nAvgBytesPerSec = kRate * 8;
         UINT32 bufferFrames = 0;
-        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en))) ||
-            FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) ||
-            FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client)) ||
-            FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+        HRESULT result;
+        if (FAILED(result = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.GetAddressOf()))) ||
+            FAILED(result = en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) ||
+            FAILED(result = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) ||
+            FAILED(result = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                       AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                       400000 /* 40 ms */, 0, &wf, nullptr)) ||
-            FAILED(client->SetEventHandle(ev)) ||
-            FAILED(client->GetBufferSize(&bufferFrames)) ||
-            FAILED(client->GetService(IID_PPV_ARGS(&render))))
-        {
-            Log("[audio] WASAPI output unavailable: sound is discarded");
-            return;
-        }
+            FAILED(result = client->SetEventHandle(ev)) ||
+            FAILED(result = client->GetBufferSize(&bufferFrames)) ||
+            FAILED(result = client->GetService(IID_PPV_ARGS(render.GetAddressOf()))))
+            return result;
         // Prime the endpoint with mixed frames before its clock starts. Leave some
         // audio in the software queue to absorb scheduling delays during game startup.
         REFERENCE_TIME devicePeriod = 0;
@@ -104,52 +137,86 @@ namespace
         const size_t reserve = std::max<UINT32>(periodFrames, kRate * 30 / 1000);
         {
             std::unique_lock<std::mutex> lock(g_outLock);
-            g_outReady.wait(lock, [] { return !g_out.empty(); });
+            if (!g_outReady.wait(lock, stop, [] { return !g_out.empty(); })) return S_OK;
             const size_t target = std::min(kMaxQueued / 2, bufferFrames + reserve);
-            g_outReady.wait_for(lock, std::chrono::milliseconds(250), [target] { return g_out.size() / 2 >= target; });
+            g_outReady.wait_for(lock, stop, std::chrono::milliseconds(250), [target] { return g_out.size() / 2 >= target; });
+            // Resume with recent audio after an outage instead of replaying the whole backlog.
+            if (!g_startupPending && g_out.size() / 2 > target + kFrameSamples)
+                g_out.erase(g_out.begin(), g_out.end() - target * 2);
         }
+        if (stop.stop_requested()) return S_OK;
+        // If the guest is still loading, prime with what's ready and cover only the
+        // first engine period with any extra silence, just like the regular refill.
+        const UINT32 primeFrames = std::min(bufferFrames, std::max(periodFrames, static_cast<UINT32>(QueuedFrames())));
         UINT32 primedFrames = 0;
-        HRESULT result = WriteOutput(render, bufferFrames, primedFrames);
+        result = WriteOutput(render.Get(), primeFrames, primedFrames, muted);
         if (SUCCEEDED(result)) result = client->Start();
-        if (FAILED(result))
-        {
-            Log("[audio] WASAPI output failed to start (0x%08lX)", static_cast<unsigned long>(result));
-            render->Release();
-            client->Release();
-            dev->Release();
-            en->Release();
-            CloseHandle(ev);
-            CoUninitialize();
-            return;
-        }
-        Log("[audio] WASAPI output started (48 kHz stereo, %u-frame buffer, %u mixed frames preloaded)",
-            bufferFrames, primedFrames);
+        if (FAILED(result)) return result;
         g_wasapiRunning = true;
-        for (;;)
+        EndStartupWait();
+        Log("[audio] WASAPI output started (48 kHz stereo, %u-frame buffer, %u mixed frames preloaded%s)",
+            bufferFrames, primedFrames, muted ? ", muted for playtest" : "");
+        while (!stop.stop_requested())
         {
-            WaitForSingleObject(ev, 100);
+            if (WaitForSingleObject(ev, 100) == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
             UINT32 padding = 0;
-            if (FAILED(client->GetCurrentPadding(&padding))) continue;
+            result = client->GetCurrentPadding(&padding);
+            if (FAILED(result)) return result;
             if (padding >= bufferFrames) continue;
             const UINT32 free = bufferFrames - padding;
-            UINT32 queued;
-            {
-                std::lock_guard<std::mutex> lock(g_outLock);
-                queued = static_cast<UINT32>(g_out.size() / 2);
-            }
+            const auto queued = static_cast<UINT32>(QueuedFrames());
             // Fill with available audio. If the producer is late, insert only enough
             // silence to cover the next engine period rather than the entire free space.
             const UINT32 missing = periodFrames > padding ? periodFrames - padding : 0;
             const UINT32 frames = std::min(free, std::max(queued, missing));
             if (frames == 0) continue;
             UINT32 mixedFrames = 0;
-            if (FAILED(WriteOutput(render, frames, mixedFrames))) continue;
+            result = WriteOutput(render.Get(), frames, mixedFrames, muted);
+            if (FAILED(result)) return result;
             if (mixedFrames < frames)
             {
                 g_underrunFrames += frames - mixedFrames;
                 g_underrunEvents++;
             }
         }
+        return client->Stop();
+    }
+
+    void WasapiThread(std::stop_token stop)
+    {
+        NameHostThread("wasapi");
+        HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(result))
+        {
+            EndStartupWait();
+            Log("[audio] WASAPI COM initialization failed (0x%08lX)", static_cast<unsigned long>(result));
+            return;
+        }
+        if (HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr))
+        {
+            HRESULT lastError = S_OK;
+            while (!stop.stop_requested())
+            {
+                ResetEvent(ev);
+                result = PlayOnDefaultEndpoint(ev, stop);
+                const bool wasRunning = g_wasapiRunning.exchange(false);
+                EndStartupWait();
+                if (stop.stop_requested()) break;
+                if (wasRunning || result != lastError)
+                    Log("[audio] WASAPI output unavailable (0x%08lX); retrying the default endpoint", static_cast<unsigned long>(result));
+                lastError = result;
+                std::unique_lock<std::mutex> lock(g_outLock);
+                g_outReady.wait_for(lock, stop, std::chrono::seconds(1), [] { return false; });
+            }
+            CloseHandle(ev);
+        }
+        else
+        {
+            const DWORD error = GetLastError();
+            EndStartupWait();
+            Log("[audio] WASAPI event creation failed (%lu)", error);
+        }
+        CoUninitialize();
     }
 }
 
@@ -159,7 +226,10 @@ namespace
     // the registered argument (not the argument itself).
     struct Client { uint32_t callback, arg, argCell; bool active; };
     std::mutex g_lock;
+    std::condition_variable g_callbackDone;
     std::vector<Client> g_clients;
+    std::optional<size_t> g_callbackClient;   // at most one callback runs on the driver thread
+    thread_local bool t_inRenderCallback = false;
     std::once_flag g_threadOnce;
     std::atomic<uint64_t> g_framesRequested{ 0 }, g_framesSubmitted{ 0 };
     // Sum of the frames the clients submitted during the current tick (planar, 6 x 256).
@@ -206,6 +276,37 @@ namespace
     void LogXmaContexts();
     std::vector<uint32_t> LiveXmaContexts();
 
+    size_t RenderClients(const PPCContext& ctx)
+    {
+        size_t clientCount;
+        {
+            std::lock_guard<std::mutex> lock(g_lock);
+            clientCount = g_clients.size();
+        }
+        for (size_t index = 0; index < clientCount; ++index)
+        {
+            Client client;
+            {
+                std::lock_guard<std::mutex> lock(g_lock);
+                if (!g_clients[index].active) continue;
+                client = g_clients[index];
+                g_callbackClient = index;
+            }
+            PPCContext call = ctx;
+            call.r3.u64 = client.argCell;
+            t_inRenderCallback = true;
+            CallGuest(call, client.callback);
+            t_inRenderCallback = false;
+            {
+                std::lock_guard<std::mutex> lock(g_lock);
+                g_callbackClient.reset();
+            }
+            g_callbackDone.notify_all();
+            g_framesRequested++;
+        }
+        return clientCount;
+    }
+
     void AudioThread()
     {
         NameHostThread("audio");
@@ -217,20 +318,8 @@ namespace
         for (;;)
         {
             next += kFramePeriod;
-            std::vector<Client> clients;
-            {
-                std::lock_guard<std::mutex> g(g_lock);
-                clients = g_clients;
-            }
             XmaTick();   // hardware XMA decoding, before the clients mix
-            for (auto& c : clients)
-            {
-                if (!c.active) continue;
-                PPCContext call = ctx;
-                call.r3.u64 = c.argCell;
-                CallGuest(call, c.callback);
-                g_framesRequested++;
-            }
+            const size_t clientCount = RenderClients(ctx);
             FlushTick();
             if (std::chrono::steady_clock::now() >= nextPeakLog)
             {
@@ -241,7 +330,7 @@ namespace
                     std::lock_guard<std::mutex> g(g_mixLock);
                     Log("[audio] output: %llu underruns (%llu frames of silence inserted), %llu frames dropped (queue over 200 ms), %zu frames queued",
                         (unsigned long long)g_underrunEvents.exchange(0), (unsigned long long)g_underrunFrames.exchange(0),
-                        (unsigned long long)g_droppedFrames.exchange(0), [] { std::lock_guard<std::mutex> q(g_outLock); return g_out.size() / 2; }());
+                        (unsigned long long)g_droppedFrames.exchange(0), QueuedFrames());
                     Log("[audio] clipped %llu of %llu output samples; per client, channel peaks FL FR C LFE BL BR: "
                         "0: %.2f %.2f %.2f %.2f %.2f %.2f | 1: %.2f %.2f %.2f %.2f %.2f %.2f | 2: %.2f %.2f %.2f %.2f %.2f %.2f",
                         (unsigned long long)g_clipped, (unsigned long long)g_samplesOut,
@@ -261,19 +350,21 @@ namespace
             {
                 lastBucket = bucket;
                 Log("[audio] %llu frames requested, %llu submitted (%zu clients)", (unsigned long long)n,
-                    (unsigned long long)g_framesSubmitted.load(), clients.size());
+                    (unsigned long long)g_framesSubmitted.load(), clientCount);
             }
             // Paced by the sound card, as the console's driver is paced by its output: the timer
             // gives the 5.33 ms rhythm, and the queue for the device decides whether a frame is
             // due. Our timer and the device's 48 kHz clock differ slightly; without this the
             // queue crept up (9 to 64 ms over 90 s) toward its 200 ms cap, where audio is dropped.
             auto now = std::chrono::steady_clock::now();
-            size_t queued;
-            { std::lock_guard<std::mutex> q(g_outLock); queued = g_out.size() / 2; }
             constexpr size_t kTargetQueued = kRate * 50 / 1000;   // ~50 ms waiting for the device (absorbs loading hitches)
-            if (g_wasapiRunning && queued > kTargetQueued)   // ahead of the device: skip a tick's time
+            if (WaitForInitialOutput()) next = std::chrono::steady_clock::now();
+            else if (g_wasapiRunning && QueuedFrames() > kTargetQueued)
             {
-                std::this_thread::sleep_for(kFramePeriod);
+                // Wait until the device catches up. Producing one frame after every sleep
+                // still lets the queue grow if the host timer runs faster than the device.
+                do { std::this_thread::sleep_for(kFramePeriod); }
+                while (g_wasapiRunning && QueuedFrames() > kTargetQueued);
                 next = std::chrono::steady_clock::now();
             }
             else if (next > now) std::this_thread::sleep_until(next);
@@ -284,7 +375,16 @@ namespace
 
 void StartAudioOutput()
 {
-    if (!getenv("PEGGLE2_CAPTURE_TITLE")) std::thread(WasapiThread).detach();   // art capture runs muted
+    if (getenv("PEGGLE2_CAPTURE_TITLE")) return;   // art capture runs muted
+    {
+        std::lock_guard<std::mutex> lock(g_outLock);
+        g_startupPending = true;
+    }
+    g_wasapiThread = std::jthread(WasapiThread);
+    std::atexit([] {
+        g_wasapiThread.request_stop();
+        g_wasapiThread.join();
+    });
 }
 
 // XAudioRegisterRenderDriverClient(u32* callback /* {u32 fn, u32 arg} */, u32* driverOut)
@@ -309,8 +409,15 @@ IMPORT(XAudioRegisterRenderDriverClient)
 IMPORT(XAudioUnregisterRenderDriverClient)
 {
     uint32_t index = ctx.r3.u32 & 0xFFFF;
-    std::lock_guard<std::mutex> g(g_lock);
-    if (index < g_clients.size()) g_clients[index].active = false;
+    std::unique_lock<std::mutex> lock(g_lock);
+    if (index < g_clients.size())
+    {
+        g_clients[index].active = false;
+        // The title can free callback state as soon as this returns. A callback that
+        // unregisters itself already owns its execution and must never wait on itself.
+        if (!t_inRenderCallback)
+            g_callbackDone.wait(lock, [index] { return g_callbackClient != index; });
+    }
     ctx.r3.u64 = 0;
 }
 
@@ -361,12 +468,16 @@ IMPORT(XAudioGetDuckerHoldTime) { if (ctx.r3.u32) Store32(ctx.r3.u32, 0); ctx.r3
 
 // ---- XMA ------------------------------------------------------------------------------------
 // XMACreateContext(u32* contextOut): a 64-byte hardware context the title fills in and the
-// XMA decoder consumes. No decoder yet: contexts are plain memory.
+// XMA decoder consumes.
 namespace
 {
+    constexpr uint32_t kXmaContextSize = 0x40;
+    constexpr uint32_t kXmaContextPage = 0x1000;
     std::mutex g_xmaLock;
     std::vector<uint32_t> g_xmaContexts;   // guest addresses of live contexts
-
+    std::vector<uint32_t> g_freeXmaContexts;
+    uint64_t g_xmaContextCreates = 0, g_xmaContextReleases = 0;
+    uint32_t g_xmaContextPages = 0, g_xmaContextFailures = 0;
 
     // Debugging aid: the live contexts' 10 dwords (Xenia's XMA_CONTEXT_DATA layout).
     void LogXmaContexts()
@@ -382,7 +493,9 @@ namespace
             Log("[xma] ctx %08X: %08X %08X %08X %08X %08X in0 %08X in1 %08X out %08X work %08X d9 %08X",
                 c, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
         }
-        Log("[xma] %zu live contexts", g_xmaContexts.size());
+        Log("[xma] %zu live contexts (%llu created, %llu released, %u context pages, %u allocation failures)",
+            g_xmaContexts.size(), static_cast<unsigned long long>(g_xmaContextCreates),
+            static_cast<unsigned long long>(g_xmaContextReleases), g_xmaContextPages, g_xmaContextFailures);
     }
 }
 
@@ -394,20 +507,43 @@ std::vector<uint32_t> LiveXmaContexts()
 
 IMPORT(XMACreateContext)
 {
-    uint32_t c = AllocPhysical(0x40, 0x40);
-    if (ctx.r3.u32) Store32(ctx.r3.u32, c);
-    if (c)
+    uint32_t c = 0;
     {
-        memset(GuestPtr(c), 0, 0x40);
         std::lock_guard<std::mutex> g(g_xmaLock);
-        g_xmaContexts.push_back(c);
+        if (g_freeXmaContexts.empty())
+        {
+            if (const uint32_t page = AllocPhysical(kXmaContextPage, kXmaContextPage))
+            {
+                ++g_xmaContextPages;
+                for (uint32_t offset = kXmaContextPage; offset != 0; offset -= kXmaContextSize)
+                    g_freeXmaContexts.push_back(page + offset - kXmaContextSize);
+            }
+        }
+        if (!g_freeXmaContexts.empty())
+        {
+            c = g_freeXmaContexts.back();
+            g_freeXmaContexts.pop_back();
+            memset(GuestPtr(c), 0, kXmaContextSize);
+            g_xmaContexts.push_back(c);
+            ++g_xmaContextCreates;
+        }
+        else ++g_xmaContextFailures;
     }
+    if (ctx.r3.u32) Store32(ctx.r3.u32, c);
     ctx.r3.u64 = c ? 0 : 0x8007000E;
 }
 IMPORT(XMAReleaseContext)
 {
     std::lock_guard<std::mutex> d(XmaDecoderLock());   // wait out a tick that may be writing to it
     std::lock_guard<std::mutex> g(g_xmaLock);
-    g_xmaContexts.erase(std::remove(g_xmaContexts.begin(), g_xmaContexts.end(), ctx.r3.u32), g_xmaContexts.end());
+    const uint32_t c = ctx.r3.u32;
+    if (auto it = std::find(g_xmaContexts.begin(), g_xmaContexts.end(), c); it != g_xmaContexts.end())
+    {
+        // The next voice can get this address before the next decoder tick.
+        ForgetXmaContext(c);
+        g_xmaContexts.erase(it);
+        g_freeXmaContexts.push_back(c);
+        ++g_xmaContextReleases;
+    }
     ctx.r3.u64 = 0;
 }

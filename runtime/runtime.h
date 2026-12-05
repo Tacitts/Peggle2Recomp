@@ -106,6 +106,7 @@ struct GuestTextureInfo
 // XMA decoder emulation (xma.cpp): decode the live contexts once per audio tick.
 void XmaTick();                              // decode all live contexts (audio driver thread)
 std::mutex& XmaDecoderLock();
+void ForgetXmaContext(uint32_t addr);        // caller holds XmaDecoderLock
 std::vector<uint32_t> LiveXmaContexts();     // audio.cpp
 uint64_t XmaPacketsDecoded();
 void StartAudioOutput();

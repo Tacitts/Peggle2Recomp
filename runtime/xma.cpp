@@ -155,6 +155,7 @@ namespace
         bool rawSaved = false;
         ~HostContext()
         {
+            if (dump) fclose(dump);
             av_frame_free(&frame);
             av_packet_free(&packet);
             avcodec_free_context(&codec);
@@ -308,11 +309,15 @@ namespace
         h.skip = uint64_t(subframeSkip) * kSamplesPerSubframe;
         h.passSkip = h.skip;
         h.needBegin = false;
+        h.codec->flags2 &= ~AV_CODEC_FLAG2_SKIP_MANUAL;
         uint32_t p = r / kPacketBits;
         if (p >= h.map.firstStart.size()) return;
         uint32_t first = h.map.firstStart[p];
         for (auto& [fs, fe] : h.map.frames)
             if (fs >= first && fs < r) h.skip += kSamplesPerFrame;
+        // Keep FFmpeg's 64 startup samples in the preroll that we discard ourselves.
+        // Otherwise the frame-based seek skips those samples a second time.
+        if (h.skip > h.passSkip) h.codec->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
     }
 
     void ProcessContext(uint32_t addr, HostContext& h)
@@ -323,6 +328,17 @@ namespace
         uint32_t blocks = Bits(d[0], 22, 5);
         uint32_t outPtr = d[7];
         if (!blocks || !outPtr) return;
+        uint32_t write = Bits(d[0], 27, 5), read = Bits(d[9], 0, 5);
+        // The title owns these offsets. Give it a chance to update them before using
+        // them in the block address or the free-space calculation.
+        if (write >= blocks || read >= blocks)
+        {
+            if (!h.loggedBadOffset)
+                Log("[xma] context 0x%08X: offsets out of range (write %u, read %u, ring %u blocks at phys 0x%08X)",
+                    addr, write, read, blocks, outPtr);
+            h.loggedBadOffset = true;
+            return;
+        }
         uint32_t rate = kSampleRates[Bits(d[1], 27, 2)], channels = Bits(d[1], 29, 1) ? 2 : 1;
         // The decoder keeps its state across input buffers (frames span packets and buffers);
         // it is only rebuilt when the format changes.
@@ -336,16 +352,6 @@ namespace
             h.lastWrite = 0xFFFFFFFF;
         }
         uint32_t current = Bits(d[4], 31, 1);
-        uint32_t write = Bits(d[0], 27, 5), read = Bits(d[9], 0, 5);
-        // Diagnostic (sound-engine heap corruption hunt): offsets outside the ring would make
-        // the block copy below write past the end of the output buffer.
-        if (write >= blocks || read >= blocks)
-        {
-            if (!h.loggedBadOffset)
-                Log("[xma] context 0x%08X: offsets out of range (write %u, read %u, ring %u blocks at phys 0x%08X)",
-                    addr, write, read, blocks, outPtr);
-            h.loggedBadOffset = true;
-        }
         if (h.lastWrite != 0xFFFFFFFF && write != h.lastWrite) { Restart(h); h.restarts++; }   // ring reset by the title
         if (h.ended && Bits(d[0], current ? 21 : 20, 1)) { VoiceStart(h, addr, d, "new input after the end"); Restart(h); h.ended = false; }      // new input after the end
         h.lastLoop[0] = Bits(d[0], 12, 8);
@@ -507,12 +513,24 @@ namespace
                         if (fs >= h.startBit && fe <= loopEnd) { target += kSamplesPerFrame; lastPacket = std::max(lastPacket, (fe - 1) / kPacketBits); }
                 }
                 target = target > h.passSkip ? target - h.passSkip : 0;   // the pass's skipped leading subframes
+                uint32_t nextPassSkip = loopSubframeSkip;
                 // The decoder holds back the last samples it decoded: once the packet with the
                 // loop's last frame is in, drain it so the whole loop has come out.
                 if (target && h.sinceStart < target && packet >= lastPacket)
                 {
                     DecodePacket(h, nullptr, packet);
-                    if (h.sinceStart < target)
+                    // When a loop spans the buffer's first and last frames, FFmpeg can
+                    // already account for the final subframe and the encoder padding.
+                    // Applying the hardware's repeat skip again chops off the start.
+                    const uint64_t skipSamples = uint64_t(loopSubframeSkip) * kSamplesPerSubframe;
+                    const bool fullBufferLoop = endFrameFound && h.startBit == loopStart &&
+                        loopStart == h.map.frames.front().first && loopEnd == h.map.frames.back().first && packet + 1 == count;
+                    if (fullBufferLoop && h.sinceStart && h.sinceStart + skipSamples == target)
+                    {
+                        target = h.sinceStart;
+                        nextPassSkip = 0;
+                    }
+                    else if (h.sinceStart < target)
                     {
                         static int logged = 0;
                         if (logged++ < 5) Log("[xma] loop short: %llu of %llu samples after draining", (unsigned long long)h.sinceStart, (unsigned long long)target);
@@ -540,7 +558,7 @@ namespace
                     if (loops != 255) d[0] = SetBits(d[0], 12, 8, loops - 1);
                     DumpEvent(h, "loop jump: pass samples / excess trimmed", target, excess);
                     avcodec_flush_buffers(h.codec);   // bitstream discontinuity; queued output is kept
-                    BeginAt(h, loopStart, loopSubframeSkip);
+                    BeginAt(h, loopStart, nextPassSkip);
                     next = loopStart;
                     static int loggedJumps = 0;
                     if (loggedJumps++ < 20)
@@ -620,6 +638,13 @@ std::mutex& XmaDecoderLock()
 #endif
 }
 
+void ForgetXmaContext(uint32_t addr)
+{
+#ifdef PEGGLE2_HAVE_FFMPEG
+    g_host.erase(addr);
+#endif
+}
+
 void XmaTick()
 {
 #ifdef PEGGLE2_HAVE_FFMPEG
@@ -663,12 +688,6 @@ void XmaTick()
         }
         Log("[xma] voices: %zu live, %u output off, %u with input, %u idle with output on (%u not drained, %u decoder not ended, %u with pending output)",
             contexts.size(), outOff, playing, idleValid, idleNotDrained, idleNotEnded, idlePending);
-    }
-    // Forget decoders of released contexts.
-    for (auto it = g_host.begin(); it != g_host.end();)
-    {
-        if (std::find(contexts.begin(), contexts.end(), it->first) == contexts.end()) it = g_host.erase(it);
-        else ++it;
     }
 #endif
 }
