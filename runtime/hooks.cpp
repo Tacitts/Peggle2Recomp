@@ -222,13 +222,21 @@ static bool SoundNamesLogged()
     static const bool on = getenv("PEGGLE2_XMA_DUMP") != nullptr;
     return on;
 }
+static bool SoundEventsLogged()
+{
+    static const bool on = getenv("PEGGLE2_AUDIO_TRACE") != nullptr;
+    return on;
+}
 PPC_FUNC_IMPL(__imp__sub_82521538);
 PPC_FUNC(sub_82521538)
 {
     uint32_t name = ctx.r3.u32;
     __imp__sub_82521538(ctx, base);
-    if (SoundNamesLogged() && name)
-        Log("[sndname] t=%llu \"%.120s\" -> %08X", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), (const char*)GuestPtr(name), ctx.r3.u32);
+    if (!name || (!SoundNamesLogged() && !SoundEventsLogged())) return;
+    const char* sound = reinterpret_cast<const char*>(GuestPtr(name));
+    // The title looks up RTPC names every frame. For a long trace, log sound events only.
+    if (SoundNamesLogged() || strncmp(sound, "Play_", 5) == 0 || strncmp(sound, "Stop_", 5) == 0)
+        Log("[sndname] t=%llu \"%.120s\" -> %08X", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), sound, ctx.r3.u32);
 }
 PPC_FUNC_IMPL(__imp__sub_825213F8);
 PPC_FUNC(sub_825213F8)
