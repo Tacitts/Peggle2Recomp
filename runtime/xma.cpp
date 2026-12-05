@@ -125,6 +125,7 @@ namespace
         uint32_t switches = 0, seeks = 0, reopens = 0, restarts = 0, loopsTaken = 0;
         uint32_t lastWrite = 0xFFFFFFFF;             // output write offset we last left
         bool loggedBadOffset = false;                // diagnostic: out-of-range ring offsets seen
+        std::chrono::steady_clock::time_point badIdleRingSince{};
         uint32_t outputRevoked = 0;                  // output buffer invalidated by the title mid-tick
         uint32_t finished = 0;                       // times the voice finished (output valid cleared)
         bool ended = false;                          // input ran out (next valid input = new sound)
@@ -324,10 +325,13 @@ namespace
     {
         uint32_t d[10], o[10];
         for (int i = 0; i < 10; i++) o[i] = d[i] = Load32(addr + i * 4);
-        if (!Bits(d[1], 31, 1)) return;                      // output buffer not valid
         uint32_t blocks = Bits(d[0], 22, 5);
         uint32_t outPtr = d[7];
-        if (!blocks || !outPtr) return;
+        if (!Bits(d[1], 31, 1) || !blocks || !outPtr)
+        {
+            h.badIdleRingSince = {};
+            return;
+        }
         uint32_t write = Bits(d[0], 27, 5), read = Bits(d[9], 0, 5);
         // The title owns these offsets. Give it a chance to update them before using
         // them in the block address or the free-space calculation.
@@ -337,8 +341,30 @@ namespace
                 Log("[xma] context 0x%08X: offsets out of range (write %u, read %u, ring %u blocks at phys 0x%08X)",
                     addr, write, read, blocks, outPtr);
             h.loggedBadOffset = true;
+            if (Bits(d[0], 20, 2))
+            {
+                h.badIdleRingSince = {};
+                return;
+            }
+
+            // An idle voice with a persistently invalid ring can never drain. Mark it
+            // finished without touching the ring, unless the title has changed its state.
+            const auto now = std::chrono::steady_clock::now();
+            if (h.badIdleRingSince == std::chrono::steady_clock::time_point{}) h.badIdleRingSince = now;
+            if (now - h.badIdleRingSince >= std::chrono::milliseconds(100) &&
+                Load32(addr) == d[0] && Load32(addr + 28) == outPtr && Load32(addr + 36) == d[9] &&
+                __sync_bool_compare_and_swap(reinterpret_cast<uint32_t*>(GuestPtr(addr + 4)),
+                    __builtin_bswap32(d[1]), __builtin_bswap32(SetBits(d[1], 31, 1, 0))))
+            {
+                h.pending.clear();
+                h.ended = true;
+                h.finished++;
+                h.badIdleRingSince = {};
+                Log("[xma] context 0x%08X: stopped idle voice with invalid ring offsets", addr);
+            }
             return;
         }
+        h.badIdleRingSince = {};
         uint32_t rate = kSampleRates[Bits(d[1], 27, 2)], channels = Bits(d[1], 29, 1) ? 2 : 1;
         // The decoder keeps its state across input buffers (frames span packets and buffers);
         // it is only rebuilt when the format changes.

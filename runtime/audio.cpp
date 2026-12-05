@@ -40,6 +40,7 @@ namespace
     float g_clientPeak[4][6] = {};
     uint64_t g_clipped = 0, g_samplesOut = 0;
     std::atomic<uint64_t> g_underrunFrames{ 0 }, g_droppedFrames{ 0 }, g_underrunEvents{ 0 };
+    std::atomic<uint64_t> g_outputFramesWritten{ 0 };
     std::atomic<bool> g_wasapiRunning{ false };   // pacing by the device only once it plays
     std::jthread g_wasapiThread;
 
@@ -97,9 +98,11 @@ namespace
             g_out.erase(g_out.begin(), end);
         }
         // Consume the mix at the device's normal rate during muted playtests.
-        if (muted || mixedFrames == 0) return render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
-        std::fill(out + mixedFrames * 2, out + frames * 2, 0.0f);
-        return render->ReleaseBuffer(frames, 0);
+        const bool silent = muted || mixedFrames == 0;
+        if (!silent) std::fill(out + mixedFrames * 2, out + frames * 2, 0.0f);
+        const HRESULT written = render->ReleaseBuffer(frames, silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+        if (SUCCEEDED(written) && mixedFrames) g_outputFramesWritten.fetch_add(mixedFrames, std::memory_order_relaxed);
+        return written;
     }
 
     HRESULT PlayOnDefaultEndpoint(HANDLE ev, std::stop_token stop)
@@ -272,6 +275,26 @@ namespace
 
     constexpr uint32_t kDriverMagic = 0x41550000;
     constexpr auto kFramePeriod = std::chrono::nanoseconds(1'000'000'000ll * 256 / 48000);
+    constexpr size_t kTargetQueued = kRate * 50 / 1000;
+
+    bool WaitForOutputQueue(std::optional<uint64_t>& stalledAt)
+    {
+        if (!g_wasapiRunning || QueuedFrames() <= kTargetQueued) return false;
+        if (stalledAt == g_outputFramesWritten.load(std::memory_order_relaxed)) return false;
+
+        // Some endpoints stop draining without reporting an error. Keep the guest on
+        // its timer after a timeout until WASAPI accepts more frames from the queue.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+        do
+        {
+            std::this_thread::sleep_for(kFramePeriod);
+            if (!g_wasapiRunning || QueuedFrames() <= kTargetQueued) return true;
+        } while (std::chrono::steady_clock::now() < deadline);
+
+        stalledAt = g_outputFramesWritten.load(std::memory_order_relaxed);
+        Log("[audio] WASAPI queue stayed full for 200 ms; using timer pacing until output resumes");
+        return true;
+    }
 
     void LogXmaContexts();
     std::vector<uint32_t> LiveXmaContexts();
@@ -314,6 +337,7 @@ namespace
         InitGuestThread(ctx, 0x10000, 0xA0D10);   // runtime-owned "audio driver" thread
         Log("[audio] driver thread started (frame every %.2f ms)", kFramePeriod.count() / 1e6);
         auto next = std::chrono::steady_clock::now();
+        std::optional<uint64_t> stalledAt;
         auto nextPeakLog = next + std::chrono::seconds(10);
         for (;;)
         {
@@ -357,16 +381,7 @@ namespace
             // due. Our timer and the device's 48 kHz clock differ slightly; without this the
             // queue crept up (9 to 64 ms over 90 s) toward its 200 ms cap, where audio is dropped.
             auto now = std::chrono::steady_clock::now();
-            constexpr size_t kTargetQueued = kRate * 50 / 1000;   // ~50 ms waiting for the device (absorbs loading hitches)
-            if (WaitForInitialOutput()) next = std::chrono::steady_clock::now();
-            else if (g_wasapiRunning && QueuedFrames() > kTargetQueued)
-            {
-                // Wait until the device catches up. Producing one frame after every sleep
-                // still lets the queue grow if the host timer runs faster than the device.
-                do { std::this_thread::sleep_for(kFramePeriod); }
-                while (g_wasapiRunning && QueuedFrames() > kTargetQueued);
-                next = std::chrono::steady_clock::now();
-            }
+            if (WaitForInitialOutput() || WaitForOutputQueue(stalledAt)) next = std::chrono::steady_clock::now();
             else if (next > now) std::this_thread::sleep_until(next);
             else if (now - next > std::chrono::milliseconds(100)) next = now;   // fell behind: resync
         }
@@ -413,8 +428,10 @@ IMPORT(XAudioUnregisterRenderDriverClient)
     if (index < g_clients.size())
     {
         g_clients[index].active = false;
-        // The title can free callback state as soon as this returns. A callback that
-        // unregisters itself already owns its execution and must never wait on itself.
+        // The title signals the callback's shutdown event at 0x82344044 before it
+        // unregisters. The callback waits on that event and takes no sound-engine lock.
+        // Wait out an in-flight call before the title frees its state. The callback
+        // thread itself can unregister without waiting because it owns its execution.
         if (!t_inRenderCallback)
             g_callbackDone.wait(lock, [index] { return g_callbackClient != index; });
     }

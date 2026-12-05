@@ -147,11 +147,11 @@ IMPORT(NetDll_closesocket)
 IMPORT(NetDll_bind)
 {
     const uint32_t id = ctx.r4.u32;
-    const GuestSocket socket = LookupSocket(id);
+    const GuestSocket guest = LookupSocket(id);
     sockaddr_in a;
     ToHost(ctx.r5.u32, a);
     const unsigned port = ntohs(a.sin_port);
-    if (::bind(socket.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+    if (::bind(guest.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
     {
         Log("[net] bind(0x%X, port %u) -> ok", id, port);
         ctx.r3.u64 = 0;
@@ -163,11 +163,11 @@ IMPORT(NetDll_bind)
 
     // Offline RakNet can use any local port. A refused fixed port makes the title tear down
     // its app object during startup and then use the freed object.
-    if (socket.isIpv4Vdp && a.sin_family == AF_INET && port == kRakNetStartupPort &&
+    if (guest.isIpv4Vdp && a.sin_family == AF_INET && port == kRakNetStartupPort &&
         (error == WSAEADDRINUSE || error == WSAEACCES))
     {
         a.sin_port = 0;
-        if (::bind(socket.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+        if (::bind(guest.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
         {
             Log("[net] bind(0x%X) -> using a dynamically assigned port", id);
             ctx.r3.u64 = 0;
