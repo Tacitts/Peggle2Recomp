@@ -475,13 +475,18 @@ namespace
         }
         if (!tex) return 0;
         CachedTexture& c = g_textures[key];
-        if (c.resource && !reused) fr.release.push_back(c.resource);
-        else
+        if (!c.resource)
         {
-            if (!g_cpuSrvFree.empty()) { c.cpuSrv = g_cpuSrvFree.back(); g_cpuSrvFree.pop_back(); }
-            else if (g_cpuSrvNext < kCpuSrvCount) c.cpuSrv = g_cpuSrvNext++;
-            else { tex->Release(); g_textures.erase(key); return 0; }
+            c.cpuSrv = AllocCpuSrv();
+            if (!c.cpuSrv)
+            {
+                // The upload already references this texture in the command list.
+                fr.release.push_back(tex);
+                g_textures.erase(key);
+                return 0;
+            }
         }
+        else if (!reused) fr.release.push_back(c.resource);
         c.resource = tex;
         c.content = content;
         c.keep = content ? snap : nullptr;
