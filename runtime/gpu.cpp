@@ -176,7 +176,7 @@ namespace
     constexpr uint64_t kDynamicFrames = 300;
     std::unordered_map<uint64_t, SnapshotEntry> g_snapshots;   // (address, size) -> latest copy
 
-    std::shared_ptr<const TextureSnapshot> SnapshotTexture(const uint32_t* f)
+    std::shared_ptr<const TextureSnapshot> SnapshotTexture(const uint32_t* f, bool cache = true)
     {
         GuestTextureInfo t{};
         uint32_t base = (f[1] >> 12) & 0xFFFFF;
@@ -192,6 +192,13 @@ namespace
         if (!GuestTextureFootprint(t, bytes) || !bytes) return nullptr;
         if (uint64_t(t.address) + bytes > 0xC0000000ull) bytes = 0xC0000000u - t.address;
         const uint8_t* p = GuestPtr(t.address);
+        if (!cache)
+        {
+            auto plane = std::make_shared<TextureSnapshot>();
+            plane->address = t.address;
+            plane->data.assign(p, p + bytes);
+            return plane;
+        }
         auto& e = g_snapshots[(uint64_t(t.address) << 32) | bytes];
         // Change detection: textures up to 4 MB are hashed in full (once per frame); larger ones
         // (atlases) by 64 sampled 16-byte spots.
@@ -226,7 +233,6 @@ namespace
             e.copiedFrame = g_gpuFrame;
             auto snap = std::make_shared<TextureSnapshot>();
             snap->address = t.address;
-            snap->data.assign(p, p + bytes);
             // Torn copies: the title may rewrite a texture while this frame's draws still read it
             // (Bink decodes the next movie frame into a buffer the current frame also draws; a
             // console GPU has finished reading by then, the GPU thread here may not have). If
@@ -238,16 +244,16 @@ namespace
             // texture seen for the first time (a movie that just started) has no previous copy.
             for (int attempt = 0; attempt < 4; attempt++)
             {
+                snap->data.assign(p, p + bytes);
                 changedDuringCopy = false;
                 for (size_t off = 0; off < bytes && !changedDuringCopy; off += 4096)
                     changedDuringCopy = memcmp(snap->data.data() + off, p + off, std::min<size_t>(4096, bytes - off)) != 0;
-                if (!changedDuringCopy) break;
+                if (!changedDuringCopy || attempt == 3) break;
                 // Wait 0.5 ms by spinning: a sleep this short lasts a whole timer tick on
                 // Windows (up to 15.6 ms), which made these frames miss their vblank.
                 for (auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(500);
                      std::chrono::steady_clock::now() < until;)
                     std::this_thread::yield();
-                snap->data.assign(p, p + bytes);
             }
             if (changedDuringCopy && e.snap)
             {
@@ -286,8 +292,49 @@ namespace
         memcpy(rec->state, g_regs + xreg::STATE_BASE, sizeof(rec->state));
         const ShaderInfo& vsInfo = InfoFor(g_curShader[0], false);
         uint32_t texSlots = vsInfo.textureSlotMask | InfoFor(g_curShader[1], true).textureSlotMask;
-        for (uint32_t slot = 0; slot < 32; slot++)
-            if (texSlots & (1u << slot)) rec->textures[slot] = SnapshotTexture(rec->fetch + slot * 6);
+        if (rec->psHash == 0x8256A2242FBF7F5Full && texSlots == 0xF)
+        {
+            // Capture the four Bink planes together. Independent retries can stall
+            // the GPU thread and then leave the draw with mismatched planes.
+            static std::shared_ptr<const DrawRecord> lastMovieFrame;
+            static uint64_t lastMovieDraw = 0;
+            if (g_gpuFrame - lastMovieDraw > 1) lastMovieFrame.reset();
+            lastMovieDraw = g_gpuFrame;
+            bool stable = true;
+            for (unsigned slot = 0; slot < 4; ++slot)
+                rec->textures[slot] = SnapshotTexture(rec->fetch + slot * 6, false);
+            for (unsigned slot = 0; slot < 4 && stable; ++slot)
+            {
+                const auto& plane = rec->textures[slot];
+                stable = plane && memcmp(plane->data.data(), GuestPtr(plane->address), plane->data.size()) == 0;
+            }
+            if (stable)
+            {
+                if (lastMovieFrame)
+                {
+                    for (unsigned slot = 0; slot < 4; ++slot)
+                    {
+                        const auto& previous = lastMovieFrame->textures[slot];
+                        const auto& current = rec->textures[slot];
+                        if (previous->address == current->address && previous->data == current->data)
+                            rec->textures[slot] = previous;
+                    }
+                }
+                lastMovieFrame = rec;
+            }
+            else
+            {
+                if (!lastMovieFrame) return;
+                for (unsigned slot = 0; slot < 4; ++slot)
+                    rec->textures[slot] = lastMovieFrame->textures[slot];
+                memcpy(rec->fetch, lastMovieFrame->fetch, 4 * 6 * sizeof(uint32_t));
+            }
+        }
+        else
+        {
+            for (uint32_t slot = 0; slot < 32; slot++)
+                if (texSlots & (1u << slot)) rec->textures[slot] = SnapshotTexture(rec->fetch + slot * 6);
+        }
         uint32_t done[3] = {};
         for (const auto& e : vsInfo.vertexElements)
         {

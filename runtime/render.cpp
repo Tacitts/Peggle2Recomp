@@ -1098,7 +1098,18 @@ namespace
         g_list->Close();
         ID3D12CommandList* lists[] = { g_list };
         g_queue->ExecuteCommandLists(1, lists);
-        g_swapChain->Present(GetSettings().vsync ? 1 : 0, 0);
+        const UINT syncInterval = GetSettings().vsync ? 1 : 0;
+        const auto presentStart = std::chrono::steady_clock::now();
+        const HRESULT presentResult = g_swapChain->Present(syncInterval, 0);
+        const auto presentEnd = std::chrono::steady_clock::now();
+        const double presentMs = std::chrono::duration<double, std::milli>(presentEnd - presentStart).count();
+        static auto nextPresentWarning = presentStart;
+        if ((presentResult != S_OK || presentMs >= 250.0) && presentEnd >= nextPresentWarning)
+        {
+            Log("[render] Present at frame %llu took %.1f ms (sync interval %u, HRESULT 0x%08lX)",
+                (unsigned long long)frame, presentMs, syncInterval, (unsigned long)presentResult);
+            nextPresentWarning = presentEnd + std::chrono::seconds(1);
+        }
         g_display.Poll(g_swapChain);
         g_fenceValues[i] = g_nextFence;
         g_queue->Signal(g_fence, g_nextFence++);
