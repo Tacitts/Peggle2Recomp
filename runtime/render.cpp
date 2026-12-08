@@ -7,7 +7,9 @@
 // The title shows game frames, FPS and the previewed texture.
 #include "runtime.h"
 #include "mouse_aim.h"
+#include "settings_overlay.h"
 bool IntroSkipHidingScreen();   // skip_intro.cpp
+uint64_t TitleScreenSince();    // skip_intro.cpp
 #include "frame_stats.h"
 #include "settings.h"
 #include <dwmapi.h>
@@ -392,7 +394,7 @@ namespace
     // present requests, not game time. The art comes from the player's own copy.
     const char* g_captureTitle = getenv("PEGGLE2_CAPTURE_TITLE");
     const auto g_captureStart = std::chrono::steady_clock::now();
-    constexpr auto kTitleAfter = std::chrono::seconds(30);
+    constexpr auto kTitleAfter = std::chrono::seconds(60);   // fallback; normally 3 s into the title screen
 
     // Texture preview: latest texture from the game, and one upload buffer per back buffer
     // (persistently mapped; 1280x720 BGRA8, row pitch 5120 is already 256-byte aligned).
@@ -502,7 +504,7 @@ namespace
         UpdateCursorClip(hwnd);
         // hide_cursor_in_gameplay: hidden while a level is played, back as soon as a menu is up.
         static bool hiddenForGameplay = false;
-        bool hide = MouseCursorHiddenForGameplay();
+        bool hide = MouseCursorHiddenForGameplay() && !OverlayOpen();
         if (hide != hiddenForGameplay)
         {
             hiddenForGameplay = hide;
@@ -517,6 +519,11 @@ namespace
             if (!hide) g_lastMouseMove = GetTickCount64();
         }
         if (hide) return;
+        if (OverlayOpen())   // the overlay needs the pointer
+        {
+            g_lastMouseMove = GetTickCount64();
+            return;
+        }
         if (g_pointerHidden || GetForegroundWindow() != hwnd || GetTickCount64() - g_lastMouseMove < 2000) return;
         if (MouseAimOwnsAim()) return;   // aiming with the pointer: keep it visible
         POINT pt;
@@ -549,16 +556,9 @@ namespace
     }
 
     // ---- F2 frame counter / F3 performance overlay / achievement pop-up ----------------------
-    // Text drawn with GDI into a small bitmap (two slots: 0 the counter, 1 the pop-up) and copied
-    // into the back buffer: the counter top-left, the pop-up at the bottom centre.
+    // Measured here, drawn by the overlay (settings_overlay.cpp, Dear ImGui) as the last thing in
+    // the frame: the counter top-left, the pop-up at the bottom centre.
     std::atomic<bool> g_showFps{ false }, g_showPerf{ false };
-    constexpr UINT kOverlayW = 512, kOverlayH = 96, kOverlayPitch = kOverlayW * 4;
-    ID3D12Resource* g_overlayUpload[kBuffers] = {};
-    uint8_t* g_overlayPtr[kBuffers] = {};
-    HDC g_overlayDc = nullptr;
-    HBITMAP g_overlayBmp = nullptr;
-    uint32_t* g_overlayBits = nullptr;
-    HFONT g_overlayFont = nullptr;
     struct OverlayStats
     {
         std::chrono::steady_clock::time_point windowStart{}, lastNew{};
@@ -569,42 +569,9 @@ namespace
         uint32_t lateLastSec = 0;
         std::deque<uint32_t> lateHistory;          // late frames per second, last 10 s
     } g_ov;
-
-    // Rows of text, each with a colour; returns the height used.
-    UINT DrawOverlayText(const std::vector<std::pair<std::string, COLORREF>>& rows, int slot = 0)
-    {
-        if (!g_overlayDc)
-        {
-            g_overlayDc = CreateCompatibleDC(nullptr);
-            BITMAPINFO bi{};
-            bi.bmiHeader = { sizeof(BITMAPINFOHEADER), LONG(kOverlayW), -LONG(kOverlayH * 2), 1, 32, BI_RGB };
-            g_overlayBmp = CreateDIBSection(g_overlayDc, &bi, DIB_RGB_COLORS, (void**)&g_overlayBits, nullptr, 0);
-            SelectObject(g_overlayDc, g_overlayBmp);
-            g_overlayFont = CreateFontW(-18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH, L"Consolas");
-            SelectObject(g_overlayDc, g_overlayFont);
-            SetBkMode(g_overlayDc, TRANSPARENT);
-        }
-        UINT h = std::min<UINT>(UINT(rows.size()) * 22 + 8, kOverlayH);
-        int y0 = slot * int(kOverlayH);
-        RECT all{ 0, y0, LONG(kOverlayW), LONG(y0 + h) };
-        HBRUSH bg = CreateSolidBrush(slot ? RGB(30, 30, 30) : RGB(16, 16, 16));
-        FillRect(g_overlayDc, &all, bg);
-        DeleteObject(bg);
-        int y = y0 + 4;
-        UINT w = 0;
-        for (auto& [text, color] : rows)
-        {
-            SetTextColor(g_overlayDc, color);
-            TextOutA(g_overlayDc, 8, y, text.c_str(), int(text.size()));
-            SIZE sz{};
-            GetTextExtentPoint32A(g_overlayDc, text.c_str(), int(text.size()), &sz);
-            w = std::max<UINT>(w, UINT(sz.cx) + 16);
-            y += 22;
-        }
-        GdiFlush();
-        return h | (std::min(w, kOverlayW) << 16);
-    }
+    constexpr int kFrameTimes = 240;               // F3 graph: time between shown frames (ms)
+    float g_frameTimes[kFrameTimes] = {};
+    int g_frameTimeAt = 0;
 
     void NoteOverlayFrame(double gapMs, double workMs, bool newFrame)
     {
@@ -614,6 +581,7 @@ namespace
         g_ov.workN++;
         if (newFrame)
         {
+            if (gapMs > 0) { g_frameTimes[g_frameTimeAt] = float(gapMs); g_frameTimeAt = (g_frameTimeAt + 1) % kFrameTimes; }
             g_ov.newFrames++;
             if (gapMs > 0) g_ov.worstMs = std::max(g_ov.worstMs, gapMs);
             if (gapMs > 34.5) g_ov.late++;
@@ -656,6 +624,8 @@ namespace
 
     LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
+        // The F1 settings overlay takes the input while it is open.
+        if (intptr_t r; OverlayWndProc(hwnd, msg, uintptr_t(wp), intptr_t(lp), &r)) return LRESULT(r);
         switch (msg)
         {
         case WM_MOUSEMOVE:
@@ -728,6 +698,11 @@ namespace
             if (wp == VK_F2 || wp == VK_F3)   // frame counter / performance overlay
             {
                 if (!(lp & (1 << 30))) (wp == VK_F2 ? g_showFps : g_showPerf) = !(wp == VK_F2 ? g_showFps : g_showPerf).load();
+                return 0;
+            }
+            if (wp == VK_F1)   // settings overlay (settings_overlay.cpp)
+            {
+                if (!(lp & (1 << 30))) OverlayToggle();
                 return 0;
             }
             if (wp == VK_F12)   // screenshot (window control, not passed to the game)
@@ -846,9 +821,6 @@ namespace
             rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_upload[i]));
             g_upload[i]->Map(0, nullptr, (void**)&g_uploadPtr[i]);
-            rd.Width = UINT64(kOverlayPitch) * kOverlayH * 2;
-            g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_overlayUpload[i]));
-            g_overlayUpload[i]->Map(0, nullptr, (void**)&g_overlayPtr[i]);
         }
         g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_allocators[0], nullptr, IID_PPV_ARGS(&g_list));
         g_list->Close();
@@ -1017,6 +989,13 @@ namespace
 
     void PresentFrame(uint64_t frame, const GuestTextureInfo* preview)
     {
+        if (OverlayTakeClosed())   // settings that the renderer applies itself
+        {
+            const Settings& s = GetSettings();
+            g_showFps = s.fpsCounter;
+            g_showPerf = s.perfOverlay;
+            if (s.fullscreen != g_fullscreen) ToggleFullscreen(g_hwnd);
+        }
         if (g_resizePending) ResizeSwapChain();
         UINT i = g_swapChain->GetCurrentBackBufferIndex();
         if (g_fence->GetCompletedValue() < g_fenceValues[i])
@@ -1055,11 +1034,10 @@ namespace
 
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += SIZE_T(i) * g_rtvSize;
-        float pulse = 0.5f + 0.5f * float(sin(double(frame) * 0.05));
-        const float color[4] = { 0.05f, 0.10f + 0.15f * pulse, 0.25f + 0.25f * pulse, 1.0f };
         const float black[4] = { 0, 0, 0, 1 };
         bool hideBoot = IntroSkipHidingScreen();   // skip_intro: black until the main menu
-        g_list->ClearRenderTargetView(rtv, draws.empty() && !hideBoot ? color : black, 0, nullptr);
+        // Black until the game draws (it was a pulsing blue: seen after Play on the start screen).
+        g_list->ClearRenderTargetView(rtv, black, 0, nullptr);
         if (!draws.empty() && !hideBoot)
         {
             // Letterboxed game area in back-buffer pixels.
@@ -1093,69 +1071,38 @@ namespace
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
             b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         }
-        // F2 / F3 overlay: copied over the top-left corner of the frame.
-        if (g_showFps || g_showPerf)
+        // Drawn last, over everything (settings_overlay.cpp): F2/F3, the achievement pop-up, the
+        // settings. Back to a render target first if a preview was copied in.
         {
-            char line[160];
-            std::vector<std::pair<std::string, COLORREF>> rows;
-            snprintf(line, sizeof(line), "%.0f fps", g_ov.fps);
-            rows.push_back({ line, g_ov.fps >= 29.5 || g_ov.fps >= 59.5 ? RGB(120, 230, 120) : RGB(255, 200, 80) });
-            if (g_showPerf)
+            HudInfo hud{};
+            hud.fps = g_showFps;
+            hud.perf = g_showPerf;
+            hud.fpsValue = float(g_ov.fps);
+            hud.worstMs = float(g_ov.shownWorst);
+            hud.renderMs = float(g_ov.workAvg);
+            hud.lateSec = g_ov.lateLastSec;
+            for (uint32_t n : g_ov.lateHistory) hud.late10 += n;
+            hud.times = g_frameTimes;
+            hud.count = kFrameTimes;
+            hud.offset = g_frameTimeAt;
+            if (OverlayWantsFrame(hud))
             {
-                uint32_t late10 = 0;
-                for (uint32_t n : g_ov.lateHistory) late10 += n;
-                snprintf(line, sizeof(line), "worst frame %.1f ms   render %.1f ms", g_ov.shownWorst, g_ov.workAvg);
-                rows.push_back({ line, RGB(230, 230, 230) });
-                snprintf(line, sizeof(line), "hitches on screen: %u last second, %u last 10 s", g_ov.lateLastSec, late10);
-                rows.push_back({ line, late10 ? RGB(255, 200, 80) : RGB(230, 230, 230) });
+                if (b.Transition.StateBefore != D3D12_RESOURCE_STATE_RENDER_TARGET)
+                {
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    g_list->ResourceBarrier(1, &b);
+                    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                }
+                OverlayRender(g_list, uint64_t(rtv.ptr), g_bbW, g_bbH, hud);
             }
-            UINT packed = DrawOverlayText(rows), oh = packed & 0xFFFF, ow = packed >> 16;
-            if (ow > g_bbW) ow = g_bbW;
-            if (oh > g_bbH) oh = g_bbH;
-            for (UINT y = 0; y < oh; y++) memcpy(g_overlayPtr[i] + size_t(y) * kOverlayPitch, g_overlayBits + size_t(y) * kOverlayW, size_t(ow) * 4);
-            if (b.Transition.StateBefore != D3D12_RESOURCE_STATE_COPY_DEST)
-            {
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                g_list->ResourceBarrier(1, &b);
-                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-            }
-            D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
-            dst.pResource = g_backBuffers[i];
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            src.pResource = g_overlayUpload[i];
-            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            src.PlacedFootprint.Footprint = { DXGI_FORMAT_B8G8R8A8_UNORM, kOverlayW, kOverlayH * 2, 1, kOverlayPitch };
-            D3D12_BOX box{ 0, 0, 0, ow, oh, 1 };
-            UINT at = std::min<UINT>(12, g_bbW - ow);
-            g_list->CopyTextureRegion(&dst, at, std::min<UINT>(12, g_bbH - oh), 0, &src, &box);
-        }
-        // Achievement pop-up: bottom centre, for a few seconds.
-        if (std::string title, detail; CurrentAchievementPopup(title, detail))
-        {
-            UINT packed = DrawOverlayText({ { title, RGB(140, 220, 110) }, { detail, RGB(240, 240, 240) } }, 1);
-            UINT ph2 = std::min<UINT>(packed & 0xFFFF, g_bbH), pw2 = std::min<UINT>(std::max<UINT>(packed >> 16, 320), std::min(kOverlayW, g_bbW));
-            for (UINT y = 0; y < ph2; y++)
-                memcpy(g_overlayPtr[i] + size_t(kOverlayH + y) * kOverlayPitch, g_overlayBits + size_t(kOverlayH + y) * kOverlayW, size_t(pw2) * 4);
-            if (b.Transition.StateBefore != D3D12_RESOURCE_STATE_COPY_DEST)
-            {
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                g_list->ResourceBarrier(1, &b);
-                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-            }
-            D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
-            dst.pResource = g_backBuffers[i];
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            src.pResource = g_overlayUpload[i];
-            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            src.PlacedFootprint.Footprint = { DXGI_FORMAT_B8G8R8A8_UNORM, kOverlayW, kOverlayH * 2, 1, kOverlayPitch };
-            D3D12_BOX box{ 0, kOverlayH, 0, pw2, kOverlayH + ph2, 1 };
-            UINT px = (g_bbW - pw2) / 2, py = g_bbH > ph2 + 40 ? g_bbH - ph2 - 40 : 0;
-            g_list->CopyTextureRegion(&dst, px, py, 0, &src, &box);
         }
         bool shot = g_screenshotRequested.exchange(false);
-        if (g_captureTitle && std::chrono::steady_clock::now() - g_captureStart >= kTitleAfter) shot = true;
+        if (g_captureTitle)
+        {
+            uint64_t title = TitleScreenSince();   // skip_intro.cpp: the title state's start
+            if ((title && GetTickCount64() - title >= 3000) || std::chrono::steady_clock::now() - g_captureStart >= kTitleAfter) shot = true;
+        }
         if (auto it = std::find(g_screenshotFrames.begin(), g_screenshotFrames.end(), frame); it != g_screenshotFrames.end())
         {
             g_screenshotFrames.erase(it);
@@ -1283,6 +1230,7 @@ namespace
     {
         NameHostThread("render");
         if (!CreateWindowAndDevice()) return;
+        if (!g_captureTitle) OverlayInit(g_hwnd, g_device, g_queue, int(kBuffers));   // F1 settings overlay
         g_ready = true;
         if (GetSettings().fullscreen && !g_captureTitle) ToggleFullscreen(g_hwnd);
         std::thread(VblankThread).detach();
@@ -1307,12 +1255,16 @@ namespace
                 // arrived during that Present() wait an extra vblank (50 ms instead of 33).
                 // Waited in 4 ms slices so the on-screen statistics see every present (DisplayStats).
                 bool fresh = false;
-                for (int slice = 0; slice < 12 && !fresh; slice++)
+                bool bootMenu = OverlayBootMenu();   // before the game: present on our own (VSync paces it)
+                static bool wasBootMenu = false;     // ... and once more when it closes: black, not its last frame
+                bool closing = wasBootMenu && !bootMenu;
+                wasBootMenu = bootMenu;
+                for (int slice = 0; slice < (bootMenu ? 1 : 12) && !fresh; slice++)
                 {
                     fresh = g_presentCv.wait_for(lk, std::chrono::milliseconds(4), [] { return g_requested != g_presented; });
                     if (!fresh && g_swapChain) g_display.Poll(g_swapChain);
                 }
-                if (!fresh && !g_resizePending) continue;   // keep pumping window messages
+                if (!fresh && !g_resizePending && !bootMenu && !closing) continue;   // keep pumping window messages
                 frame = g_requested;
                 g_presented = g_requested;
                 preview = g_pendingPreview;
@@ -1455,7 +1407,8 @@ void RendererGuestFlip()
 
 void StartRenderer()
 {
-    std::thread(RenderThread).detach();
+    static std::atomic<bool> started{ false };   // early for the start screen, or at boot
+    if (!started.exchange(true)) std::thread(RenderThread).detach();
 }
 
 // Called from VdSwap: one game frame finished. A frame without a usable texture keeps showing
@@ -1475,3 +1428,4 @@ void RendererPresent(const GuestTextureInfo* preview)
     }
     g_presentCv.notify_one();
 }
+

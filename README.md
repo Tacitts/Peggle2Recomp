@@ -16,15 +16,16 @@ code was statically recompiled to run as a native Windows program, with no emula
 - Music and sound effects
 - Xbox controller (remappable, with vibration) and keyboard (rebindable)
 - All six of the game's languages
-- A launcher for settings, installing the game, achievements and updates
+- Settings in the game window: a start screen (or F1 while playing) for options, installing the game, achievements and updates
+- Mouse aiming and menu navigation
 - Achievement pop-ups, with an optional custom sound
-- Updates through the launcher, which keep your saves and settings
+- Updates from the start screen, which keep your saves and settings
 
 ## Getting started
 
 1. Download the zip from [Releases](https://github.com/Tacitts/Peggle2Recomp/releases/latest)
    and extract it anywhere you can write to (not Program Files).
-2. Run `Peggle2.exe` to open the launcher.
+2. Run `Peggle2.exe`: it opens on its start screen.
 3. Install the game from your own Peggle 2 XBLA package (full game or trial): use the button,
    or drag the package onto the window.
 4. Press Play.

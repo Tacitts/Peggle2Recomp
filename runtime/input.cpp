@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "settings.h"
 #include "mouse_aim.h"
+#include "settings_overlay.h"
 bool IntroSkipPressingA();   // skip_intro.cpp
 
 #include <algorithm>
@@ -137,6 +138,7 @@ namespace
         if (MouseAimFireDown()) p.wButtons |= 0x1000;
         if (MouseAimBackDown()) p.wButtons |= 0x2000;
         if (p.wButtons & 0x1000) MouseAimSawA();
+        OverlayFilterPad(p);   // the F1 overlay has the input (settings_overlay.cpp)
         if (std::abs(int(p.sThumbLX)) > 8000 || std::abs(int(p.sThumbLY)) > 8000 || (p.wButtons & 0x000F))
             MouseAimPadUsed();
 

@@ -8,7 +8,8 @@
 
 struct Settings
 {
-    // (No [launcher] options: the launcher always opens before the game.)
+    // [launcher]
+    bool skipLauncher = false;         // start the game directly; the settings stay on F1 (settings_overlay.cpp)
 
     // [display]
     bool fullscreen = false;           // borderless fullscreen on `monitor` (F11 / Alt+Enter toggle)
@@ -49,6 +50,7 @@ struct Settings
 
     // [extras]
     bool achievementPopups = true;
+    bool popupIcon = true;             // the achievement's picture in the pop-up (left of the text)
     std::string popupSound;            // empty = built-in chime, or a .wav path
     int popupVolume = 80;              // percent
     std::string updateMode = "ask";    // ask, auto, off
