@@ -6,6 +6,7 @@
 // copied into the back buffer. That makes movie frames, backgrounds and UI atlases visible.
 // The title shows game frames, FPS and the previewed texture.
 #include "runtime.h"
+#include "mouse_aim.h"
 #include "frame_stats.h"
 #include "settings.h"
 #include <dwmapi.h>
@@ -294,6 +295,7 @@ bool GuestTextureFootprint(const GuestTextureInfo& t, uint32_t& bytes)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <windowsx.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 
@@ -431,7 +433,7 @@ namespace
                          g_windowedRect.bottom - g_windowedRect.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
         }
         g_fullscreen = !g_fullscreen;
-        ShowCursor(g_fullscreen ? FALSE : TRUE);
+        if (!GetSettings().mouseAim) ShowCursor(g_fullscreen ? FALSE : TRUE);   // the pointer aims: keep it
         Log("[render] %s", g_fullscreen ? "fullscreen" : "windowed");
     }
 
@@ -459,9 +461,63 @@ namespace
     // Mouse pointer: hidden over the game after 2 s without movement (the game uses the pad or keys).
     ULONGLONG g_lastMouseMove = 0;
     bool g_pointerHidden = false;
+    // confine_cursor: the pointer stays in the client area while the window has focus (any window
+    // mode). Windows drops the clip on activation changes, so it is checked and re-applied here.
+    void UpdateCursorClip(HWND hwnd)
+    {
+        static bool clipped = false;
+        bool want = GetSettings().confineCursor && GetForegroundWindow() == hwnd && !IsIconic(hwnd);
+        RECT cr{};
+        if (want)
+        {
+            GetClientRect(hwnd, &cr);
+            POINT tl{ cr.left, cr.top }, br{ cr.right, cr.bottom };
+            ClientToScreen(hwnd, &tl);
+            ClientToScreen(hwnd, &br);
+            cr = { tl.x, tl.y, br.x, br.y };
+            want = cr.right > cr.left && cr.bottom > cr.top;
+        }
+        if (want)
+        {
+            RECT cur{};
+            GetClipCursor(&cur);
+            if (!EqualRect(&cur, &cr))
+            {
+                ClipCursor(&cr);
+                if (!clipped) Log("[mouse] pointer confined to the window");
+            }
+            clipped = true;
+        }
+        else if (clipped)
+        {
+            ClipCursor(nullptr);
+            clipped = false;
+            Log("[mouse] pointer released");
+        }
+    }
+
     void UpdatePointer(HWND hwnd)
     {
+        UpdateCursorClip(hwnd);
+        // hide_cursor_in_gameplay: hidden while a level is played, back as soon as a menu is up.
+        static bool hiddenForGameplay = false;
+        bool hide = MouseCursorHiddenForGameplay();
+        if (hide != hiddenForGameplay)
+        {
+            hiddenForGameplay = hide;
+            Log("[mouse] pointer %s", hide ? "hidden (playing)" : "shown");
+            POINT pt;
+            RECT cr;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            GetClientRect(hwnd, &cr);
+            g_pointerHidden = hide;
+            if (PtInRect(&cr, pt) && GetForegroundWindow() == hwnd) SetCursor(hide ? nullptr : LoadCursor(nullptr, IDC_ARROW));
+            if (!hide) g_lastMouseMove = GetTickCount64();
+        }
+        if (hide) return;
         if (g_pointerHidden || GetForegroundWindow() != hwnd || GetTickCount64() - g_lastMouseMove < 2000) return;
+        if (MouseAimOwnsAim()) return;   // aiming with the pointer: keep it visible
         POINT pt;
         RECT cr;
         GetCursorPos(&pt);
@@ -603,8 +659,46 @@ namespace
         {
         case WM_MOUSEMOVE:
             g_lastMouseMove = GetTickCount64();
-            if (g_pointerHidden) { g_pointerHidden = false; SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
+            if (g_pointerHidden && !MouseCursorHiddenForGameplay()) { g_pointerHidden = false; SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
+            {
+                // Pointer in the game's 1280x720 frame: the same letterbox as PresentFrame (the
+                // swap chain is the client area, so this holds for any window size, fullscreen
+                // or a scaling compositor).
+                RECT cr;
+                GetClientRect(hwnd, &cr);
+                float w = float(cr.right - cr.left), h = float(cr.bottom - cr.top);
+                if (w > 0 && h > 0)
+                {
+                    float sx, sy, ax, ay;
+                    if (GetSettings().stretch) { sx = w / kWidth; sy = h / kHeight; ax = ay = 0; }
+                    else
+                    {
+                        sx = sy = std::min(w / kWidth, h / kHeight);
+                        ax = (w - kWidth * sx) * 0.5f;
+                        ay = (h - kHeight * sy) * 0.5f;
+                    }
+                    MouseAimPointer((float(GET_X_LPARAM(lp)) - ax) / sx, (float(GET_Y_LPARAM(lp)) - ay) / sy);
+                }
+            }
             break;
+        case WM_MOUSEACTIVATE:
+            // The click that brings the window to the front doesn't fire.
+            if (GetSettings().mouseAim && LOWORD(lp) == HTCLIENT && GetForegroundWindow() != hwnd) return MA_ACTIVATEANDEAT;
+            break;
+        case WM_LBUTTONDOWN:
+            SetCapture(hwnd);
+            MouseAimButton(0, true);
+            return 0;
+        case WM_LBUTTONUP:
+            ReleaseCapture();
+            MouseAimButton(0, false);
+            return 0;
+        case WM_RBUTTONDOWN:
+            MouseAimButton(1, true);
+            return 0;
+        case WM_RBUTTONUP:
+            MouseAimButton(1, false);
+            return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && g_pointerHidden) { SetCursor(nullptr); return TRUE; }
             break;
@@ -649,6 +743,8 @@ namespace
             break;
         case WM_KILLFOCUS:
             ClearHostKeys();
+            MouseAimButton(0, false);
+            MouseAimButton(1, false);
             break;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);

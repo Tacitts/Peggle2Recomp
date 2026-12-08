@@ -444,6 +444,11 @@ namespace
         Check(p, 350, 320, 160, L"Vibration", &s.vibration);
         Combo<int>(p, 510, 318, 70, 90, L"Strength:", &s.vibrationStrength,
                    { { L"25%", 25 }, { L"50%", 50 }, { L"75%", 75 }, { L"100%", 100 } });
+
+        Check(p, 350, 350, 160, L"Mouse aim and clicks", &s.mouseAim);
+        Check(p, 510, 350, 220, L"Ball path through the pointer", &s.mouseAimTrajectory);
+        Check(p, 350, 374, 160, L"Hide pointer in play", &s.hideCursorInGameplay);
+        Check(p, 510, 374, 220, L"Keep pointer in the window", &s.confineCursor);
     }
 
     // PNG bytes -> 32-bit top-down HBITMAP of size x size (WIC).

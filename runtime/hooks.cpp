@@ -15,6 +15,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include "xenos.h"
+#include "mouse_aim.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -177,6 +178,7 @@ PPC_FUNC_IMPL(__imp__sub_8242F2C8);
 PPC_FUNC(sub_8242F2C8)
 {
     if (Sixty() && uint32_t(ctx.lr) == 0x8242FA0C) return;   // second update of the frame step
+    MouseMenuUpdate(ctx, base);   // pointer events for the menus (mouse_aim.cpp)
     __imp__sub_8242F2C8(ctx, base);
 }
 PPC_FUNC_IMPL(__imp__sub_8243CE30);
