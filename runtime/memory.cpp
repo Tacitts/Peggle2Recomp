@@ -1,7 +1,9 @@
 // Guest address space and simple allocators.
 #include "runtime.h"
 
+#include <map>
 #include <mutex>
+#include <unordered_map>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -47,17 +49,127 @@ namespace
         }
     };
 
+    // Next-fit coalescing free-list allocator for the 512 MB physical region (0xA0000000-0xC0000000).
+    // Next-fit preserves bump-like temporal spacing so recently freed GPU buffers aren't immediately
+    // overwritten while the render thread is still finishing a previous frame.
+    struct PhysicalAllocator
+    {
+        static constexpr uint32_t kBase = 0xA0000000u;
+        static constexpr uint32_t kLimit = 0xC0000000u;
+        static constexpr uint32_t kSize = kLimit - kBase;
+
+        std::mutex lock;
+        std::map<uint32_t, uint32_t> freeBlocks{ { kBase, kSize } }; // start -> size (always coalesced)
+        std::unordered_map<uint32_t, uint32_t> liveAllocs;           // start -> size
+        uint32_t cursor = kBase;
+        uint64_t liveBytes = 0;
+
+        uint32_t Alloc(uint32_t size, uint32_t align)
+        {
+            if (align < 0x1000) align = 0x1000;
+            if ((align & (align - 1)) != 0)
+            {
+                uint32_t p = 0x1000;
+                while (p < align && p < 0x10000000u) p <<= 1;
+                align = p;
+            }
+            uint64_t allocSize = (uint64_t(size) + 0xFFFull) & ~0xFFFull;
+            if (allocSize == 0) allocSize = 0x1000;
+            if (allocSize > kSize)
+            {
+                Log("[mem] physical allocation too large (size 0x%X)", size);
+                return 0;
+            }
+
+            std::lock_guard<std::mutex> g(lock);
+            auto tryRange = [&](std::map<uint32_t, uint32_t>::iterator begin,
+                                std::map<uint32_t, uint32_t>::iterator endIt,
+                                uint64_t minAddr) -> uint32_t
+            {
+                for (auto it = begin; it != endIt; ++it)
+                {
+                    uint64_t blkStart = it->first;
+                    uint64_t blkEnd = blkStart + it->second;
+                    uint64_t startFrom = (minAddr > blkStart) ? minAddr : blkStart;
+                    uint64_t a = (startFrom + align - 1) & ~uint64_t(align - 1);
+                    uint64_t end = a + allocSize;
+                    if (end <= blkEnd)
+                    {
+                        freeBlocks.erase(it);
+                        if (a > blkStart)
+                            freeBlocks.emplace(uint32_t(blkStart), uint32_t(a - blkStart));
+                        if (end < blkEnd)
+                            freeBlocks.emplace(uint32_t(end), uint32_t(blkEnd - end));
+                        liveAllocs.emplace(uint32_t(a), uint32_t(allocSize));
+                        liveBytes += allocSize;
+                        cursor = (end < kLimit) ? uint32_t(end) : kBase;
+                        memset(g_base + a, 0, size_t(allocSize));
+                        return uint32_t(a);
+                    }
+                }
+                return 0;
+            };
+
+            auto startIt = freeBlocks.upper_bound(cursor);
+            if (startIt != freeBlocks.begin())
+            {
+                auto prev = std::prev(startIt);
+                if (uint64_t(prev->first) + prev->second > cursor)
+                    startIt = prev;
+            }
+            if (uint32_t a = tryRange(startIt, freeBlocks.end(), cursor))
+                return a;
+            if (uint32_t a = tryRange(freeBlocks.begin(), freeBlocks.end(), kBase))
+                return a;
+
+            Log("[mem] physical region exhausted (size 0x%X, align 0x%X, live 0x%llX, freeBlocks %zu)",
+                size, align, (unsigned long long)liveBytes, freeBlocks.size());
+            return 0;
+        }
+
+        void Free(uint32_t addr)
+        {
+            if (addr < kBase) return;
+            uint32_t base = kBase | (addr & 0x1FFFFFFFu);
+
+            std::lock_guard<std::mutex> g(lock);
+            auto it = liveAllocs.find(base);
+            if (it == liveAllocs.end()) return;
+            uint32_t size = it->second;
+            liveAllocs.erase(it);
+            liveBytes -= size;
+
+            auto next = freeBlocks.lower_bound(base);
+            if (next != freeBlocks.end() && uint64_t(base) + size == next->first)
+            {
+                size += next->second;
+                next = freeBlocks.erase(next);
+            }
+            if (next != freeBlocks.begin())
+            {
+                auto prev = std::prev(next);
+                if (uint64_t(prev->first) + prev->second == base)
+                {
+                    prev->second += size;
+                    return;
+                }
+            }
+            freeBlocks.emplace(base, size);
+        }
+    };
+
     // 0x7FC80000-0x7FCFFFFF is the Xenos GPU register window (MMIO); keep allocators below it.
     BumpRegion g_virtual{ "virtual", 0x40000000, 0x7C000000 };
     // Physical memory: allocated through the 0xA0000000 view; the same bytes are visible at
     // 0xC0000000 and 0xE0000000 (see ReserveGuestSpace).
-    BumpRegion g_physical{ "physical", 0xA0000000, 0xC0000000, false };
+    PhysicalAllocator g_physical;
     // Runtime-owned kernel structures, in their own area so they never collide with title allocations.
     BumpRegion g_runtime{ "runtime", 0x7C000000, 0x7F000000 };
 }
 
 uint32_t AllocVirtual(uint32_t size, uint32_t align) { return g_virtual.Alloc(size, align); }
 uint32_t AllocPhysical(uint32_t size, uint32_t align) { return g_physical.Alloc(size, align); }
+void FreePhysical(uint32_t addr) { g_physical.Free(addr); }
 uint32_t AllocRuntime(uint32_t size, uint32_t align) { return g_runtime.Alloc(size, align); }
 
 std::string LoadCString(uint32_t addr, size_t max)
