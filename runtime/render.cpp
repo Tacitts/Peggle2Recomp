@@ -670,6 +670,9 @@ namespace
         case WM_RBUTTONUP:
             MouseAimButton(1, false);
             return 0;
+        case WM_MOUSEWHEEL:
+            MouseAimWheel(GET_WHEEL_DELTA_WPARAM(wp));
+            return 0;
         case WM_SETCURSOR:
             if (LOWORD(lp) == HTCLIENT && g_pointerHidden) { SetCursor(nullptr); return TRUE; }
             break;

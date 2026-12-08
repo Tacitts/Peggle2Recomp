@@ -47,6 +47,11 @@ namespace
     std::atomic<ULONGLONG> g_mouseTime{ 0 }, g_padTime{ 0 };
     std::atomic<bool> g_button{ false };
     std::atomic<bool> g_rightButton{ false }, g_rightTapped{ false };
+    std::atomic<int> g_wheelDelta{ 0 };                   // accumulated WM_MOUSEWHEEL delta (120 = 1 notch)
+    std::atomic<bool> g_wheelMode{ false };               // true while scroll-wheel fine-aim owns the angle
+    std::atomic<float> g_wheelAnchorX{ 0.0f }, g_wheelAnchorY{ 0.0f };
+    double g_wheelAngle = 0.0;                            // game thread only: current fine-aimed angle (rad)
+    constexpr double kWheelStepRad = 0.0015;              // ~0.086 deg per notch (fine-aim)
     std::atomic<uint64_t> g_moves{ 0 }, g_leftPresses{ 0 }, g_leftReleases{ 0 };
     std::atomic<bool> g_clickAsA{ false }, g_clickTap{ false }, g_sawA{ false };
     std::atomic<ULONGLONG> g_aimQueryTime{ 0 };
@@ -112,8 +117,22 @@ void MouseAimPointer(float gx, float gy)
     if (gx == g_x.load() && gy == g_y.load()) return;   // spurious WM_MOUSEMOVE
     g_x = gx;
     g_y = gy;
+    if (g_wheelMode.load(std::memory_order_relaxed))
+    {
+        float dx = gx - g_wheelAnchorX.load(std::memory_order_relaxed);
+        float dy = gy - g_wheelAnchorY.load(std::memory_order_relaxed);
+        if (dx * dx + dy * dy < 9.0f) return;   // ignore < 3 px bump while fine-aiming
+        g_wheelMode.store(false, std::memory_order_relaxed);
+    }
     g_mouseTime = GetTickCount64();
     g_moves++;
+}
+
+void MouseAimWheel(int delta)
+{
+    if (!delta || !GetSettings().mouseAim) return;
+    g_wheelDelta.fetch_add(delta, std::memory_order_relaxed);
+    g_mouseTime = GetTickCount64();
 }
 
 void MouseAimButton(int button, bool down)
@@ -129,7 +148,12 @@ void MouseAimButton(int button, bool down)
     else g_leftReleases++;
 }
 
-void MouseAimPadUsed() { g_padTime = GetTickCount64(); }
+void MouseAimPadUsed()
+{
+    g_wheelMode.store(false, std::memory_order_relaxed);
+    g_wheelDelta.store(0, std::memory_order_relaxed);
+    g_padTime = GetTickCount64();
+}
 
 void MouseAimSawA() { g_sawA = true; }
 
@@ -138,9 +162,9 @@ bool MouseAimOwnsAim()
     return GetSettings().mouseAim && g_mouseTime.load() != 0 && g_mouseTime.load() >= g_padTime.load();
 }
 
-// The aim controller asked for an absolute aim within the last few updates: a shot is being
-// aimed (the pointer aims and the left button fires; nothing is hovered).
-static bool Aiming() { return GetTickCount64() - g_aimQueryTime.load() < 150; }
+// The aim controller asked for an absolute aim while the launcher had an active aim preview
+// (a shot is being aimed, not during Bjorn/Master dialogue or ball flight).
+static bool Aiming() { return GetTickCount64() - g_aimQueryTime.load() < 60; }
 
 // A left click becomes A (decided by MouseMenuUpdate) while aiming, on "press A" prompts and
 // whenever the pointer isn't on a button. g_clickTap makes even a click shorter than a poll count.
@@ -150,9 +174,22 @@ bool MouseAimFireDown()
     return g_clickAsA.load() || g_clickTap.exchange(false);
 }
 
+// Holding right click during gameplay (no menu up) holds X to speed up pegs and the bucket,
+// matching Peggle Deluxe.
+bool MouseAimSpeedUpDown()
+{
+    if (!GetSettings().mouseAim) return false;
+    return g_rightButton.load() && MouseGameplayActive() && !g_menuTargets.load();
+}
+
 bool MouseAimBackDown()
 {
     if (!GetSettings().mouseAim) return false;
+    if (MouseGameplayActive() && !g_menuTargets.load())
+    {
+        g_rightTapped.store(false);
+        return false;
+    }
     return g_rightButton.load() || g_rightTapped.exchange(false);
 }
 
@@ -419,6 +456,11 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     bool aiming = Aiming();
     movedThisUpdate = false;
     if (aiming) g_menuTargets = false;
+    else
+    {
+        g_wheelDelta.store(0, std::memory_order_relaxed);
+        g_wheelMode.store(false, std::memory_order_relaxed);
+    }
 
     if (moves != sentMove)
     {
@@ -504,20 +546,50 @@ bool MouseCursorHiddenForGameplay()
 PPC_FUNC_IMPL(__imp__sub_823C2A78);
 PPC_FUNC(sub_823C2A78)
 {
-    if (ctx.lr == kAbsoluteAimReturn) g_aimQueryTime = GetTickCount64();
-    if (ctx.lr == kAbsoluteAimReturn && MouseAimOwnsAim())
+    if (ctx.lr == kAbsoluteAimReturn)
     {
         uint32_t shooter = Load32(ctx.r31.u32 + 204);   // r31 = the aim controller (0x8223BD24)
-        uint32_t out = ctx.r4.u32;
-        if (shooter && out)
+        // Only aim when the launcher's aim-preview dots vector (+1800..+1804) is populated;
+        // it is empty during Master dialogue bubbles, level intro fly-ins, and ball flight.
+        bool canAim = shooter && Load32(shooter + 1800) != Load32(shooter + 1804);
+        if (canAim) g_aimQueryTime = GetTickCount64();
+        if (canAim && MouseAimOwnsAim())
         {
-            double px = LoadF(shooter + 0x14), py = LoadF(shooter + 0x18);
-            double tx = (g_x.load() - kScreenX0) / kScreenScale, ty = (g_y.load() - kScreenY0) / kScreenScale;
-            double t = SolveAngle(tx - px, ty - py, GetSettings().mouseAimTrajectory);
-            StoreF(out, float(std::cos(t)));
-            StoreF(out + 4, float(std::sin(t)));
-            ctx.r3.u64 = 1;
-            return;
+            uint32_t out = ctx.r4.u32;
+            if (out)
+            {
+                const double lo = std::asin(kMinDirY), hi = std::numbers::pi - lo;
+                int wheel = g_wheelDelta.exchange(0, std::memory_order_relaxed);
+                if (wheel != 0)
+                {
+                    if (!g_wheelMode.load(std::memory_order_relaxed))
+                    {
+                        double cur = std::atan2(double(LoadF(shooter + 540)), double(LoadF(shooter + 536)));
+                        if (cur < -(std::numbers::pi / 2)) cur += 2 * std::numbers::pi;
+                        g_wheelAngle = std::clamp(cur, lo, hi);
+                        g_wheelAnchorX.store(g_x.load(), std::memory_order_relaxed);
+                        g_wheelAnchorY.store(g_y.load(), std::memory_order_relaxed);
+                        g_wheelMode.store(true, std::memory_order_relaxed);
+                    }
+                    g_wheelAngle = std::clamp(g_wheelAngle - (double(wheel) / 120.0) * kWheelStepRad, lo, hi);
+                }
+
+                double t;
+                if (g_wheelMode.load(std::memory_order_relaxed))
+                {
+                    t = g_wheelAngle;
+                }
+                else
+                {
+                    double px = LoadF(shooter + 0x14), py = LoadF(shooter + 0x18);
+                    double tx = (g_x.load() - kScreenX0) / kScreenScale, ty = (g_y.load() - kScreenY0) / kScreenScale;
+                    t = SolveAngle(tx - px, ty - py, GetSettings().mouseAimTrajectory);
+                }
+                StoreF(out, float(std::cos(t)));
+                StoreF(out + 4, float(std::sin(t)));
+                ctx.r3.u64 = 1;
+                return;
+            }
         }
     }
     __imp__sub_823C2A78(ctx, base);
