@@ -10,6 +10,8 @@
 // (the physical allocator's range). Command buffers are big-endian dwords. Memory writes
 // carry an endian-swap mode in the low 2 address bits (0 none, 1 8in16, 2 8in32, 3 16in32).
 #include "runtime.h"
+
+bool IntroSkipHidingScreen();   // skip_intro.cpp
 #include "frame_stats.h"
 #include <windows.h>
 #include "xenos.h"
@@ -442,7 +444,14 @@ namespace
     {
         constexpr auto kPeriod = std::chrono::microseconds(16667);
         auto now = std::chrono::steady_clock::now();
-        if (g_hostVblankMode.load(std::memory_order_relaxed))
+        if (IntroSkipHidingScreen())
+        {
+            constexpr auto kFastPeriod = std::chrono::microseconds(1000);
+            if (now - g_lastVblank < kFastPeriod) return;
+            g_hostVblanksSeen = g_hostVblanks.load(std::memory_order_acquire);
+            g_nextVblank = now + kPeriod;
+        }
+        else if (g_hostVblankMode.load(std::memory_order_relaxed))
         {
             uint64_t h = g_hostVblanks.load(std::memory_order_acquire);
             // Fire once per host vblank (never in bursts); if the host vblanks stop arriving
