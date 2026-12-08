@@ -43,6 +43,8 @@
 #include <vector>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <shlobj.h>
+#include <fstream>
 
 void ClearHostKeys();   // input.cpp
 bool PickGamePackage(HWND owner, std::filesystem::path& file);              // install.cpp
@@ -68,6 +70,7 @@ static void DrawDialogs();
 static void RunAsync(std::function<void()> fn);
 static void InstallFrom(const std::filesystem::path& file);
 static void OpenFolder(const std::filesystem::path& p);
+static void CreateDesktopShortcut();
 static void StartTitleCapture(bool force);
 static void LoadIcons();
 static void PollBackground();
@@ -78,6 +81,7 @@ namespace
     std::atomic<bool> g_open{ false }, g_closed{ false };
     HWND g_hwnd = nullptr;
     ID3D12DescriptorHeap* g_srvHeap = nullptr;
+    ImFont* g_titleFont = nullptr;
     float g_fontScale = 0;                 // window height / 720 the font atlas was built for
     int g_captureRow = -1, g_captureSlot = 0;   // keyboard binding waiting for a key
     std::atomic<bool> g_boot{ false };     // the start screen (before the game runs)
@@ -122,18 +126,71 @@ namespace
         io.Fonts->Clear();
         ImFontConfig cfg;
         cfg.FontDataOwnedByAtlas = false;   // static data
-        io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 19.0f * scale, &cfg);
+        cfg.OversampleH = 2;
+        cfg.OversampleV = 2;
+        io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 18.0f * scale, &cfg);
+        g_titleFont = io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 22.0f * scale, &cfg);
+
         ImGui::GetStyle() = ImGuiStyle();
         ImGui::StyleColorsDark();
         ImGuiStyle& st = ImGui::GetStyle();
-        st.WindowRounding = 8;
-        st.FrameRounding = 5;
-        st.GrabRounding = 5;
-        st.TabRounding = 5;
-        st.WindowPadding = ImVec2(16, 14);
+        st.WindowRounding = 8.0f;
+        st.ChildRounding = 6.0f;
+        st.FrameRounding = 5.0f;
+        st.PopupRounding = 6.0f;
+        st.ScrollbarRounding = 6.0f;
+        st.GrabRounding = 4.0f;
+        st.TabRounding = 5.0f;
+        st.WindowBorderSize = 1.0f;
+        st.ChildBorderSize = 1.0f;
+        st.FrameBorderSize = 0.0f;
+        st.PopupBorderSize = 1.0f;
+        st.WindowPadding = ImVec2(18, 16);
         st.FramePadding = ImVec2(10, 6);
         st.ItemSpacing = ImVec2(10, 8);
-        st.Colors[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.08f, 0.12f, 0.96f);
+        st.ItemInnerSpacing = ImVec2(8, 5);
+        st.ScrollbarSize = 11.0f;
+
+        // Clean neutral dark charcoal palette with one restrained blue accent.
+        ImVec4* c = st.Colors;
+        c[ImGuiCol_Text]                 = ImVec4(0.93f, 0.94f, 0.96f, 1.00f);
+        c[ImGuiCol_TextDisabled]         = ImVec4(0.56f, 0.59f, 0.65f, 1.00f);
+        c[ImGuiCol_WindowBg]             = ImVec4(0.09f, 0.10f, 0.12f, 0.95f);
+        c[ImGuiCol_ChildBg]              = ImVec4(0.11f, 0.12f, 0.14f, 0.65f);
+        c[ImGuiCol_PopupBg]              = ImVec4(0.11f, 0.12f, 0.14f, 0.98f);
+        c[ImGuiCol_Border]               = ImVec4(1.00f, 1.00f, 1.00f, 0.11f);
+        c[ImGuiCol_BorderShadow]         = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+        c[ImGuiCol_FrameBg]              = ImVec4(0.16f, 0.17f, 0.20f, 1.00f);
+        c[ImGuiCol_FrameBgHovered]       = ImVec4(0.21f, 0.23f, 0.27f, 1.00f);
+        c[ImGuiCol_FrameBgActive]        = ImVec4(0.25f, 0.28f, 0.33f, 1.00f);
+        c[ImGuiCol_TitleBg]              = ImVec4(0.09f, 0.10f, 0.12f, 1.00f);
+        c[ImGuiCol_TitleBgActive]        = ImVec4(0.09f, 0.10f, 0.12f, 1.00f);
+        c[ImGuiCol_ScrollbarBg]          = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+        c[ImGuiCol_ScrollbarGrab]        = ImVec4(0.30f, 0.32f, 0.37f, 0.70f);
+        c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.40f, 0.43f, 0.49f, 0.85f);
+        c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(0.50f, 0.54f, 0.62f, 1.00f);
+        c[ImGuiCol_CheckMark]            = ImVec4(0.35f, 0.64f, 0.98f, 1.00f);
+        c[ImGuiCol_SliderGrab]           = ImVec4(0.35f, 0.64f, 0.98f, 0.90f);
+        c[ImGuiCol_SliderGrabActive]     = ImVec4(0.46f, 0.72f, 1.00f, 1.00f);
+        c[ImGuiCol_Button]               = ImVec4(0.18f, 0.20f, 0.24f, 1.00f);
+        c[ImGuiCol_ButtonHovered]        = ImVec4(0.24f, 0.27f, 0.32f, 1.00f);
+        c[ImGuiCol_ButtonActive]         = ImVec4(0.28f, 0.32f, 0.38f, 1.00f);
+        c[ImGuiCol_Header]               = ImVec4(0.22f, 0.38f, 0.62f, 0.65f);
+        c[ImGuiCol_HeaderHovered]        = ImVec4(0.26f, 0.46f, 0.74f, 0.85f);
+        c[ImGuiCol_HeaderActive]         = ImVec4(0.30f, 0.52f, 0.84f, 1.00f);
+        c[ImGuiCol_Separator]            = ImVec4(1.00f, 1.00f, 1.00f, 0.10f);
+        c[ImGuiCol_SeparatorHovered]     = ImVec4(1.00f, 1.00f, 1.00f, 0.22f);
+        c[ImGuiCol_Tab]                  = ImVec4(0.13f, 0.14f, 0.17f, 1.00f);
+        c[ImGuiCol_TabHovered]           = ImVec4(0.22f, 0.25f, 0.30f, 1.00f);
+        c[ImGuiCol_TabSelected]          = ImVec4(0.20f, 0.36f, 0.58f, 1.00f);
+        c[ImGuiCol_TabSelectedOverline]  = ImVec4(0.35f, 0.64f, 0.98f, 1.00f);
+        c[ImGuiCol_PlotHistogram]        = ImVec4(0.35f, 0.64f, 0.98f, 1.00f);
+        c[ImGuiCol_TableHeaderBg]        = ImVec4(0.14f, 0.15f, 0.18f, 1.00f);
+        c[ImGuiCol_TableBorderStrong]    = ImVec4(1.00f, 1.00f, 1.00f, 0.12f);
+        c[ImGuiCol_TableBorderLight]     = ImVec4(1.00f, 1.00f, 1.00f, 0.06f);
+        c[ImGuiCol_TableRowBg]           = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+        c[ImGuiCol_TableRowBgAlt]        = ImVec4(1.00f, 1.00f, 1.00f, 0.03f);
+
         st.ScaleAllSizes(scale);
         g_fontScale = scale;
         ImGui_ImplDX12_InvalidateDeviceObjects();   // the font texture is rebuilt by the next NewFrame
@@ -433,6 +490,10 @@ namespace
             ImGui::EndDisabled();
             ImGui::SameLine();
         }
+        ImGui::BeginDisabled(g_busy.load());
+        if (ImGui::Button("Create desktop shortcut")) RunAsync([] { CreateDesktopShortcut(); });
+        ImGui::EndDisabled();
+        ImGui::SameLine();
         if (ImGui::Button("Reset all settings")) g_confirmReset = true;
         if (g_confirmReset) { ImGui::OpenPopup("Reset all settings?"); g_confirmReset = false; }
         if (ImGui::BeginPopupModal("Reset all settings?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
@@ -449,34 +510,49 @@ namespace
     void InstallStatus()
     {
         bool found = g_gameFound.load();
-        ImGui::PushStyleColor(ImGuiCol_Text, found ? ImVec4(0.55f, 0.9f, 0.6f, 1) : ImVec4(1, 0.75f, 0.35f, 1));
-        ImGui::TextWrapped("%s", found ? "Ready to play." : "The game files are needed: install them from your own Peggle 2 package.");
-        ImGui::PopStyleColor();
         double progress = InstallProgress();
         if (progress >= 0)
         {
             char label[48];
             snprintf(label, sizeof(label), "Installing... %.0f%%", progress * 100);
-            ImGui::ProgressBar(float(progress), ImVec2(-FLT_MIN, 0), label);   // the panel's width
+            ImGui::ProgressBar(float(progress), ImVec2(-FLT_MIN, 0), label);
         }
         else
         {
+            const char* btnLabel = found ? "Reinstall from package..." : "Install from package...";
+            const char* scLabel = "Desktop shortcut";
+            float padX = ImGui::GetStyle().FramePadding.x * 2.0f + 6.0f * g_fontScale;
+            float btnW = ImGui::CalcTextSize(btnLabel).x + padX;
+            float scW = found ? (ImGui::CalcTextSize(scLabel).x + padX) : 0.0f;
+            float totalRight = btnW + (found ? scW + ImGui::GetStyle().ItemSpacing.x : 0.0f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::PushStyleColor(ImGuiCol_Text, found ? ImVec4(0.55f, 0.88f, 0.62f, 1.0f) : ImVec4(0.95f, 0.78f, 0.42f, 1.0f));
+            ImGui::TextUnformatted(found ? "Ready to play." : "Game files needed: install from your Peggle 2 package.");
+            ImGui::PopStyleColor();
+            ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 12.0f * g_fontScale, ImGui::GetContentRegionMax().x - totalRight));
             ImGui::BeginDisabled(g_busy.load());
-            if (ImGui::Button(found ? "Reinstall from package..." : "Install from package..."))
+            if (found)
+            {
+                if (ImGui::Button(scLabel, ImVec2(scW, 0))) RunAsync([] { CreateDesktopShortcut(); });
+                ImGui::SameLine();
+            }
+            if (ImGui::Button(btnLabel, ImVec2(btnW, 0)))
                 RunAsync([] {
                     std::filesystem::path file;
                     if (PickGamePackage(g_hwnd, file)) InstallFrom(file);
                 });
             ImGui::EndDisabled();
+            if (!found)
+                Hint("Pick or drop the long hex file under Content\\...\\58411436\\000D0000 onto this window.");
         }
-        if (!found && progress < 0)
-            Hint("It is the file with a long hexadecimal name under Content\\...\\58411436\\000D0000. You can also drop it onto this window.");
+        ImGui::Spacing();
     }
 
     void DrawUi(unsigned width, unsigned height)
     {
         ImGuiViewport* vp = ImGui::GetMainViewport();
         ImVec2 end(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
         bool boot = g_boot.load();
         if (boot && g_art)
         {
@@ -488,47 +564,74 @@ namespace
             ImVec2 uv0(0, 0), uv1(1, kArtTop);
             if (vr > ar) { float v = kArtTop * ar / vr; uv0.y = (kArtTop - v) * 0.5f; uv1.y = uv0.y + v; }
             else { float u = vr / ar; uv0.x = (1 - u) * 0.5f; uv1.x = 1 - uv0.x; }
-            ImGui::GetBackgroundDrawList()->AddImage(ImTextureID(g_artSrv.ptr), vp->Pos, end, uv0, uv1);
-        }
-        // Dim what's behind the panel (the game, or the art).
-        ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos, end, IM_COL32(0, 0, 0, boot ? 90 : 120));
-        ImVec2 size(std::min(vp->Size.x * 0.9f, 760.0f * g_fontScale), vp->Size.y * 0.9f);
-        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-        if (g_focusFirst) { ImGui::SetNextWindowFocus(); g_focusFirst = false; }
-        ImGui::Begin(boot ? "Peggle 2" : "Peggle 2 settings", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-        Settings& s = GetSettings();
-        if (boot) InstallStatus();
-        if (ImGui::BeginTabBar("tabs"))
-        {
-            if (ImGui::BeginTabItem("Controls")) { ImGui::BeginChild("c", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); ControlsTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Mouse")) { ImGui::BeginChild("m", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); MouseTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Display")) { ImGui::BeginChild("d", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); DisplayTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Gameplay")) { ImGui::BeginChild("g", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); GameplayTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Achievements")) { ImGui::BeginChild("a", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); AchievementsTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("About")) { ImGui::BeginChild("b", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); AboutTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
-            ImGui::EndTabBar();
-        }
-        ImGui::Separator();
-        if (boot)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.55f, 0.22f, 1));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.68f, 0.30f, 1));
-            ImGui::BeginDisabled(!g_gameFound.load() || g_busy.load());
-            if (ImGui::Button("  Play  ")) g_bootResult = 1;
-            ImGui::EndDisabled();
-            ImGui::PopStyleColor(2);
-            if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
-            ImGui::SameLine();
-            if (ImGui::Button("Quit")) g_bootResult = 2;
-            ImGui::SameLine();
-            ImGui::Checkbox("Don't show this at startup (F1 opens the settings in game)", &s.skipLauncher);
+            bg->AddImage(ImTextureID(g_artSrv.ptr), vp->Pos, end, uv0, uv1);
+            bg->AddRectFilled(vp->Pos, end, IM_COL32(0, 0, 0, 110));
         }
         else
         {
-            if (ImGui::Button("Back to the game")) OverlayToggle();
+            bg->AddRectFilled(vp->Pos, end, boot ? IM_COL32(13, 14, 17, 255) : IM_COL32(0, 0, 0, 130));
+        }
+
+        float s = g_fontScale;
+        ImVec2 size(std::min(vp->Size.x * 0.90f, 780.0f * s), std::min(vp->Size.y * 0.90f, 640.0f * s));
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        if (g_focusFirst) { ImGui::SetNextWindowFocus(); g_focusFirst = false; }
+        ImGui::Begin(boot ? "Peggle 2##main" : "Peggle 2 settings##main", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+
+        // Clean title row with right-aligned version string.
+        {
+            if (g_titleFont) ImGui::PushFont(g_titleFont);
+            ImGui::TextUnformatted(boot ? "Peggle 2" : "Peggle 2 Settings");
+            if (g_titleFont) ImGui::PopFont();
+            const char* ver = PortVersion();
+            float verW = ImGui::CalcTextSize(ver).x + 6.0f * s;
+            ImGui::SameLine(ImGui::GetContentRegionMax().x - verW);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f * s);
+            ImGui::TextDisabled("%s", ver);
+            ImGui::Separator();
+            ImGui::Spacing();
+        }
+
+        Settings& set = GetSettings();
+        if (boot) InstallStatus();
+        float footerH = ImGui::GetFrameHeightWithSpacing() * 1.6f;
+        if (ImGui::BeginTabBar("tabs"))
+        {
+            if (ImGui::BeginTabItem("Controls")) { ImGui::BeginChild("c", ImVec2(0, -footerH), ImGuiChildFlags_Borders); ControlsTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Mouse")) { ImGui::BeginChild("m", ImVec2(0, -footerH), ImGuiChildFlags_Borders); MouseTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Display")) { ImGui::BeginChild("d", ImVec2(0, -footerH), ImGuiChildFlags_Borders); DisplayTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Gameplay")) { ImGui::BeginChild("g", ImVec2(0, -footerH), ImGuiChildFlags_Borders); GameplayTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Achievements")) { ImGui::BeginChild("a", ImVec2(0, -footerH), ImGuiChildFlags_Borders); AchievementsTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("About")) { ImGui::BeginChild("b", ImVec2(0, -footerH), ImGuiChildFlags_Borders); AboutTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            ImGui::EndTabBar();
+        }
+        ImGui::Spacing();
+        if (boot)
+        {
+            ImVec2 playSize(110.0f * s, 32.0f * s);
+            ImVec2 quitSize(76.0f * s, 32.0f * s);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.52f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.64f, 0.30f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.44f, 0.20f, 1.0f));
+            ImGui::BeginDisabled(!g_gameFound.load() || g_busy.load());
+            if (ImGui::Button("Play", playSize)) g_bootResult = 1;
+            ImGui::EndDisabled();
+            ImGui::PopStyleColor(3);
+            if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
             ImGui::SameLine();
-            ImGui::TextDisabled("F1 or Esc closes the settings and saves them.");
+            if (ImGui::Button("Quit", quitSize)) g_bootResult = 2;
+            ImGui::SameLine(0, 14.0f * s);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f * s);
+            ImGui::Checkbox("Don't show at startup (F1 in-game)", &set.skipLauncher);
+        }
+        else
+        {
+            if (ImGui::Button("Back to game", ImVec2(126.0f * s, 32.0f * s))) OverlayToggle();
+            ImGui::SameLine(0, 12.0f * s);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f * s);
+            ImGui::TextDisabled("F1 or Esc closes and saves settings.");
         }
         DrawDialogs();
         ImGui::End();
@@ -877,6 +980,76 @@ static void OpenFolder(const std::filesystem::path& p)
     std::error_code ec;
     std::filesystem::create_directories(p, ec);
     ShellExecuteW(nullptr, L"open", p.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Wrap a PNG (e.g. game/SmallLogo.png) into a Vista+ .ico file (ICONDIR + ICONDIRENTRY + PNG bytes).
+static bool BuildIcoFromPng(const std::filesystem::path& pngPath, const std::filesystem::path& icoPath)
+{
+    std::ifstream in(pngPath, std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    static const uint8_t kSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (png.size() < 24 || memcmp(png.data(), kSig, 8) != 0) return false;
+    uint32_t w = (uint32_t(png[16]) << 24) | (uint32_t(png[17]) << 16) | (uint32_t(png[18]) << 8) | png[19];
+    uint32_t h = (uint32_t(png[20]) << 24) | (uint32_t(png[21]) << 16) | (uint32_t(png[22]) << 8) | png[23];
+    uint32_t dataSize = uint32_t(png.size());
+    uint32_t dataOffset = 22;
+    uint8_t hdr[22] = {
+        0, 0, 1, 0, 1, 0,
+        uint8_t(w % 256), uint8_t(h % 256), 0, 0,
+        1, 0, 32, 0,
+        uint8_t(dataSize & 0xFF), uint8_t((dataSize >> 8) & 0xFF), uint8_t((dataSize >> 16) & 0xFF), uint8_t((dataSize >> 24) & 0xFF),
+        uint8_t(dataOffset & 0xFF), uint8_t((dataOffset >> 8) & 0xFF), uint8_t((dataOffset >> 16) & 0xFF), uint8_t((dataOffset >> 24) & 0xFF),
+    };
+    std::error_code ec;
+    std::filesystem::create_directories(icoPath.parent_path(), ec);
+    std::ofstream out(icoPath, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write((const char*)hdr, sizeof(hdr));
+    out.write((const char*)png.data(), std::streamsize(png.size()));
+    return out.good();
+}
+
+static void CreateDesktopShortcut()
+{
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool didCo = SUCCEEDED(hrCo);
+
+    PWSTR desktopW = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &desktopW)) || !desktopW)
+    {
+        if (didCo) CoUninitialize();
+        OverlayMessage("Desktop shortcut", "Could not locate your Desktop folder.");
+        return;
+    }
+    std::filesystem::path lnkPath = std::filesystem::path(desktopW) / L"Peggle 2.lnk";
+    CoTaskMemFree(desktopW);
+
+    wchar_t selfW[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, selfW, MAX_PATH);
+    std::filesystem::path workDir = PortDir();
+
+    // Prefer the player's installed SmallLogo.png converted to userdata/peggle2.ico.
+    std::filesystem::path iconPath = selfW;
+    std::filesystem::path logo = (!g_startGameDir.empty() ? g_startGameDir : (workDir / "game")) / "SmallLogo.png";
+    std::filesystem::path ico = workDir / "userdata" / "peggle2.ico";
+    if (BuildIcoFromPng(logo, ico)) iconPath = ico;
+
+    IShellLinkW* sl = nullptr;
+    IPersistFile* pf = nullptr;
+    bool ok = SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&sl))) &&
+              SUCCEEDED(sl->SetPath(selfW)) &&
+              SUCCEEDED(sl->SetWorkingDirectory(workDir.wstring().c_str())) &&
+              SUCCEEDED(sl->SetDescription(L"Peggle 2")) &&
+              SUCCEEDED(sl->SetIconLocation(iconPath.wstring().c_str(), 0)) &&
+              SUCCEEDED(sl->QueryInterface(IID_PPV_ARGS(&pf))) &&
+              SUCCEEDED(pf->Save(lnkPath.wstring().c_str(), TRUE));
+    if (pf) pf->Release();
+    if (sl) sl->Release();
+    if (didCo) CoUninitialize();
+
+    if (ok) OverlayMessage("Desktop shortcut", "Created \"Peggle 2\" shortcut on your Desktop.");
+    else OverlayMessage("Desktop shortcut", "Could not create the Desktop shortcut.");
 }
 
 bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int framesInFlight)
