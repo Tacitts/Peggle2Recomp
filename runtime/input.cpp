@@ -136,6 +136,7 @@ namespace
         // click is B. Aiming with the stick, keys or D-pad hands the aim back
         // from the pointer (mouse_aim.cpp) until the mouse moves again.
         if (MouseAimFireDown()) p.wButtons |= 0x1000;
+        if (MouseAimSpeedUpDown()) p.wButtons |= 0x4000;
         if (MouseAimBackDown()) p.wButtons |= 0x2000;
         if (p.wButtons & 0x1000) MouseAimSawA();
         OverlayFilterPad(p);   // the F1 overlay has the input (settings_overlay.cpp)
