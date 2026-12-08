@@ -28,6 +28,9 @@ const std::vector<AchievementDef>& Achievements();
 const std::vector<uint8_t>* AchievementImage(uint32_t imageId);
 // The game earned achievement `id` (guest thread): record it and queue a pop-up.
 void AwardAchievement(uint32_t id);
+// A sample pop-up with the current sound and volume; nothing is unlocked (the settings' test button).
+void PreviewAchievementPopup();
 // For the renderer: the pop-up to show now, if any (title line, detail line).
-bool CurrentAchievementPopup(std::string& title, std::string& detail);
+// achievementId (optional): the achievement's id, for its icon (0xFFFFFFFF: none).
+bool CurrentAchievementPopup(std::string& title, std::string& detail, uint32_t* achievementId = nullptr);
 uint32_t XboxLanguageId();   // kernel.cpp: the language the game is told

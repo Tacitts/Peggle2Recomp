@@ -144,11 +144,13 @@ void LoadPortSettings()
     B("controls.vibration", s.vibration);
     I("controls.vibration_strength", s.vibrationStrength, 0, 100);
     B("gameplay.skip_intro", s.skipIntro);
+    B("launcher.skip", s.skipLauncher);
     B("controls.mouse_aim", s.mouseAim);
     B("controls.mouse_aim_trajectory", s.mouseAimTrajectory);
     B("controls.hide_cursor_in_gameplay", s.hideCursorInGameplay);
     B("controls.confine_cursor", s.confineCursor);
     B("extras.achievement_popups", s.achievementPopups);
+    B("extras.popup_icon", s.popupIcon);
     S("extras.popup_sound", s.popupSound);
     I("extras.popup_volume", s.popupVolume, 0, 100);
     S("extras.update_mode", s.updateMode);
@@ -163,6 +165,7 @@ bool SavePortSettings()
     std::ostringstream o;
     auto b = [](bool v) { return v ? "true" : "false"; };
     o << "# Peggle 2 recompiled: settings (written by the launcher; safe to edit by hand)\n\n";
+    o << "[launcher]\nskip = " << b(s.skipLauncher) << "\n\n";
     o << "[display]\nfullscreen = " << b(s.fullscreen) << "\nmonitor = " << s.monitor
       << "\nwindow_width = " << s.windowWidth << "\nwindow_height = " << s.windowHeight
       << "\nlast_x = " << s.lastX << "\nlast_y = " << s.lastY << "\nlast_width = " << s.lastW << "\nlast_height = " << s.lastH
@@ -185,7 +188,8 @@ bool SavePortSettings()
       << "\nvibration_strength = " << s.vibrationStrength << "\nmouse_aim = " << b(s.mouseAim)
       << "\nmouse_aim_trajectory = " << b(s.mouseAimTrajectory) << "\nhide_cursor_in_gameplay = " << b(s.hideCursorInGameplay)
       << "\nconfine_cursor = " << b(s.confineCursor) << "\n\n";
-    o << "[extras]\nachievement_popups = " << b(s.achievementPopups) << "\npopup_sound = \"" << s.popupSound << "\""
+    o << "[extras]\nachievement_popups = " << b(s.achievementPopups) << "\npopup_icon = " << b(s.popupIcon)
+      << "\npopup_sound = \"" << s.popupSound << "\""
       << "\npopup_volume = " << s.popupVolume << "\nupdate_mode = " << s.updateMode
       << "\nlast_update_check = " << s.lastUpdateCheck << "\n";
     std::ofstream f(SettingsPath(), std::ios::binary | std::ios::trunc);

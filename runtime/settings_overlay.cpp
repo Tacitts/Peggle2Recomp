@@ -1,0 +1,1058 @@
+// Settings overlay: the port's settings inside the game's frame (Dear ImGui, D3D12 + Win32
+// backends), drawn by the renderer on its own thread, which also pumps the game window's messages.
+//
+// Also draws the F2 frame counter, the F3 performance overlay (with a frame-time graph) and the
+// achievement pop-up over the game; those take no input and never change the pointer.
+//
+// Two uses: the start screen (RunBootSettings, before the game starts, over the title art the
+// launcher captured; Play starts the game, launcher.skip goes straight to it next time) and F1
+// while playing. The game keeps running underneath; while it is open the game gets no input (keys,
+// mouse and controller go to the overlay) and the pointer is shown. Changes apply as they are made
+// where the game reads them live (bindings, controller, mouse, VSync, stretch, texture filtering,
+// FXAA); fullscreen and the F2/F3 overlays when it closes; the rest is marked as applying at the
+// next start. Settings are saved to peggle2_settings.ini when it closes.
+#include "runtime.h"
+#include "settings.h"
+#include "settings_overlay.h"
+#include "mouse_aim.h"
+#include "achievements.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d12.h>
+#include <xinput.h>
+
+#include "imgui.h"
+#include "backends/imgui_impl_dx12.h"
+#include "backends/imgui_impl_win32.h"
+
+#include <wincodec.h>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <ctime>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <thread>
+#include <vector>
+#include <shellapi.h>
+#include <commdlg.h>
+
+void ClearHostKeys();   // input.cpp
+bool PickGamePackage(HWND owner, std::filesystem::path& file);              // install.cpp
+bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& error);   // install.cpp
+double InstallProgress();                                                  // install.cpp: 0..1 while installing
+void CheckForUpdates(bool interactive);                                    // updater.cpp
+const char* PortVersion();                                                 // updater.cpp
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+#include "font_roboto_medium.inc"
+
+// Dialogs shown by the overlay for worker threads (OverlayMessage / OverlayAsk), one at a time.
+namespace
+{
+    struct Dialog { std::string title, text; bool question = false; int answer = -1; };   // answer: -1 pending, 0 no/OK, 1 yes
+    std::mutex g_dialogLock;
+    std::condition_variable g_dialogCv;
+    std::deque<Dialog*> g_dialogs;
+}
+
+static int ShowDialog(const std::string& title, const std::string& text, bool question);
+static void DrawDialogs();
+static void RunAsync(std::function<void()> fn);
+static void InstallFrom(const std::filesystem::path& file);
+static void OpenFolder(const std::filesystem::path& p);
+static void StartTitleCapture(bool force);
+static void LoadIcons();
+static void PollBackground();
+
+namespace
+{
+    bool g_ready = false;
+    std::atomic<bool> g_open{ false }, g_closed{ false };
+    HWND g_hwnd = nullptr;
+    ID3D12DescriptorHeap* g_srvHeap = nullptr;
+    float g_fontScale = 0;                 // window height / 720 the font atlas was built for
+    int g_captureRow = -1, g_captureSlot = 0;   // keyboard binding waiting for a key
+    std::atomic<bool> g_boot{ false };     // the start screen (before the game runs)
+    std::atomic<int> g_bootResult{ 0 };    // 1 = Play, 2 = Quit
+    ID3D12Resource* g_art = nullptr;       // userdata/launcher_title.png, the start screen's backdrop
+    D3D12_GPU_DESCRIPTOR_HANDLE g_artSrv{};
+    float g_artW = 0, g_artH = 0;
+    ID3D12Device* g_device = nullptr;
+    ID3D12CommandQueue* g_queue = nullptr;
+    constexpr UINT kHeapSlots = 64;        // 0 font, 1 title art, 2.. achievement icons
+    std::vector<ID3D12Resource*> g_textures;   // kept alive while the process runs (art, icons)
+    std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> g_icons;   // per achievement (ptr 0: none)
+    bool g_iconsLoaded = false;
+    std::filesystem::path g_startGameDir;       // the installed game (start screen)
+    std::atomic<bool> g_gameFound{ false };
+    std::atomic<bool> g_busy{ false };     // a dialog (install, file picker, update check) is open
+    std::atomic<bool> g_installed{ false };    // set by the install worker: refresh on the render thread
+    HANDLE g_capture = nullptr;            // the hidden run that captures the title art
+    ULONGLONG g_captureStart = 0;
+    bool g_confirmReset = false;
+    bool g_focusFirst = false;
+
+    std::string KeyName(int vk)
+    {
+        if (vk <= 0) return "-";
+        switch (vk)
+        {
+        case VK_LEFT: return "Left"; case VK_RIGHT: return "Right"; case VK_UP: return "Up"; case VK_DOWN: return "Down";
+        case VK_SHIFT: return "Shift"; case VK_CONTROL: return "Ctrl"; case VK_MENU: return "Alt";
+        case VK_RETURN: return "Enter"; case VK_SPACE: return "Space"; case VK_ESCAPE: return "Esc";
+        case VK_TAB: return "Tab"; case VK_BACK: return "Backspace";
+        }
+        UINT sc = MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC);
+        char buf[64] = "";
+        if (sc && GetKeyNameTextA(LONG(sc << 16), buf, sizeof(buf)) > 0) return buf;
+        return "Key " + std::to_string(vk);
+    }
+
+    void BuildFonts(float scale)
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        io.Fonts->Clear();
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = false;   // static data
+        io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 19.0f * scale, &cfg);
+        ImGui::GetStyle() = ImGuiStyle();
+        ImGui::StyleColorsDark();
+        ImGuiStyle& st = ImGui::GetStyle();
+        st.WindowRounding = 8;
+        st.FrameRounding = 5;
+        st.GrabRounding = 5;
+        st.TabRounding = 5;
+        st.WindowPadding = ImVec2(16, 14);
+        st.FramePadding = ImVec2(10, 6);
+        st.ItemSpacing = ImVec2(10, 8);
+        st.Colors[ImGuiCol_WindowBg] = ImVec4(0.07f, 0.08f, 0.12f, 0.96f);
+        st.ScaleAllSizes(scale);
+        g_fontScale = scale;
+        ImGui_ImplDX12_InvalidateDeviceObjects();   // the font texture is rebuilt by the next NewFrame
+    }
+
+    bool Combo(const char* label, int* value, const std::initializer_list<std::pair<const char*, int>>& items)
+    {
+        const char* current = "?";
+        for (auto& [name, v] : items) if (v == *value) current = name;
+        bool changed = false;
+        if (ImGui::BeginCombo(label, current))
+        {
+            for (auto& [name, v] : items)
+                if (ImGui::Selectable(name, v == *value)) { *value = v; changed = true; }
+            ImGui::EndCombo();
+        }
+        return changed;
+    }
+
+    // Explanations: under the option they belong to, indented, in full sentences.
+    void Hint(const char* text)
+    {
+        ImGui::Indent();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", text);
+        ImGui::PopTextWrapPos();
+        ImGui::Unindent();
+    }
+
+    // Options the game reads only when it starts. Not shown on the start screen: there, every
+    // setting is in place when Play starts the game.
+    void RestartNote()
+    {
+        if (g_boot.load()) return;
+        ImGui::SameLine();
+        ImGui::TextDisabled("(takes effect the next time the game starts)");
+    }
+
+    void ControlsTab(Settings& s)
+    {
+        ImGui::SeparatorText("Keyboard");
+        Hint(g_captureRow >= 0 ? "Press a key for the highlighted control. Esc cancels, Delete clears it."
+                               : "Click a key to change it.");
+        if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+        {
+            ImGui::TableSetupColumn("Control");
+            ImGui::TableSetupColumn("Key 1");
+            ImGui::TableSetupColumn("Key 2");
+            ImGui::TableHeadersRow();
+            for (int i = 0; i < kKeyControlCount; i++)
+            {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(kKeyControls[i].name);
+                for (int k = 0; k < 2; k++)
+                {
+                    ImGui::TableNextColumn();
+                    bool capturing = g_captureRow == i && g_captureSlot == k;
+                    std::string label = (capturing ? std::string("...") : KeyName(s.keys[i][k])) + "##k" + std::to_string(i) + "_" + std::to_string(k);
+                    if (capturing) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.1f, 1));
+                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) { g_captureRow = i; g_captureSlot = k; }
+                    if (capturing) ImGui::PopStyleColor();
+                }
+            }
+            ImGui::EndTable();
+        }
+        if (ImGui::Button("Default keys")) { Settings d; memcpy(s.keys, d.keys, sizeof(d.keys)); }
+
+        ImGui::SeparatorText("Controller");
+        Hint("Choose which of your controller's buttons acts as each game button.");
+        if (ImGui::BeginTable("pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+        {
+            ImGui::TableSetupColumn("Game button");
+            ImGui::TableSetupColumn("Your button");
+            ImGui::TableHeadersRow();
+            for (int b = 0; b < 16; b++)
+            {
+                if (!kButtonNames[b] || !*kButtonNames[b]) continue;
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(kButtonNames[b]);
+                ImGui::TableNextColumn();
+                int cur = -1;
+                for (int h = 0; h < 16; h++) if (s.buttonMap[b] & (1u << h)) { cur = h; break; }
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                std::string id = "##pad" + std::to_string(b);
+                if (ImGui::BeginCombo(id.c_str(), cur < 0 ? "(none)" : kButtonNames[cur]))
+                {
+                    if (ImGui::Selectable("(none)", cur < 0)) s.buttonMap[b] = 0;
+                    for (int h = 0; h < 16; h++)
+                        if (kButtonNames[h] && *kButtonNames[h] && ImGui::Selectable(kButtonNames[h], cur == h)) s.buttonMap[b] = uint16_t(1u << h);
+                    ImGui::EndCombo();
+                }
+            }
+            ImGui::EndTable();
+        }
+        if (ImGui::Button("Default buttons")) for (int i = 0; i < 16; i++) s.buttonMap[i] = uint16_t(1u << i);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        Combo("Stick deadzone", &s.deadzone, { { "None (game decides)", 0 }, { "5%", 5 }, { "10%", 10 }, { "15%", 15 }, { "20%", 20 }, { "25%", 25 }, { "30%", 30 } });
+        ImGui::Checkbox("Invert aim X", &s.invertLX);
+        ImGui::SameLine(ImGui::GetFontSize() * 10);
+        ImGui::Checkbox("Invert aim Y", &s.invertLY);
+        ImGui::Checkbox("Vibration", &s.vibration);
+        ImGui::SameLine(ImGui::GetFontSize() * 10);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
+        Combo("Strength", &s.vibrationStrength, { { "25%", 25 }, { "50%", 50 }, { "75%", 75 }, { "100%", 100 } });
+    }
+
+    void MouseTab(Settings& s)
+    {
+        ImGui::SeparatorText("Aiming and clicking");
+        ImGui::Checkbox("Aim and click with the mouse", &s.mouseAim);
+        Hint("Left click is A: it fires, and presses the button under the pointer in menus. Right click is B: back.");
+        ImGui::BeginDisabled(!s.mouseAim);
+        ImGui::Checkbox("Ball path passes through the pointer", &s.mouseAimTrajectory);
+        Hint("When off, the cannon points straight at the pointer instead.");
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Pointer");
+        ImGui::Checkbox("Hide the pointer during gameplay", &s.hideCursorInGameplay);
+        Hint("It stays visible in menus and while the game is paused.");
+        ImGui::Checkbox("Keep the pointer inside the game window", &s.confineCursor);
+        Hint("Released while the game is in the background (Alt+Tab) or minimized.");
+    }
+
+    void DisplayTab(Settings& s)
+    {
+        ImGui::Checkbox("Fullscreen (F11)", &s.fullscreen);
+        ImGui::Checkbox("Stretch to the window (no bars)", &s.stretch);
+        ImGui::Checkbox("VSync", &s.vsync);
+        ImGui::SeparatorText("Graphics");
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        Combo("Render resolution", &s.renderScale, { { "Window size", 1 }, { "2x (supersampled)", 2 }, { "3x (supersampled)", 3 }, { "4x (supersampled)", 4 } });
+        ImGui::Checkbox("FXAA", &s.fxaa);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        Combo("Texture filtering", &s.anisotropy, { { "Bilinear", 1 }, { "2x anisotropic", 2 }, { "4x anisotropic", 4 }, { "8x anisotropic", 8 }, { "16x anisotropic", 16 } });
+    }
+
+    void GameplayTab(Settings& s)
+    {
+        ImGui::Checkbox("60 fps (game speed unchanged)", &s.fps60);
+        RestartNote();
+        ImGui::Checkbox("Frame counter (F2)", &s.fpsCounter);
+        ImGui::Checkbox("Performance overlay (F3)", &s.perfOverlay);
+        ImGui::Checkbox("Skip the intro (start at the main menu)", &s.skipIntro);
+        RestartNote();
+        static const std::pair<const char*, const char*> langs[] = { { "System default", "auto" }, { "English", "en" }, { "French", "fr" },
+                                                                    { "German", "de" }, { "Spanish", "es" }, { "Italian", "it" }, { "Portuguese", "pt" } };
+        const char* cur = s.language.c_str();
+        for (auto& [name, code] : langs) if (s.language == code) cur = name;
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        if (ImGui::BeginCombo("Language", cur))
+        {
+            for (auto& [name, code] : langs) if (ImGui::Selectable(name, s.language == code)) s.language = code;
+            ImGui::EndCombo();
+        }
+        RestartNote();
+        int trial = s.trial ? 1 : 0;
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        if (Combo("Edition", &trial, { { "Full game", 0 }, { "Trial", 1 } })) s.trial = trial != 0;
+        RestartNote();
+        Hint("Trial plays the game as its Xbox Live Arcade demo.");
+        ImGui::SeparatorText("Keys while playing");
+        Hint("F1: settings.  F2: frame counter.  F3: performance overlay.  F11 or Alt+Enter: fullscreen.  F12: screenshot.");
+    }
+
+    void AchievementsTab(Settings& s)
+    {
+        const auto& list = Achievements();
+        if (list.empty())
+        {
+            ImGui::TextUnformatted("Achievements appear here once the game files are installed.");
+        }
+        else
+        {
+            if (!g_iconsLoaded) LoadIcons();
+            uint32_t total = 0, score = 0, unlocked = 0;
+            for (auto& a : list) { total += a.gamerscore; if (a.unlockedAt) { unlocked++; score += a.gamerscore; } }
+            ImGui::Text("%u of %zu unlocked  -  %u of %u G", unlocked, list.size(), score, total);
+            float icon = ImGui::GetFontSize() * 2.2f;
+            if (ImGui::BeginTable("ach", 4, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_ScrollY,
+                                  ImVec2(0, ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 3.8f)))
+            {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("Achievement", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                ImGui::TableSetupColumn("Description", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+                ImGui::TableSetupColumn("G", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 2);
+                ImGui::TableSetupColumn("Unlocked", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 5.5f);
+                ImGui::TableHeadersRow();
+                for (size_t i = 0; i < list.size(); i++)
+                {
+                    const AchievementDef& a = list[i];
+                    bool hide = a.secret && !a.unlockedAt;
+                    ImGui::TableNextRow(0, icon);
+                    ImGui::TableNextColumn();
+                    if (i < g_icons.size() && g_icons[i].ptr)
+                    {
+                        ImVec4 tint = a.unlockedAt ? ImVec4(1, 1, 1, 1) : ImVec4(0.45f, 0.45f, 0.45f, 1);
+                        ImGui::Image(ImTextureID(g_icons[i].ptr), ImVec2(icon, icon), ImVec2(0, 0), ImVec2(1, 1), tint);
+                        ImGui::SameLine();
+                    }
+                    ImGui::TextWrapped("%s", hide ? "Secret achievement" : a.name.c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::TextWrapped("%s", hide ? "Keep playing to unlock it."
+                                                  : (a.unlockedAt || a.lockedDescription.empty() ? a.description : a.lockedDescription).c_str());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%u", a.gamerscore);
+                    ImGui::TableNextColumn();
+                    if (a.unlockedAt)
+                    {
+                        time_t t = time_t(a.unlockedAt);
+                        tm lt{};
+                        localtime_s(&lt, &t);
+                        char when[32];
+                        strftime(when, sizeof(when), "%Y-%m-%d", &lt);
+                        ImGui::TextUnformatted(when);
+                    }
+                    else ImGui::TextDisabled("-");
+                }
+                ImGui::EndTable();
+            }
+        }
+        ImGui::Checkbox("Pop-up when an achievement unlocks", &s.achievementPopups);
+        ImGui::SameLine();
+        ImGui::Checkbox("With its picture", &s.popupIcon);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
+        Combo("Volume", &s.popupVolume, { { "Silent", 0 }, { "25%", 25 }, { "50%", 50 }, { "80%", 80 }, { "100%", 100 } });
+        ImGui::Text("Sound: %s", s.popupSound.empty() ? "built-in chime" : s.popupSound.c_str());
+        ImGui::SameLine();
+        ImGui::BeginDisabled(g_busy.load());
+        if (ImGui::Button("Choose .wav..."))
+            RunAsync([] {
+                wchar_t file[MAX_PATH] = L"";
+                OPENFILENAMEW ofn{ sizeof(ofn) };
+                ofn.hwndOwner = g_hwnd;
+                ofn.lpstrFilter = L"WAV sound (*.wav)\0*.wav\0";
+                ofn.lpstrFile = file;
+                ofn.nMaxFile = MAX_PATH;
+                ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                if (!GetOpenFileNameW(&ofn)) return;
+                int n = WideCharToMultiByte(CP_UTF8, 0, file, -1, nullptr, 0, nullptr, nullptr);
+                std::string u(size_t(n - 1), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, file, -1, u.data(), n, nullptr, nullptr);
+                GetSettings().popupSound = u;
+            });
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Built-in chime")) s.popupSound.clear();
+        if (ImGui::Button("Test pop-up")) PreviewAchievementPopup();
+        ImGui::SameLine();
+        ImGui::TextDisabled("Shows a sample pop-up with the sound above. Nothing is unlocked.");
+    }
+
+    void AboutTab(Settings& s)
+    {
+        ImGui::TextUnformatted("Peggle 2 recompiled: a native PC port of the Xbox 360 game, made by static recompilation.");
+        Hint("It needs your own copy of the Xbox Live Arcade game. Saves and settings stay on this PC.");
+        ImGui::Text("Version %s", PortVersion());
+        ImGui::Spacing();
+        static const std::pair<const char*, const char*> modes[] = { { "Ask before updating", "ask" }, { "Update automatically", "auto" }, { "Off", "off" } };
+        const char* cur = s.updateMode.c_str();
+        for (auto& [name, code] : modes) if (s.updateMode == code) cur = name;
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 11);
+        if (ImGui::BeginCombo("Updates", cur))
+        {
+            for (auto& [name, code] : modes) if (ImGui::Selectable(name, s.updateMode == code)) s.updateMode = code;
+            ImGui::EndCombo();
+        }
+        if (g_boot.load())   // updating replaces the running program: only before the game starts
+        {
+            ImGui::SameLine();
+            ImGui::BeginDisabled(g_busy.load());
+            if (ImGui::Button("Check now")) RunAsync([] { SavePortSettings(); CheckForUpdates(true); });
+            ImGui::EndDisabled();
+        }
+        ImGui::SeparatorText("Folders");
+        if (ImGui::Button("Save folder")) OpenFolder(PortDir() / "userdata");
+        ImGui::SameLine();
+        if (ImGui::Button("Game folder")) OpenFolder(g_gameFound.load() ? g_startGameDir : PortDir());
+        ImGui::SameLine();
+        if (ImGui::Button("Logs")) OpenFolder(PortDir());
+        ImGui::SameLine();
+        if (ImGui::Button("Crash reports")) OpenFolder(PortDir() / "crashes");
+        ImGui::SameLine();
+        if (ImGui::Button("Settings file"))
+        {
+            SavePortSettings();
+            ShellExecuteW(nullptr, L"open", L"notepad.exe", SettingsPath().wstring().c_str(), nullptr, SW_SHOWNORMAL);
+        }
+        ImGui::SeparatorText("Maintenance");
+        if (g_boot.load())
+        {
+            ImGui::BeginDisabled(!g_gameFound.load() || g_capture != nullptr);
+            if (ImGui::Button(g_capture ? "Capturing the title art..." : "Recapture title art")) StartTitleCapture(true);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
+        if (ImGui::Button("Reset all settings")) g_confirmReset = true;
+        if (g_confirmReset) { ImGui::OpenPopup("Reset all settings?"); g_confirmReset = false; }
+        if (ImGui::BeginPopupModal("Reset all settings?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            ImGui::TextUnformatted("Every setting goes back to its default, key bindings included.");
+            if (ImGui::Button("Reset")) { ResetPortSettings(); ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+        }
+    }
+
+    // Start screen: whether the game is installed, and installing it from the player's package.
+    void InstallStatus()
+    {
+        bool found = g_gameFound.load();
+        ImGui::PushStyleColor(ImGuiCol_Text, found ? ImVec4(0.55f, 0.9f, 0.6f, 1) : ImVec4(1, 0.75f, 0.35f, 1));
+        ImGui::TextWrapped("%s", found ? "Ready to play." : "The game files are needed: install them from your own Peggle 2 package.");
+        ImGui::PopStyleColor();
+        double progress = InstallProgress();
+        if (progress >= 0)
+        {
+            char label[48];
+            snprintf(label, sizeof(label), "Installing... %.0f%%", progress * 100);
+            ImGui::ProgressBar(float(progress), ImVec2(-FLT_MIN, 0), label);   // the panel's width
+        }
+        else
+        {
+            ImGui::BeginDisabled(g_busy.load());
+            if (ImGui::Button(found ? "Reinstall from package..." : "Install from package..."))
+                RunAsync([] {
+                    std::filesystem::path file;
+                    if (PickGamePackage(g_hwnd, file)) InstallFrom(file);
+                });
+            ImGui::EndDisabled();
+        }
+        if (!found && progress < 0)
+            Hint("It is the file with a long hexadecimal name under Content\\...\\58411436\\000D0000. You can also drop it onto this window.");
+    }
+
+    void DrawUi(unsigned width, unsigned height)
+    {
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImVec2 end(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+        bool boot = g_boot.load();
+        if (boot && g_art)
+        {
+            // The title art, filling the window (cropped to keep its shape). Only its top 80% is
+            // used: the title screen draws its Play button and copyright line from its first
+            // frame on, below that.
+            constexpr float kArtTop = 0.80f;
+            float vr = vp->Size.x / vp->Size.y, ar = g_artW / (g_artH * kArtTop);
+            ImVec2 uv0(0, 0), uv1(1, kArtTop);
+            if (vr > ar) { float v = kArtTop * ar / vr; uv0.y = (kArtTop - v) * 0.5f; uv1.y = uv0.y + v; }
+            else { float u = vr / ar; uv0.x = (1 - u) * 0.5f; uv1.x = 1 - uv0.x; }
+            ImGui::GetBackgroundDrawList()->AddImage(ImTextureID(g_artSrv.ptr), vp->Pos, end, uv0, uv1);
+        }
+        // Dim what's behind the panel (the game, or the art).
+        ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos, end, IM_COL32(0, 0, 0, boot ? 90 : 120));
+        ImVec2 size(std::min(vp->Size.x * 0.9f, 760.0f * g_fontScale), vp->Size.y * 0.9f);
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        if (g_focusFirst) { ImGui::SetNextWindowFocus(); g_focusFirst = false; }
+        ImGui::Begin(boot ? "Peggle 2" : "Peggle 2 settings", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+        Settings& s = GetSettings();
+        if (boot) InstallStatus();
+        if (ImGui::BeginTabBar("tabs"))
+        {
+            if (ImGui::BeginTabItem("Controls")) { ImGui::BeginChild("c", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); ControlsTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Mouse")) { ImGui::BeginChild("m", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); MouseTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Display")) { ImGui::BeginChild("d", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); DisplayTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Gameplay")) { ImGui::BeginChild("g", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); GameplayTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Achievements")) { ImGui::BeginChild("a", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); AchievementsTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("About")) { ImGui::BeginChild("b", ImVec2(0, -ImGui::GetFrameHeightWithSpacing() * 1.4f)); AboutTab(s); ImGui::EndChild(); ImGui::EndTabItem(); }
+            ImGui::EndTabBar();
+        }
+        ImGui::Separator();
+        if (boot)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.55f, 0.22f, 1));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.68f, 0.30f, 1));
+            ImGui::BeginDisabled(!g_gameFound.load() || g_busy.load());
+            if (ImGui::Button("  Play  ")) g_bootResult = 1;
+            ImGui::EndDisabled();
+            ImGui::PopStyleColor(2);
+            if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+            ImGui::SameLine();
+            if (ImGui::Button("Quit")) g_bootResult = 2;
+            ImGui::SameLine();
+            ImGui::Checkbox("Don't show this at startup (F1 opens the settings in game)", &s.skipLauncher);
+        }
+        else
+        {
+            if (ImGui::Button("Back to the game")) OverlayToggle();
+            ImGui::SameLine();
+            ImGui::TextDisabled("F1 or Esc closes the settings and saves them.");
+        }
+        DrawDialogs();
+        ImGui::End();
+        (void)width; (void)height;
+    }
+}
+
+// PNG (file or bytes) -> RGBA8 with Windows' own decoder (WIC).
+static bool DecodePng(const std::filesystem::path* file, const std::vector<uint8_t>* bytes, std::vector<uint8_t>& px, UINT& w, UINT& h)
+{
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* f = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* dec = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* conv = nullptr;
+    w = h = 0;
+    px.clear();
+    bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f)));
+    if (ok && file) ok = SUCCEEDED(f->CreateDecoderFromFilename(file->wstring().c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec));
+    else if (ok && bytes)
+        ok = SUCCEEDED(f->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromMemory((BYTE*)bytes->data(), DWORD(bytes->size()))) &&
+             SUCCEEDED(f->CreateDecoderFromStream(stream, nullptr, WICDecodeMetadataCacheOnDemand, &dec));
+    ok = ok && dec && SUCCEEDED(dec->GetFrame(0, &frame)) && SUCCEEDED(f->CreateFormatConverter(&conv)) &&
+         SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
+         SUCCEEDED(conv->GetSize(&w, &h)) && w && h && w <= 8192 && h <= 8192;
+    if (ok)
+    {
+        px.resize(size_t(w) * h * 4);
+        if (FAILED(conv->CopyPixels(nullptr, w * 4, UINT(px.size()), px.data()))) { px.clear(); ok = false; }
+    }
+    for (IUnknown* u : { (IUnknown*)conv, (IUnknown*)frame, (IUnknown*)dec, (IUnknown*)stream, (IUnknown*)f }) if (u) u->Release();
+    return ok;
+}
+
+// RGBA8 pixels -> a texture with its SRV in descriptor slot `slot` of the overlay's heap.
+static D3D12_GPU_DESCRIPTOR_HANDLE MakeTexture(const std::vector<uint8_t>& px, UINT w, UINT h, UINT slot)
+{
+    D3D12_GPU_DESCRIPTOR_HANDLE result{};
+    if (px.empty() || slot >= kHeapSlots) return result;
+    D3D12_HEAP_PROPERTIES def{ D3D12_HEAP_TYPE_DEFAULT }, up{ D3D12_HEAP_TYPE_UPLOAD };
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = w;
+    td.Height = h;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    UINT pitch = (w * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = UINT64(pitch) * h;
+    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource *tex = nullptr, *upload = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    bool ok = SUCCEEDED(g_device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex))) &&
+              SUCCEEDED(g_device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))) &&
+              SUCCEEDED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
+              SUCCEEDED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) &&
+              SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    if (ok)
+    {
+        uint8_t* dst = nullptr;
+        upload->Map(0, nullptr, (void**)&dst);
+        for (UINT y = 0; y < h; y++) memcpy(dst + size_t(y) * pitch, px.data() + size_t(y) * w * 4, size_t(w) * 4);
+        upload->Unmap(0, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = tex;
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.pResource = upload;
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, pitch };
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = tex;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        list->ResourceBarrier(1, &b);
+        list->Close();
+        ID3D12CommandList* lists[] = { list };
+        g_queue->ExecuteCommandLists(1, lists);
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_queue->Signal(fence, 1);
+        fence->SetEventOnCompletion(1, ev);
+        WaitForSingleObject(ev, 5000);
+        CloseHandle(ev);
+        UINT inc = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += SIZE_T(inc) * slot;
+        result = g_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        result.ptr += UINT64(inc) * slot;
+        g_device->CreateShaderResourceView(tex, nullptr, cpu);
+        g_textures.push_back(tex);   // never released: a reload may still be drawn by an in-flight frame
+        tex = nullptr;
+    }
+    for (IUnknown* u : { (IUnknown*)fence, (IUnknown*)list, (IUnknown*)alloc, (IUnknown*)upload, (IUnknown*)tex }) if (u) u->Release();
+    return result;
+}
+
+static std::filesystem::path TitleArtPath() { return PortDir() / "userdata" / "launcher_title.png"; }
+
+// The title screen captured from the player's own copy (a hidden run of the game, see
+// StartTitleCapture), as the start screen's backdrop. Optional.
+static void LoadArt()
+{
+    std::filesystem::path path = TitleArtPath();
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) return;
+    std::vector<uint8_t> px;
+    UINT w, h;
+    if (!DecodePng(&path, nullptr, px, w, h)) return;
+    D3D12_GPU_DESCRIPTOR_HANDLE srv = MakeTexture(px, w, h, 1);
+    if (!srv.ptr) return;
+    g_artSrv = srv;
+    g_art = g_textures.back();
+    g_artW = float(w);
+    g_artH = float(h);
+    Log("[overlay] title art %ux%u", w, h);
+}
+
+// Achievement icons (from the game's XDBF), created the first time the tab is shown.
+static void LoadIcons()
+{
+    g_iconsLoaded = true;
+    const auto& list = Achievements();
+    g_icons.assign(list.size(), D3D12_GPU_DESCRIPTOR_HANDLE{});
+    for (size_t i = 0; i < list.size() && 2 + i < kHeapSlots; i++)
+        if (const auto* png = AchievementImage(list[i].imageId))
+        {
+            std::vector<uint8_t> px;
+            UINT w, h;
+            if (DecodePng(nullptr, png, px, w, h)) g_icons[i] = MakeTexture(px, w, h, UINT(2 + i));
+        }
+}
+
+// The title art comes from the player's own copy: the game runs hidden and muted to its title
+// screen, saves that frame and exits (PEGGLE2_CAPTURE_TITLE, render.cpp). Done once after
+// installing, or on request.
+static void StartTitleCapture(bool force)
+{
+    std::error_code ec;
+    if (!g_gameFound.load() || g_capture || (!force && std::filesystem::exists(TitleArtPath(), ec))) return;
+    auto work = PortDir() / "userdata" / "capture";   // its own log and shader cache
+    std::filesystem::create_directories(work, ec);
+    if (force) std::filesystem::remove(TitleArtPath(), ec);
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" \"" + g_startGameDir.wstring() + L"\"";
+    SetEnvironmentVariableW(L"PEGGLE2_CAPTURE_TITLE", TitleArtPath().wstring().c_str());
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, work.wstring().c_str(), &si, &pi))
+    {
+        CloseHandle(pi.hThread);
+        g_capture = pi.hProcess;
+        g_captureStart = GetTickCount64();
+        Log("[overlay] capturing the title screen for the start screen");
+    }
+    SetEnvironmentVariableW(L"PEGGLE2_CAPTURE_TITLE", nullptr);
+}
+
+// Render thread, every frame: finish a capture (reload the art), react to an install.
+static void PollBackground()
+{
+    if (g_capture && (WaitForSingleObject(g_capture, 0) == WAIT_OBJECT_0 || GetTickCount64() - g_captureStart > 90000))
+    {
+        if (WaitForSingleObject(g_capture, 0) != WAIT_OBJECT_0) { TerminateProcess(g_capture, 1); Log("[overlay] title capture took too long: ended"); }
+        CloseHandle(g_capture);
+        g_capture = nullptr;
+        LoadArt();
+    }
+    if (g_installed.exchange(false))
+    {
+        g_startGameDir = PortDir() / "game";
+        g_gameFound = true;
+        LoadAchievements(g_startGameDir, XboxLanguageId());
+        g_iconsLoaded = false;
+        StartTitleCapture(true);   // fresh art from the newly installed game
+    }
+}
+
+// Wait for the GPU to finish what was submitted (before the font texture is replaced: the HUD
+// can be in every frame, so an earlier frame may still be drawing with it).
+static void WaitGpuIdle()
+{
+    static ID3D12Fence* fence = nullptr;
+    static HANDLE ev = nullptr;
+    static UINT64 value = 0;
+    if (!fence)
+    {
+        if (FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return;
+        ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    g_queue->Signal(fence, ++value);
+    fence->SetEventOnCompletion(value, ev);
+    WaitForSingleObject(ev, 2000);
+}
+
+static constexpr ImGuiWindowFlags kHudFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
+                                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+
+// F2 / F3: top-left.
+static void DrawHud(const HudInfo& hud)
+{
+    float s = g_fontScale;
+    ImGui::SetNextWindowPos(ImVec2(12 * s, 12 * s));
+    ImGui::SetNextWindowBgAlpha(0.65f);
+    ImGui::Begin("##hud", nullptr, kHudFlags);
+    bool smooth = hud.fpsValue >= 29.5f;
+    ImGui::TextColored(smooth ? ImVec4(0.47f, 0.9f, 0.47f, 1) : ImVec4(1, 0.78f, 0.31f, 1), "%.0f fps", hud.fpsValue);
+    if (hud.perf)
+    {
+        ImGui::Text("Worst frame %.1f ms   Render %.1f ms", hud.worstMs, hud.renderMs);
+        ImGui::TextColored(hud.late10 ? ImVec4(1, 0.78f, 0.31f, 1) : ImVec4(0.9f, 0.9f, 0.9f, 1),
+                           "Hitches on screen: %u last second, %u last 10 s", hud.lateSec, hud.late10);
+        if (hud.times && hud.count > 0)
+        {
+            float peak = 0;
+            for (int i = 0; i < hud.count; i++) peak = std::max(peak, hud.times[i]);
+            char label[48];
+            snprintf(label, sizeof(label), "frame time, peak %.0f ms", peak);
+            ImGui::PlotLines("##ft", hud.times, hud.count, hud.offset, label, 0.0f, std::max(50.0f, peak),
+                             ImVec2(ImGui::GetContentRegionAvail().x, 70 * s));
+        }
+    }
+    ImGui::End();
+}
+
+// Achievement pop-up: bottom centre, while the achievement module shows one (the chime is its own).
+// Drawn on the foreground layer: above everything, the settings panel included, and never focused.
+// With popup_icon, the achievement's own picture (from the game's XDBF) sits left of the text.
+static void DrawPopup(const std::string& title, const std::string& detail, uint32_t achievementId)
+{
+    float s = g_fontScale;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImVec2 t = ImGui::CalcTextSize(title.c_str()), d = ImGui::CalcTextSize(detail.c_str());
+    float pad = 14 * s, gap = 4 * s, textH = t.y + d.y + gap;
+    ImTextureID icon = 0;
+    if (GetSettings().popupIcon)
+    {
+        if (!g_iconsLoaded) LoadIcons();
+        const auto& list = Achievements();
+        for (size_t i = 0; i < list.size() && i < g_icons.size(); i++)
+            if (list[i].id == achievementId && g_icons[i].ptr) icon = ImTextureID(g_icons[i].ptr);
+    }
+    float iconSize = icon ? textH + 8 * s : 0, iconGap = icon ? 12 * s : 0;
+    ImVec2 size(iconSize + iconGap + std::max(t.x, d.x) + pad * 2, std::max(textH, iconSize) + pad * 2);
+    ImVec2 pos(vp->Pos.x + (vp->Size.x - size.x) * 0.5f, vp->Pos.y + vp->Size.y - 40 * s - size.y);
+    dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(18, 20, 28, 225), 8 * s);
+    dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(140, 220, 110, 160), 8 * s, 0, 1.5f * s);
+    float textX = pos.x + pad + iconSize + iconGap, textY = pos.y + (size.y - textH) * 0.5f;
+    if (icon)
+    {
+        ImVec2 i0(pos.x + pad, pos.y + (size.y - iconSize) * 0.5f);
+        dl->AddImageRounded(icon, i0, ImVec2(i0.x + iconSize, i0.y + iconSize), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 6 * s);
+    }
+    dl->AddText(ImVec2(textX, textY), IM_COL32(140, 220, 110, 255), title.c_str());
+    dl->AddText(ImVec2(textX, textY + t.y + gap), IM_COL32(240, 240, 240, 255), detail.c_str());
+}
+
+static int ShowDialog(const std::string& title, const std::string& text, bool question)
+{
+    Log("[overlay] %s: %s", title.c_str(), text.c_str());
+    if (!g_open.load()) return 0;
+    Dialog d{ title, text, question };
+    std::unique_lock<std::mutex> lk(g_dialogLock);
+    g_dialogs.push_back(&d);
+    g_dialogCv.wait(lk, [&] { return d.answer >= 0 || !g_open.load(); });
+    if (d.answer < 0) g_dialogs.erase(std::remove(g_dialogs.begin(), g_dialogs.end(), &d), g_dialogs.end());   // overlay closed
+    return d.answer > 0 ? 1 : 0;
+}
+
+void OverlayMessage(const std::string& title, const std::string& text) { ShowDialog(title, text, false); }
+
+// Worker thread: install from a package file and say how it went.
+static void InstallFrom(const std::filesystem::path& file)
+{
+    std::string error;
+    if (InstallGamePackageFrom(file, error))
+    {
+        g_installed = true;
+        OverlayMessage("Peggle 2 installed", "The game is installed. Press Play to start.");
+    }
+    else OverlayMessage("Install failed", error);
+}
+bool OverlayAsk(const std::string& title, const std::string& text) { return ShowDialog(title, text, true) == 1; }
+
+// Render thread: the dialog at the front of the queue, as a modal over the settings.
+static void DrawDialogs()
+{
+    std::lock_guard<std::mutex> lk(g_dialogLock);
+    if (g_dialogs.empty()) return;
+    Dialog* d = g_dialogs.front();
+    std::string id = d->title + "##dialog";
+    if (!ImGui::IsPopupOpen(id.c_str())) ImGui::OpenPopup(id.c_str());
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(vp->Size.x * 0.6f, FLT_MAX));
+    if (ImGui::BeginPopupModal(id.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove))
+    {
+        ImGui::PushTextWrapPos(vp->Size.x * 0.55f);
+        ImGui::TextUnformatted(d->text.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        int answer = -1;
+        if (d->question)
+        {
+            if (ImGui::Button("Yes")) answer = 1;
+            if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+            ImGui::SameLine();
+            if (ImGui::Button("No")) answer = 0;
+        }
+        else
+        {
+            if (ImGui::Button("OK")) answer = 0;
+            if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+        }
+        if (answer >= 0)
+        {
+            d->answer = answer;
+            g_dialogs.pop_front();
+            ImGui::CloseCurrentPopup();
+            g_dialogCv.notify_all();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+// Dialogs block, so they run on a worker thread (one at a time); the overlay keeps drawing.
+static void RunAsync(std::function<void()> fn)
+{
+    if (g_busy.exchange(true)) return;
+    std::thread([fn = std::move(fn)] { fn(); g_busy = false; }).detach();
+}
+
+static void OpenFolder(const std::filesystem::path& p)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(p, ec);
+    ShellExecuteW(nullptr, L"open", p.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int framesInFlight)
+{
+    g_hwnd = hwnd;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.NumDescriptors = kHeapSlots;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_srvHeap)))) { Log("[overlay] descriptor heap failed"); return false; }
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    ImGui_ImplWin32_Init(hwnd);
+    ImGui_ImplDX12_Init(device, framesInFlight, DXGI_FORMAT_B8G8R8A8_UNORM, g_srvHeap,
+                        g_srvHeap->GetCPUDescriptorHandleForHeapStart(), g_srvHeap->GetGPUDescriptorHandleForHeapStart());
+    g_device = device;
+    g_queue = queue;
+    BuildFonts(1.0f);
+    LoadArt();
+    g_ready = true;
+    Log("[overlay] ready (F1)");
+    return true;
+}
+
+bool OverlayOpen() { return g_open.load(); }
+
+void OverlayToggle()
+{
+    if (!g_ready || g_boot.load()) return;
+    if (!g_open.load())
+    {
+        g_captureRow = -1;
+        g_focusFirst = true;
+        ClearHostKeys();
+        g_open = true;
+        Log("[overlay] opened");
+    }
+    else
+    {
+        g_open = false;
+        g_dialogCv.notify_all();
+        g_captureRow = -1;
+        SavePortSettings();
+        g_closed = true;
+        Log("[overlay] closed, settings saved");
+    }
+}
+
+bool OverlayTakeClosed() { return g_closed.exchange(false); }
+
+bool OverlayBootMenu() { return g_boot.load(); }
+
+bool RunBootSettings(const std::filesystem::path& gameDir)
+{
+    for (int i = 0; i < 1000 && !g_ready; i++) Sleep(10);   // the renderer creates the overlay
+    if (!g_ready) { Log("[overlay] not available: starting the game"); return !gameDir.empty(); }
+    g_startGameDir = gameDir;
+    g_gameFound = !gameDir.empty();
+    if (g_gameFound.load() && Achievements().empty()) LoadAchievements(gameDir, XboxLanguageId());
+    DragAcceptFiles(g_hwnd, TRUE);   // a package dropped onto the window installs it
+    if (GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
+    StartTitleCapture(false);        // first start after installing: the backdrop
+    g_captureRow = -1;
+    g_bootResult = 0;
+    g_focusFirst = true;
+    g_boot = true;
+    g_open = true;
+    Log("[overlay] start screen");
+    while (g_bootResult.load() == 0) Sleep(10);
+    DragAcceptFiles(g_hwnd, FALSE);
+    g_open = false;
+    g_boot = false;
+    SavePortSettings();
+    g_closed = true;   // apply what the renderer applies (fullscreen, F2/F3)
+    Log("[overlay] start screen: %s", g_bootResult.load() == 1 ? "play" : "quit");
+    return g_bootResult.load() == 1;
+}
+
+void OverlayFilterPad(XINPUT_GAMEPAD& p)
+{
+    if (!g_open.load()) return;
+    p = XINPUT_GAMEPAD{};
+}
+
+bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* out)
+{
+    if (!g_open.load()) return false;
+    *out = 0;
+    if (msg == WM_DROPFILES)
+    {
+        HDROP drop = HDROP(wp);
+        wchar_t file[MAX_PATH] = L"";
+        DragQueryFileW(drop, 0, file, MAX_PATH);
+        DragFinish(drop);
+        std::filesystem::path f = file;
+        if (g_boot.load() && file[0]) RunAsync([f] { InstallFrom(f); });
+        return true;
+    }
+    if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
+    {
+        int vk = int(wp);
+        if (g_captureRow >= 0)   // binding a key
+        {
+            if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
+            if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
+            if (vk == VK_DELETE) GetSettings().keys[g_captureRow][g_captureSlot] = 0;
+            else if (vk != VK_ESCAPE) GetSettings().keys[g_captureRow][g_captureSlot] = vk;
+            g_captureRow = -1;
+            return true;
+        }
+        if ((vk == VK_F1 || vk == VK_ESCAPE) && !(lp & (1 << 30)) && !g_boot.load())
+        {
+            // Esc first closes an open dropdown (ImGui), then the overlay.
+            if (vk == VK_ESCAPE && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) { ImGui_ImplWin32_WndProcHandler(hwnd, msg, WPARAM(wp), LPARAM(lp)); return true; }
+            OverlayToggle();
+            return true;
+        }
+    }
+    LRESULT r = ImGui_ImplWin32_WndProcHandler(hwnd, msg, WPARAM(wp), LPARAM(lp));
+    // Input stays with the overlay; window management (size, focus, close) goes on as usual.
+    switch (msg)
+    {
+    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_CHAR:
+    case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_LBUTTONDBLCLK:
+        *out = r;
+        return true;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT) { *out = r ? r : (SetCursor(LoadCursor(nullptr, IDC_ARROW)), TRUE); return true; }
+        return false;
+    }
+    return false;
+}
+
+bool OverlayWantsFrame(const HudInfo& hud)
+{
+    if (!g_ready) return false;
+    PollBackground();
+    std::string title, detail;
+    return g_open.load() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail);
+}
+
+void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
+{
+    if (!g_ready) return;
+    bool settings = g_open.load();
+    std::string title, detail;
+    uint32_t popupId = 0xFFFFFFFF;
+    bool popup = CurrentAchievementPopup(title, detail, &popupId);
+    if (!settings && !hud.fps && !hud.perf && !popup) return;
+    // The font follows the window's height (rebuilt once the GPU is done with the old one).
+    float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
+    if (std::fabs(scale - g_fontScale) > 0.05f)
+    {
+        WaitGpuIdle();
+        BuildFonts(scale);
+    }
+    // Only the settings take input; the HUD and the pop-up leave the pointer and the pad alone.
+    ImGuiIO& io = ImGui::GetIO();
+    if (settings) io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse)) |
+                                   ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    else io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad)) |
+                          ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse;
+    ImGui_ImplDX12_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+    if (hud.fps || hud.perf) DrawHud(hud);
+    if (popup) DrawPopup(title, detail, popupId);
+    if (settings) DrawUi(width, height);
+    ImGui::Render();
+    D3D12_CPU_DESCRIPTOR_HANDLE h{ SIZE_T(rtv) };
+    list->OMSetRenderTargets(1, &h, FALSE, nullptr);
+    list->SetDescriptorHeaps(1, &g_srvHeap);
+    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
+}
