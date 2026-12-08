@@ -402,6 +402,7 @@ namespace
         Combo<std::string>(p, 0, 100, 160, 320, L"Language:", &s.language,
                            { { L"System default", "auto" }, { L"English", "en" }, { L"French", "fr" }, { L"German", "de" },
                              { L"Spanish", "es" }, { L"Italian", "it" }, { L"Portuguese", "pt" } });
+        Check(p, 0, 190, 640, L"Skip the intro (start at the main menu)", &s.skipIntro);
         Note(p, 0, 140, 660, 40, L"The six languages Peggle 2 includes. System default picks yours if it is one of them, "
                                  L"otherwise English.");
     }

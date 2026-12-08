@@ -1,0 +1,79 @@
+// skip_intro (settings): boot straight to the main menu.
+//
+// The boot states (state controllers: slot 7 = enter, slot 8 = exit) are Init (0x82242FE0 enter;
+// shows the splash, plays video\wordmark_bjorn_sound.bk2 and loads), the save-icon notice, and
+// Title (0x822574D8 enter, 0x82257780 exit; the "Play" screen, which needs a controller press:
+// that press decides who is playing). With skip_intro:
+//   - the app's byte +2254 ("play the intro video") is cleared when Init starts: InitScene
+//     (0x821EE1B0) then creates no video, and Init's ready check (0x82242EF0) stops waiting for
+//     one, so the boot moves on as soon as loading is done. The game supports this path itself.
+//   - on the title, A is pulsed (input.cpp) until the title exits;
+//   - until then the renderer shows black (render.cpp), so the first screen is the main menu.
+#include "runtime.h"
+#include "settings.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include <atomic>
+
+namespace
+{
+    enum class Boot { Starting, Skipping, Done };
+    std::atomic<Boot> g_boot{ Boot::Starting };
+    std::atomic<ULONGLONG> g_skipStart{ 0 }, g_titleStart{ 0 };
+    std::atomic<ULONGLONG> g_titleEntered{ 0 };   // when the title screen came up (title-art capture)
+    constexpr uint32_t kAppGlobal = 0x82D8D748;   // the app object (also read by 0x821EE1B0)
+}
+
+PPC_FUNC_IMPL(__imp__sub_82242FE0);
+PPC_FUNC(sub_82242FE0)   // Init: enter
+{
+    // Not in the title-art capture run (settings_overlay.cpp): it needs the title screen itself.
+    if (g_boot.load() == Boot::Starting && GetSettings().skipIntro && !getenv("PEGGLE2_CAPTURE_TITLE"))
+    {
+        g_boot = Boot::Skipping;
+        g_skipStart = GetTickCount64();
+        if (uint32_t app = Load32(kAppGlobal)) Store8(app + 2254, 0);   // no intro video
+        Log("[intro] skipping the intro");
+    }
+    __imp__sub_82242FE0(ctx, base);
+}
+
+PPC_FUNC_IMPL(__imp__sub_822574D8);
+PPC_FUNC(sub_822574D8)   // Title: enter
+{
+    if (g_boot.load() == Boot::Skipping) g_titleStart = GetTickCount64();
+    g_titleEntered = GetTickCount64();
+    Log("[intro] title screen");
+    __imp__sub_822574D8(ctx, base);
+}
+
+PPC_FUNC_IMPL(__imp__sub_82257780);
+PPC_FUNC(sub_82257780)   // Title: exit
+{
+    if (g_boot.exchange(Boot::Done) == Boot::Skipping)
+        Log("[intro] main menu reached after %llu ms", (unsigned long long)(GetTickCount64() - g_skipStart.load()));
+    __imp__sub_82257780(ctx, base);
+}
+
+static bool StillSkipping()
+{
+    if (g_boot.load() != Boot::Skipping) return false;
+    if (GetTickCount64() - g_skipStart.load() > 60000) { g_boot = Boot::Done; Log("[intro] skip gave up after 60 s"); return false; }
+    return true;
+}
+
+// A held right now (input.cpp): on the title, 100 ms out of every 300 ms.
+bool IntroSkipPressingA()
+{
+    if (!StillSkipping() || !g_titleStart.load()) return false;
+    return (GetTickCount64() - g_titleStart.load()) % 300 < 100;
+}
+
+// GetTickCount64() when the title screen came up, 0 before (render.cpp: the title-art capture).
+uint64_t TitleScreenSince() { return g_titleEntered.load(); }
+
+// Show black instead of the boot screens (render.cpp).
+bool IntroSkipHidingScreen() { return StillSkipping(); }

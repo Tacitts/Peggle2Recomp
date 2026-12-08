@@ -43,6 +43,7 @@ add_executable(Peggle2
     net.cpp
     input.cpp
     mouse_aim.cpp
+    skip_intro.cpp
     render.cpp
     draw.cpp
     xenos_shader.cpp

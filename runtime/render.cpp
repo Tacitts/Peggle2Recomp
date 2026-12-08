@@ -7,6 +7,7 @@
 // The title shows game frames, FPS and the previewed texture.
 #include "runtime.h"
 #include "mouse_aim.h"
+bool IntroSkipHidingScreen();   // skip_intro.cpp
 #include "frame_stats.h"
 #include "settings.h"
 #include <dwmapi.h>
@@ -1057,8 +1058,9 @@ namespace
         float pulse = 0.5f + 0.5f * float(sin(double(frame) * 0.05));
         const float color[4] = { 0.05f, 0.10f + 0.15f * pulse, 0.25f + 0.25f * pulse, 1.0f };
         const float black[4] = { 0, 0, 0, 1 };
-        g_list->ClearRenderTargetView(rtv, draws.empty() ? color : black, 0, nullptr);
-        if (!draws.empty())
+        bool hideBoot = IntroSkipHidingScreen();   // skip_intro: black until the main menu
+        g_list->ClearRenderTargetView(rtv, draws.empty() && !hideBoot ? color : black, 0, nullptr);
+        if (!draws.empty() && !hideBoot)
         {
             // Letterboxed game area in back-buffer pixels.
             float scale = std::min(float(g_bbW) / kWidth, float(g_bbH) / kHeight);
@@ -1070,7 +1072,7 @@ namespace
                 Log("[render] frame %llu: %u of %zu draws executed", (unsigned long long)frame, g_lastExecuted, draws.size());
         }
 
-        if (pw > g_bbW || ph > g_bbH) pw = ph = 0;   // preview doesn't fit a small window
+        if (pw > g_bbW || ph > g_bbH || hideBoot) pw = ph = 0;   // preview doesn't fit a small window (or skip_intro hides the boot)
         if (pw && ph)
         {
             b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;

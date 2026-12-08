@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "settings.h"
 #include "mouse_aim.h"
+bool IntroSkipPressingA();   // skip_intro.cpp
 
 #include <algorithm>
 #include <cmath>
@@ -128,6 +129,7 @@ namespace
     {
         XINPUT_GAMEPAD p = ReadHostPad();
         p.wButtons |= AutoPressButtons();
+        if (IntroSkipPressingA()) p.wButtons |= 0x1000;   // skip_intro (skip_intro.cpp)
 
         // Mouse: left click fires (A) while aiming (in menus it clicks, mouse_aim.cpp), right
         // click is B. Aiming with the stick, keys or D-pad hands the aim back
