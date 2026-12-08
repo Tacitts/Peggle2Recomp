@@ -26,6 +26,7 @@ struct Settings
 
     // [gameplay]
     bool fps60 = false;                // draw every logic update (60 fps); see hooks.cpp
+    bool skipIntro = false;            // boot straight to the main menu (skip_intro.cpp)
     bool fpsCounter = false;           // F2
     bool perfOverlay = false;          // F3
     bool trial = false;                // run as the XBLA trial

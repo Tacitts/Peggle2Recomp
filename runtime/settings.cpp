@@ -143,6 +143,7 @@ void LoadPortSettings()
     B("controls.invert_ry", s.invertRY);
     B("controls.vibration", s.vibration);
     I("controls.vibration_strength", s.vibrationStrength, 0, 100);
+    B("gameplay.skip_intro", s.skipIntro);
     B("controls.mouse_aim", s.mouseAim);
     B("controls.mouse_aim_trajectory", s.mouseAimTrajectory);
     B("controls.hide_cursor_in_gameplay", s.hideCursorInGameplay);
@@ -169,7 +170,7 @@ bool SavePortSettings()
     o << "[graphics]\nrender_scale = " << s.renderScale << "\nmsaa = " << s.msaa << "\nfxaa = " << b(s.fxaa)
       << "\nanisotropy = " << s.anisotropy << "\n\n";
     o << "[gameplay]\nfps60 = " << b(s.fps60) << "\nfps_counter = " << b(s.fpsCounter) << "\nperf_overlay = " << b(s.perfOverlay)
-      << "\ntrial = " << b(s.trial) << "\nlanguage = " << s.language << "\n\n";
+      << "\ntrial = " << b(s.trial) << "\nlanguage = " << s.language << "\nskip_intro = " << b(s.skipIntro) << "\n\n";
     o << "[controls]\n";
     for (int i = 0; i < 16; i++)
         if (i != 10 && i != 11)
