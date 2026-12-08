@@ -51,6 +51,7 @@ constexpr uint32_t kGpuRegisterBase = 0x7FC80000;
 constexpr uint32_t kXmaRegisterBase = 0x7FEA0000;
 uint32_t AllocVirtual(uint32_t size, uint32_t align = 0x10000);
 uint32_t AllocPhysical(uint32_t size, uint32_t align = 0x1000);
+void FreePhysical(uint32_t addr);
 // Small zeroed runtime-owned allocation (kernel structures, strings).
 uint32_t AllocRuntime(uint32_t size, uint32_t align = 16);
 

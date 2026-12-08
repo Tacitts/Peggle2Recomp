@@ -425,7 +425,12 @@ IMPORT(MmAllocatePhysicalMemoryEx)
     if (LogSome()) Log("[mem] MmAllocatePhysicalMemoryEx(flags 0x%X, size 0x%X, protect 0x%X, align 0x%X) -> 0x%08X", ctx.r3.u32, size, ctx.r5.u32, align, a);
     ctx.r3.u64 = a;
 }
-IMPORT(MmFreePhysicalMemory) {}
+IMPORT(MmFreePhysicalMemory)
+{
+    uint32_t addr = ctx.r4.u32;
+    if (LogSome()) Log("[mem] MmFreePhysicalMemory(type 0x%X, addr 0x%08X)", ctx.r3.u32, addr);
+    FreePhysical(addr);
+}
 IMPORT(MmGetPhysicalAddress) { ctx.r3.u64 = ctx.r3.u32 & 0x1FFFFFFF; }
 IMPORT(MmQueryAddressProtect) { ctx.r3.u64 = 0x04; } // PAGE_READWRITE
 
