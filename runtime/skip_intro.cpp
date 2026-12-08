@@ -41,6 +41,22 @@ PPC_FUNC(sub_82242FE0)   // Init: enter
     __imp__sub_82242FE0(ctx, base);
 }
 
+PPC_FUNC_IMPL(__imp__sub_82256DF8);
+PPC_FUNC(sub_82256DF8)   // Save-icon notice: enter
+{
+    uint32_t self = ctx.r3.u32;
+    __imp__sub_82256DF8(ctx, base);
+    if (g_boot.load() == Boot::Skipping)
+    {
+        // Transition predicate (0x8226B0A4) requires start != 0 and unsigned (now - start) > 4000.
+        // Backdating with unsigned 64-bit wrap-around satisfies both on the very first frame.
+        uint64_t t = Load64(self + 16);
+        uint64_t back = t - 5000ull;
+        if (back == 0) back = ~0ull;
+        Store64(self + 16, back);
+    }
+}
+
 PPC_FUNC_IMPL(__imp__sub_822574D8);
 PPC_FUNC(sub_822574D8)   // Title: enter
 {
@@ -65,11 +81,12 @@ static bool StillSkipping()
     return true;
 }
 
-// A held right now (input.cpp): on the title, 100 ms out of every 300 ms.
+// A held right now (input.cpp): on the title, 25 ms out of every 50 ms so it catches the first
+// frame the title screen accepts input during turbo-paced skip_intro.
 bool IntroSkipPressingA()
 {
     if (!StillSkipping() || !g_titleStart.load()) return false;
-    return (GetTickCount64() - g_titleStart.load()) % 300 < 100;
+    return (GetTickCount64() - g_titleStart.load()) % 50 < 25;
 }
 
 // GetTickCount64() when the title screen came up, 0 before (render.cpp: the title-art capture).
