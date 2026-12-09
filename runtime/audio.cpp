@@ -83,20 +83,106 @@ namespace
         if (!g_wasapiRunning) g_outReady.notify_one();
     }
 
-    HRESULT WriteOutput(IAudioRenderClient* render, UINT32 frames, UINT32& mixedFrames, bool muted)
+    // 16-tap Blackman-windowed sinc resampler (48 kHz -> device native rate, e.g. 44.1 kHz)
+    // so Windows WASAPI never invokes its default-quality sample-rate converter.
+    struct Resampler
+    {
+        static constexpr int kHalf = 8;
+        uint32_t outRate = kRate;
+        double step = 1.0, cutoff = 1.0, phase = 0.0;
+        std::vector<float> buf;   // interleaved stereo: kHalf lookbehind + pending input frames
+
+        void Init(uint32_t targetRate)
+        {
+            outRate = (targetRate >= 8000 && targetRate <= 384000) ? targetRate : kRate;
+            step = double(kRate) / double(outRate);
+            cutoff = std::min(1.0, double(outRate) / double(kRate)) * 0.92;
+            phase = 0.0;
+            buf.assign(size_t(kHalf) * 2, 0.0f);
+        }
+
+        size_t AvailableOut(size_t queuedInFrames) const
+        {
+            if (outRate == kRate) return queuedInFrames;
+            size_t totalFrames = buf.size() / 2 + queuedInFrames;
+            if (totalFrames <= size_t(kHalf * 2)) return 0;
+            double maxPos = double(totalFrames - kHalf - 1) - double(kHalf);
+            if (maxPos < phase) return 0;
+            return size_t(std::floor((maxPos - phase) / step)) + 1;
+        }
+
+        UINT32 Process(float* dst, UINT32 maxOut, bool muted)
+        {
+            if (outRate == kRate)
+            {
+                std::lock_guard<std::mutex> g(g_outLock);
+                UINT32 n = static_cast<UINT32>(std::min<size_t>(g_out.size() / 2, maxOut));
+                auto end = g_out.begin() + n * 2;
+                if (!muted) std::copy(g_out.begin(), end, dst);
+                g_out.erase(g_out.begin(), end);
+                return n;
+            }
+            size_t needTotal = size_t(std::ceil(phase + double(maxOut) * step)) + size_t(kHalf * 2) + 2;
+            {
+                std::lock_guard<std::mutex> g(g_outLock);
+                size_t cur = buf.size() / 2;
+                if (needTotal > cur)
+                {
+                    size_t take = std::min<size_t>(g_out.size() / 2, needTotal - cur);
+                    auto end = g_out.begin() + take * 2;
+                    buf.insert(buf.end(), g_out.begin(), end);
+                    g_out.erase(g_out.begin(), end);
+                }
+            }
+            size_t totalFrames = buf.size() / 2;
+            UINT32 produced = 0;
+            constexpr double kPi = 3.14159265358979323846;
+            while (produced < maxOut)
+            {
+                int center = kHalf + int(std::floor(phase));
+                if (center + kHalf >= int(totalFrames)) break;
+                if (!muted)
+                {
+                    double frac = phase - std::floor(phase);
+                    double sumL = 0.0, sumR = 0.0, wSum = 0.0;
+                    for (int j = -kHalf + 1; j <= kHalf; j++)
+                    {
+                        double x = double(j) - frac;
+                        double u = (x + kHalf) / double(2 * kHalf);
+                        double win = 0.42 - 0.5 * std::cos(2.0 * kPi * u) + 0.08 * std::cos(4.0 * kPi * u);
+                        double arg = kPi * cutoff * x;
+                        double sinc = std::fabs(arg) < 1e-9 ? cutoff : std::sin(arg) / (kPi * x);
+                        double w = sinc * win;
+                        const float* s = &buf[size_t(center + j) * 2];
+                        sumL += w * s[0];
+                        sumR += w * s[1];
+                        wSum += w;
+                    }
+                    double inv = wSum > 1e-9 ? 1.0 / wSum : 1.0;
+                    dst[produced * 2] = std::clamp(float(sumL * inv), -1.0f, 1.0f);
+                    dst[produced * 2 + 1] = std::clamp(float(sumR * inv), -1.0f, 1.0f);
+                }
+                phase += step;
+                produced++;
+            }
+            int drop = int(std::floor(phase));
+            if (drop > 0)
+            {
+                buf.erase(buf.begin(), buf.begin() + size_t(drop) * 2);
+                phase -= double(drop);
+            }
+            return produced;
+        }
+    };
+
+    HRESULT WriteOutput(IAudioRenderClient* render, Resampler& resamp, UINT32 frames, UINT32& mixedFrames, bool muted)
     {
         BYTE* data = nullptr;
         const HRESULT result = render->GetBuffer(frames, &data);
         if (FAILED(result)) return result;
 
         auto* out = reinterpret_cast<float*>(data);
-        {
-            std::lock_guard<std::mutex> g(g_outLock);
-            mixedFrames = static_cast<UINT32>(std::min<size_t>(g_out.size() / 2, frames));
-            const auto end = g_out.begin() + mixedFrames * 2;
-            if (!muted) std::copy(g_out.begin(), end, out);
-            g_out.erase(g_out.begin(), end);
-        }
+        mixedFrames = resamp.Process(out, frames, muted);
         // Consume the mix at the device's normal rate during muted playtests.
         const bool silent = muted || mixedFrames == 0;
         if (!silent) std::fill(out + mixedFrames * 2, out + frames * 2, 0.0f);
@@ -113,19 +199,32 @@ namespace
         ComPtr<IMMDevice> dev;
         ComPtr<IAudioClient> client;
         ComPtr<IAudioRenderClient> render;
-        WAVEFORMATEX wf{};
-        wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-        wf.nChannels = 2;
-        wf.nSamplesPerSec = kRate;
-        wf.wBitsPerSample = 32;
-        wf.nBlockAlign = 8;
-        wf.nAvgBytesPerSec = kRate * 8;
         UINT32 bufferFrames = 0;
         HRESULT result;
         if (FAILED(result = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(en.GetAddressOf()))) ||
             FAILED(result = en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) ||
-            FAILED(result = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) ||
-            FAILED(result = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+            FAILED(result = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))))
+            return result;
+        uint32_t outRate = kRate;
+        {
+            WAVEFORMATEX* mixFmt = nullptr;
+            if (SUCCEEDED(client->GetMixFormat(&mixFmt)) && mixFmt)
+            {
+                Log("[audio] WASAPI device mix format: %lu Hz, %u ch, %u-bit", (unsigned long)mixFmt->nSamplesPerSec, mixFmt->nChannels, mixFmt->wBitsPerSample);
+                if (mixFmt->nSamplesPerSec >= 8000 && mixFmt->nSamplesPerSec <= 384000) outRate = mixFmt->nSamplesPerSec;
+                CoTaskMemFree(mixFmt);
+            }
+        }
+        Resampler resamp;
+        resamp.Init(outRate);
+        WAVEFORMATEX wf{};
+        wf.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+        wf.nChannels = 2;
+        wf.nSamplesPerSec = outRate;
+        wf.wBitsPerSample = 32;
+        wf.nBlockAlign = 8;
+        wf.nAvgBytesPerSec = outRate * 8;
+        if (FAILED(result = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
                                       AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                                       400000 /* 40 ms */, 0, &wf, nullptr)) ||
             FAILED(result = client->SetEventHandle(ev)) ||
@@ -136,12 +235,13 @@ namespace
         // audio in the software queue to absorb scheduling delays during game startup.
         REFERENCE_TIME devicePeriod = 0;
         const UINT32 periodFrames = SUCCEEDED(client->GetDevicePeriod(&devicePeriod, nullptr))
-            ? UINT32((devicePeriod * kRate + 9'999'999) / 10'000'000) : kRate / 100;
-        const size_t reserve = std::max<UINT32>(periodFrames, kRate * 30 / 1000);
+            ? UINT32((devicePeriod * outRate + 9'999'999) / 10'000'000) : outRate / 100;
+        const size_t reserveIn = std::max<size_t>(kRate / 100, kRate * 30 / 1000);
+        const size_t bufIn = size_t(std::ceil(double(bufferFrames) * double(kRate) / double(outRate)));
         {
             std::unique_lock<std::mutex> lock(g_outLock);
             if (!g_outReady.wait(lock, stop, [] { return !g_out.empty(); })) return S_OK;
-            const size_t target = std::min(kMaxQueued / 2, bufferFrames + reserve);
+            const size_t target = std::min(kMaxQueued / 2, bufIn + reserveIn);
             g_outReady.wait_for(lock, stop, std::chrono::milliseconds(250), [target] { return g_out.size() / 2 >= target; });
             // Resume with recent audio after an outage instead of replaying the whole backlog.
             if (!g_startupPending && g_out.size() / 2 > target + kFrameSamples)
@@ -150,15 +250,15 @@ namespace
         if (stop.stop_requested()) return S_OK;
         // If the guest is still loading, prime with what's ready and cover only the
         // first engine period with any extra silence, just like the regular refill.
-        const UINT32 primeFrames = std::min(bufferFrames, std::max(periodFrames, static_cast<UINT32>(QueuedFrames())));
+        const UINT32 primeFrames = std::min(bufferFrames, std::max(periodFrames, static_cast<UINT32>(resamp.AvailableOut(QueuedFrames()))));
         UINT32 primedFrames = 0;
-        result = WriteOutput(render.Get(), primeFrames, primedFrames, muted);
+        result = WriteOutput(render.Get(), resamp, primeFrames, primedFrames, muted);
         if (SUCCEEDED(result)) result = client->Start();
         if (FAILED(result)) return result;
         g_wasapiRunning = true;
         EndStartupWait();
-        Log("[audio] WASAPI output started (48 kHz stereo, %u-frame buffer, %u mixed frames preloaded%s)",
-            bufferFrames, primedFrames, muted ? ", muted for playtest" : "");
+        Log("[audio] WASAPI output started (%u Hz stereo%s, %u-frame buffer, %u mixed frames preloaded%s)",
+            outRate, outRate != kRate ? ", sinc resampled from 48 kHz" : "", bufferFrames, primedFrames, muted ? ", muted for playtest" : "");
         while (!stop.stop_requested())
         {
             if (WaitForSingleObject(ev, 100) == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
@@ -167,14 +267,14 @@ namespace
             if (FAILED(result)) return result;
             if (padding >= bufferFrames) continue;
             const UINT32 free = bufferFrames - padding;
-            const auto queued = static_cast<UINT32>(QueuedFrames());
+            const auto queued = static_cast<UINT32>(resamp.AvailableOut(QueuedFrames()));
             // Fill with available audio. If the producer is late, insert only enough
             // silence to cover the next engine period rather than the entire free space.
             const UINT32 missing = periodFrames > padding ? periodFrames - padding : 0;
             const UINT32 frames = std::min(free, std::max(queued, missing));
             if (frames == 0) continue;
             UINT32 mixedFrames = 0;
-            result = WriteOutput(render.Get(), frames, mixedFrames, muted);
+            result = WriteOutput(render.Get(), resamp, frames, mixedFrames, muted);
             if (FAILED(result)) return result;
             if (mixedFrames < frames)
             {
@@ -252,16 +352,18 @@ namespace
                 const float* c = g_mix;
                 float fl = c[0 * kFrameSamples + i], fr = c[1 * kFrameSamples + i], fc = c[2 * kFrameSamples + i];
                 float bl = c[4 * kFrameSamples + i], br = c[5 * kFrameSamples + i];
-                float l = fl + 0.7071f * (fc + bl), r = fr + 0.7071f * (fc + br);
+                // Normalize the 5.1 -> stereo sum so Wwise's 0.80 per-channel ceiling stays linear
+                // even during dense peg flurries (0.80 + 0.7071*(0.80 + 0.33) ~= 1.60 -> 1.00).
+                constexpr float kDownmixGain = 0.625f;
+                float l = (fl + 0.7071f * (fc + bl)) * kDownmixGain;
+                float r = (fr + 0.7071f * (fc + br)) * kDownmixGain;
                 g_clipped += (std::fabs(l) > 1.0f) + (std::fabs(r) > 1.0f);
                 g_samplesOut += 2;
-                // Smooth C1 soft-clip above 0.90 instead of an instant-attack gain step: the title
-                // mixes 5.1 (centre up to 0.8, rears up to ~0.5) so the stereo downmix can pass
-                // full scale on loud moments; soft-clipping rounds peaks cleanly without clicks.
+                // Safety soft-clip above 0.95 (transparent in normal play; prevents hard clipping on extreme sums).
                 auto softClip = [](float x) {
                     float ax = std::fabs(x);
-                    if (ax <= 0.90f) return x;
-                    float y = 0.90f + 0.10f * std::tanh((ax - 0.90f) / 0.10f);
+                    if (ax <= 0.95f) return x;
+                    float y = 0.95f + 0.05f * std::tanh((ax - 0.95f) / 0.05f);
                     return x < 0.0f ? -y : y;
                 };
                 lr[i * 2] = std::clamp(softClip(l), -1.0f, 1.0f);
@@ -447,6 +549,7 @@ IMPORT(XAudioSubmitRenderDriverFrame)
     if (uint32_t p = ctx.r4.u32)
     {
         std::lock_guard<std::mutex> g(g_mixLock);
+        g_mixHasData = true;
         for (uint32_t i = 0; i < kGuestChannels * kFrameSamples; i++)
         {
             uint32_t bits = Load32(p + i * 4);
