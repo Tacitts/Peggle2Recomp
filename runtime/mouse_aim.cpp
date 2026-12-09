@@ -57,6 +57,8 @@ namespace
     std::atomic<ULONGLONG> g_aimQueryTime{ 0 };
     std::atomic<uint32_t> g_mainWidget{ 0 };
     std::atomic<ULONGLONG> g_launcherTime{ 0 };
+    std::atomic<ULONGLONG> g_settingsMenuTime{ 0 };
+    std::atomic<ULONGLONG> g_howToPlayTime{ 0 };
     std::atomic<bool> g_menuTargets{ false };   // the last pointer move found buttons (a menu is up)
 
     float LoadF(uint32_t a) { uint32_t u = Load32(a); float f; memcpy(&f, &u, 4); return f; }
@@ -210,6 +212,240 @@ bool MouseAimBackDown()
 PPC_EXTERN_FUNC(sub_8226C4A8);
 PPC_EXTERN_FUNC(sub_8226C348);
 PPC_EXTERN_FUNC(sub_8226C3F8);
+PPC_FUNC_IMPL(__imp__sub_8223FB80);   // UISliderState::SetValue(state, val)
+PPC_FUNC_IMPL(__imp__sub_821E7C08);   // HowToPlayWidget::SelectTopic(widget, index)
+
+static bool SettingsMenuOpen() { return GetTickCount64() - g_settingsMenuTime.load(std::memory_order_relaxed) < 150; }
+static bool HowToPlayOpen() { return GetTickCount64() - g_howToPlayTime.load(std::memory_order_relaxed) < 150; }
+
+// SettingsMenu::HandleEvent (0x8225EEF8): PopAnim-drawn controls aren't registered in the spatial
+// hover tree, so handle all 5 controls directly in 1280x720 coordinates: Colorblind Mode (+36),
+// Sound/Music/Screen Size sliders (+24/+28/+32 via sub_8223FB80), and Accept Changes (+40).
+static thread_local int t_settingsDragSlider = -1;
+static thread_local bool t_settingsColorblindDown = false;
+static thread_local bool t_settingsAcceptDown = false;
+PPC_FUNC_IMPL(__imp__sub_8225EEF8);
+PPC_FUNC(sub_8225EEF8)
+{
+    uint32_t settings = ctx.r3.u32;
+    uint32_t ev = ctx.r4.u32;
+    if (settings) g_settingsMenuTime.store(GetTickCount64(), std::memory_order_relaxed);
+    if (GetSettings().mouseAim && settings && ev && Load32(ev + 4) == 20)
+    {
+        float mx = LoadF(ev + 16), my = LoadF(ev + 20);
+        uint32_t evVt = Load32(ev);
+        PPCContext c = ctx;
+        c.r1.u64 = ctx.r1.u64 - 0x400;
+        c.r3.u64 = ev;
+        CallGuest(c, Load32(evVt + 4));   // 1=Move, 3=Down, 4=Up
+        int32_t sub = c.r3.s32;
+
+        constexpr float kTrackMinX = 530.0f;
+        constexpr float kTrackMaxX = 934.0f;
+        constexpr float kSliderY[3] = { 353.0f, 430.0f, 505.0f };
+
+        auto setFocusIndex = [&](uint32_t idx) {
+            uint32_t arr = Load32(settings + 44);
+            uint32_t arrEnd = Load32(settings + 48);
+            if (!arr || arrEnd <= arr || idx >= (arrEnd - arr) / 4) return;
+            if (Load32(settings + 60) == idx) return;
+            auto setCtrlFocus = [&](uint32_t ctrl, uint32_t focused) {
+                if (!ctrl) return;
+                PPCContext fc = ctx;
+                fc.r1.u64 = ctx.r1.u64 - 0x400;
+                fc.r3.u64 = ctrl;
+                CallGuest(fc, Load32(Load32(ctrl) + 4));   // GetState()
+                uint32_t st = fc.r3.u32;
+                if (!st) return;
+                fc = ctx;
+                fc.r1.u64 = ctx.r1.u64 - 0x400;
+                fc.r3.u64 = st;
+                fc.r4.u64 = focused;
+                CallGuest(fc, Load32(Load32(st) + 12));    // SetFocused(focused)
+            };
+            setCtrlFocus(Load32(settings + 64), 0);
+            uint32_t nextCtrl = Load32(arr + idx * 4);
+            Store32(settings + 60, idx);
+            Store32(settings + 64, nextCtrl);
+            setCtrlFocus(nextCtrl, 1);
+        };
+
+        auto applySliderAt = [&](int idx, bool checkY) -> bool {
+            if (checkY && (mx < kTrackMinX - 24.0f || mx > kTrackMaxX + 24.0f || std::fabs(my - kSliderY[idx]) > 28.0f))
+                return false;
+            uint32_t ctrl = Load32(settings + 24 + idx * 4);
+            uint32_t st = ctrl ? Load32(ctrl + 4) : 0;
+            if (!st) return false;
+            int32_t lo = int32_t(Load32(st + 88));
+            int32_t hi = int32_t(Load32(st + 92));
+            if (hi <= lo) return false;
+            float t = std::clamp((mx - kTrackMinX) / (kTrackMaxX - kTrackMinX), 0.0f, 1.0f);
+            int32_t val = lo + int32_t(std::lround(t * float(hi - lo)));
+            if (val != int32_t(Load32(st + 96)))
+            {
+                PPCContext sc = ctx;
+                sc.r1.u64 = ctx.r1.u64 - 0x400;
+                sc.r3.u64 = st;
+                sc.r4.s64 = val;
+                __imp__sub_8223FB80(sc, base);
+            }
+            return true;
+        };
+
+        auto triggerButtonControl = [&](uint32_t ctrlOffset) {
+            uint32_t ctrl = Load32(settings + ctrlOffset);
+            uint32_t st = ctrl ? Load32(ctrl + 4) : 0;
+            if (!st) return;
+            uint32_t stVt = Load32(st);
+            PPCContext bc = ctx;
+            bc.r1.u64 = ctx.r1.u64 - 0x400;
+            bc.r3.u64 = st;
+            CallGuest(bc, Load32(stVt + 16));   // UIButtonState::Press()
+            bc = ctx;
+            bc.r1.u64 = ctx.r1.u64 - 0x400;
+            bc.r3.u64 = st;
+            CallGuest(bc, Load32(stVt + 20));   // UIButtonState::Release()
+        };
+
+        bool inColorblind = mx >= 490.0f && mx <= 795.0f && my >= 260.0f && my <= 315.0f;
+        bool inAccept = mx >= 530.0f && mx <= 765.0f && my >= 555.0f && my <= 618.0f;
+
+        if (sub == 3)   // MouseDown
+        {
+            t_settingsDragSlider = -1;
+            t_settingsColorblindDown = inColorblind;
+            t_settingsAcceptDown = inAccept;
+            if (inColorblind)
+                setFocusIndex(0);
+            else if (inAccept)
+                setFocusIndex(4);
+            else
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    if (applySliderAt(i, true))
+                    {
+                        t_settingsDragSlider = i;
+                        setFocusIndex(uint32_t(i + 1));
+                        break;
+                    }
+                }
+            }
+            if (t_settingsDragSlider >= 0 || inColorblind || inAccept) return;
+        }
+        else if (sub == 1)   // MouseMove
+        {
+            if (t_settingsDragSlider >= 0)
+            {
+                applySliderAt(t_settingsDragSlider, false);
+                return;
+            }
+            if (inColorblind) setFocusIndex(0);
+            else if (inAccept) setFocusIndex(4);
+            else
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    if (mx >= kTrackMinX - 24.0f && mx <= kTrackMaxX + 24.0f && std::fabs(my - kSliderY[i]) <= 28.0f)
+                    {
+                        setFocusIndex(uint32_t(i + 1));
+                        break;
+                    }
+                }
+            }
+        }
+        else if (sub == 4)   // MouseUp
+        {
+            bool handled = t_settingsDragSlider >= 0 || t_settingsColorblindDown || t_settingsAcceptDown;
+            if (t_settingsDragSlider >= 0)
+                applySliderAt(t_settingsDragSlider, false);
+            else if (t_settingsColorblindDown && inColorblind)
+                triggerButtonControl(36);
+            else if (t_settingsAcceptDown && inAccept)
+                triggerButtonControl(40);
+            t_settingsDragSlider = -1;
+            t_settingsColorblindDown = false;
+            t_settingsAcceptDown = false;
+            if (handled) return;
+        }
+    }
+    __imp__sub_8225EEF8(ctx, base);
+}
+
+// HowToPlay::HandleEvent (0x8225F798): left sidebar has 12 topics (y=125..510, 30px per row,
+// last item wraps to 2 lines) and bottom-left has the (B) Back button (x=45..265, y=650..708).
+// Also supports mouse-wheel stepping through topics.
+static thread_local bool t_howToPlayBackDown = false;
+PPC_FUNC_IMPL(__imp__sub_8225F798);
+PPC_FUNC(sub_8225F798)
+{
+    uint32_t self = ctx.r3.u32;
+    uint32_t ev = ctx.r4.u32;
+    if (self) g_howToPlayTime.store(GetTickCount64(), std::memory_order_relaxed);
+    if (GetSettings().mouseAim && self && ev)
+    {
+        uint32_t widget = Load32(self + 20);
+        uint32_t count = widget ? Load32(widget + 1228) : 0;
+        auto selectTopic = [&](uint32_t idx) {
+            if (!widget || count == 0 || idx >= count) return;
+            if (Load32(widget + 1224) == idx) return;
+            PPCContext sc = ctx;
+            sc.r1.u64 = ctx.r1.u64 - 0x400;
+            sc.r3.u64 = widget;
+            sc.r4.u64 = idx;
+            __imp__sub_821E7C08(sc, base);
+        };
+
+        int wheel = g_wheelDelta.exchange(0, std::memory_order_relaxed);
+        if (wheel != 0 && widget && count > 0)
+        {
+            int32_t cur = int32_t(Load32(widget + 1224));
+            int32_t step = (wheel > 0) ? -1 : 1;
+            int32_t next = std::clamp(cur + step, 0, int32_t(count) - 1);
+            selectTopic(uint32_t(next));
+        }
+
+        if (Load32(ev + 4) == 20)
+        {
+            float mx = LoadF(ev + 16), my = LoadF(ev + 20);
+            uint32_t evVt = Load32(ev);
+            PPCContext c = ctx;
+            c.r1.u64 = ctx.r1.u64 - 0x400;
+            c.r3.u64 = ev;
+            CallGuest(c, Load32(evVt + 4));   // 1=Move, 3=Down, 4=Up
+            int32_t sub = c.r3.s32;
+
+            bool inBack = mx >= 45.0f && mx <= 265.0f && my >= 650.0f && my <= 708.0f;
+            int topicHit = -1;
+            if (mx >= 70.0f && mx <= 335.0f && my >= 125.0f && my <= 510.0f && count > 0)
+            {
+                int idx = int((my - 125.0f) / 30.0f);
+                if (idx >= int(count)) idx = int(count) - 1;
+                if (idx >= 0) topicHit = idx;
+            }
+
+            if (sub == 3)   // MouseDown
+            {
+                t_howToPlayBackDown = inBack;
+                if (topicHit >= 0)
+                {
+                    selectTopic(uint32_t(topicHit));
+                    return;
+                }
+                if (inBack) return;
+            }
+            else if (sub == 4)   // MouseUp
+            {
+                bool handled = t_howToPlayBackDown;
+                if (t_howToPlayBackDown && inBack)
+                    Store8(self + 16, 1);
+                t_howToPlayBackDown = false;
+                if (handled) return;
+            }
+        }
+    }
+    __imp__sub_8225F798(ctx, base);
+}
 
 PPC_FUNC_IMPL(__imp__sub_8226B8E0);
 PPC_FUNC(sub_8226B8E0)
@@ -454,11 +690,14 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     static bool movedThisUpdate = false;
     uint64_t moves = g_moves.load(), presses = g_leftPresses.load(), releases = g_leftReleases.load();
     bool aiming = Aiming();
+    bool settingsOpen = !aiming && SettingsMenuOpen();
+    bool howToPlayOpen = !aiming && HowToPlayOpen();
+    bool customMenuOpen = settingsOpen || howToPlayOpen;
     movedThisUpdate = false;
     if (aiming) g_menuTargets = false;
     else
     {
-        g_wheelDelta.store(0, std::memory_order_relaxed);
+        if (!howToPlayOpen) g_wheelDelta.store(0, std::memory_order_relaxed);
         g_wheelMode.store(false, std::memory_order_relaxed);
     }
 
@@ -467,21 +706,30 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         sentMove = moves;
         if (!aiming && widget)
         {
-            // Snap to the nearest button when the pointer is near one but not on one.
+            // Snap to the nearest button when the pointer is near one, except on custom PopAnim
+            // menus (SettingsMenu / HowToPlay) where snapping would hit buttons behind them.
             float cx = px, cy = py;
-            if (!InsideTarget(px, py)) NearestTarget(px, py, cx, cy);
+            if (!customMenuOpen && !InsideTarget(px, py)) NearestTarget(px, py, cx, cy);
             sentX = int(std::lround(cx));
             sentY = int(std::lround(cy));
             g_treeCount = 0;   // collected again by this move
             CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
             movedThisUpdate = true;
-            g_menuTargets = AnyTargets();
+            g_menuTargets = customMenuOpen || AnyTargets();
         }
     }
     if (presses != sentPresses)
     {
         if (movedThisUpdate) return;   // let the hover reach the button first; press next update
         sentPresses = presses;
+        if (customMenuOpen && widget)
+        {
+            pointerClick = true;
+            sentX = int(std::lround(px));
+            sentY = int(std::lround(py));
+            CallWidget(ctx, base, sub_8226C348, widget, sentX, sentY, 1);
+            return;
+        }
         // Aiming, the title screen (before any A) and screens without pointer targets: A.
         // A target under the (snapped) pointer: press it. Away from a menu's targets: nothing (A
         // would activate whatever the controller focus is on, usually the default item).
