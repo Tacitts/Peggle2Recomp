@@ -299,7 +299,6 @@ void CheckForUpdates(bool interactive)
         }
         return;
     }
-    if (!interactive && s.updateMode == "ask" && s.lastUpdateCheck == rel.tag) return;   // already declined this one
     bool go = s.updateMode == "auto" && !interactive;
     if (!go)
     {
@@ -307,8 +306,6 @@ void CheckForUpdates(bool interactive)
         if (!OverlayBootMenu()) msg += " The game will restart to apply the update.";
         go = OverlayAsk("Update available", msg);
     }
-    s.lastUpdateCheck = rel.tag;
-    SavePortSettings();
     if (!go) return;
     if (!Install(rel, error))
     {
@@ -336,6 +333,5 @@ void CheckForUpdatesBackground()
     bool newer = rel.tag != current && current != "dev";
     Log("[update] background check: latest %s, this build %s%s", rel.tag.c_str(), current.c_str(), modified ? " (modified)" : "");
     if (!newer || rel.zipUrl.empty() || modified) return;
-    if (s.updateMode == "ask" && s.lastUpdateCheck == rel.tag) return;
     OverlayNotifyUpdate(rel.tag);
 }
