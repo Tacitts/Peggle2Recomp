@@ -20,7 +20,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#include <commctrl.h>
 #include <commdlg.h>
 
 namespace
@@ -210,10 +209,9 @@ namespace
     }
 }
 
-// Ask for the package, extract it with a progress window. Returns true when installed.
-bool InstallGamePackageFrom(HWND owner, const std::filesystem::path& file);
-
-bool InstallGamePackage(HWND owner)
+// Ask for the package file (the system's file picker). The settings overlay then installs it
+// with InstallGamePackageFrom and shows InstallProgress.
+bool PickGamePackage(HWND owner, std::filesystem::path& chosen)
 {
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn{ sizeof(ofn) };
@@ -224,7 +222,8 @@ bool InstallGamePackage(HWND owner)
     ofn.nMaxFile = MAX_PATH;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return false;
-    return InstallGamePackageFrom(owner, file);
+    chosen = file;
+    return true;
 }
 
 // RecompLauncher's setup step: `Peggle2.exe --prepare --game=<package or folder>`. No window and
@@ -320,41 +319,31 @@ int PrepareInstall(const std::filesystem::path& input)
     return 0;
 }
 
-// Extract a package file (chosen above, or dropped onto the launcher).
-bool InstallGamePackageFrom(HWND owner, const std::filesystem::path& file)
+// Extract a package file (picked, or dropped onto the start screen) into game\: blocks until done
+// (the overlay calls it from a worker thread and shows InstallProgress meanwhile).
+namespace { std::atomic<bool> g_installing{ false }; }
+
+double InstallProgress()
+{
+    if (!g_installing.load()) return -1;
+    return double(g_done.load()) / double(std::max<uint64_t>(g_total.load(), 1));
+}
+
+bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& error)
 {
     std::filesystem::path out = PortDir() / "game";
     g_done = 0;
     g_total = 1;
     g_finished = false;
     g_error.clear();
+    g_installing = true;
     std::thread worker(Extract, std::filesystem::path(file), out);
-
-    // Progress window (a pumped modal loop).
-    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"STATIC", L"Installing Peggle 2...", WS_POPUP | WS_CAPTION | WS_VISIBLE,
-                               CW_USEDEFAULT, CW_USEDEFAULT, 420, 110, owner, nullptr, GetModuleHandleW(nullptr), nullptr);
-    RECT pr;
-    GetWindowRect(owner, &pr);
-    SetWindowPos(dlg, HWND_TOP, (pr.left + pr.right) / 2 - 210, (pr.top + pr.bottom) / 2 - 55, 420, 110, 0);
-    HWND bar = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, 20, 25, 360, 22, dlg, nullptr, GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(bar, PBM_SETRANGE32, 0, 1000);
-    EnableWindow(owner, FALSE);
-    while (!g_finished)
-    {
-        MSG m;
-        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
-        SendMessageW(bar, PBM_SETPOS, WPARAM(g_done.load() * 1000 / std::max<uint64_t>(g_total.load(), 1)), 0);
-        Sleep(30);
-    }
     worker.join();
-    EnableWindow(owner, TRUE);
-    DestroyWindow(dlg);
-    SetForegroundWindow(owner);
+    g_installing = false;
     if (!g_error.empty())
     {
         Log("[install] failed: %s", g_error.c_str());
-        std::wstring w(g_error.begin(), g_error.end());
-        MessageBoxW(owner, w.c_str(), L"Peggle 2 - install", MB_ICONERROR);
+        error = g_error;
         return false;
     }
     Log("[install] installed %.1f MB into %s", g_done.load() / 1048576.0, out.string().c_str());

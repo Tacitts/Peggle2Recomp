@@ -8,7 +8,8 @@
 
 struct Settings
 {
-    // (No [launcher] options: the launcher always opens before the game.)
+    // [launcher]
+    bool skipLauncher = false;         // start the game directly; the settings stay on F1 (settings_overlay.cpp)
 
     // [display]
     bool fullscreen = false;           // borderless fullscreen on `monitor` (F11 / Alt+Enter toggle)
@@ -26,6 +27,7 @@ struct Settings
 
     // [gameplay]
     bool fps60 = false;                // draw every logic update (60 fps); see hooks.cpp
+    bool skipIntro = false;            // boot straight to the main menu (skip_intro.cpp)
     bool fpsCounter = false;           // F2
     bool perfOverlay = false;          // F3
     bool trial = false;                // run as the XBLA trial
@@ -41,9 +43,14 @@ struct Settings
     bool invertLX = false, invertLY = false, invertRX = false, invertRY = false;
     bool vibration = true;
     int vibrationStrength = 100;       // percent
+    bool mouseAim = true;              // aim at the mouse pointer, left click fires (mouse_aim.cpp)
+    bool mouseAimTrajectory = true;    // true: the ball's path passes through the pointer; false: the barrel points at it
+    bool hideCursorInGameplay = false; // hide the mouse pointer while a level is being played (shown in menus)
+    bool confineCursor = false;        // keep the pointer inside the game window while it has focus
 
     // [extras]
     bool achievementPopups = true;
+    bool popupIcon = true;             // the achievement's picture in the pop-up (left of the text)
     std::string popupSound;            // empty = built-in chime, or a .wav path
     int popupVolume = 80;              // percent
     std::string updateMode = "ask";    // ask, auto, off

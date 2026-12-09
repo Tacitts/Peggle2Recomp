@@ -6,6 +6,9 @@
 // Guest controllers 2-4 are not connected. Rumble goes to the host controller.
 #include "runtime.h"
 #include "settings.h"
+#include "mouse_aim.h"
+#include "settings_overlay.h"
+bool IntroSkipPressingA();   // skip_intro.cpp
 
 #include <algorithm>
 #include <cmath>
@@ -127,6 +130,18 @@ namespace
     {
         XINPUT_GAMEPAD p = ReadHostPad();
         p.wButtons |= AutoPressButtons();
+        if (IntroSkipPressingA()) p.wButtons |= 0x1000;   // skip_intro (skip_intro.cpp)
+
+        // Mouse: left click fires (A) while aiming (in menus it clicks, mouse_aim.cpp), right
+        // click is B. Aiming with the stick, keys or D-pad hands the aim back
+        // from the pointer (mouse_aim.cpp) until the mouse moves again.
+        if (MouseAimFireDown()) p.wButtons |= 0x1000;
+        if (MouseAimSpeedUpDown()) p.wButtons |= 0x4000;
+        if (MouseAimBackDown()) p.wButtons |= 0x2000;
+        if (p.wButtons & 0x1000) MouseAimSawA();
+        OverlayFilterPad(p);   // the F1 overlay has the input (settings_overlay.cpp)
+        if (std::abs(int(p.sThumbLX)) > 8000 || std::abs(int(p.sThumbLY)) > 8000 || (p.wButtons & 0x000F))
+            MouseAimPadUsed();
 
         // The packet number changes whenever the state does (titles use it to skip work).
         static std::mutex lock;

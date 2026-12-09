@@ -10,6 +10,7 @@
 #endif
 #include "runtime.h"
 #include "settings.h"
+#include "settings_overlay.h"
 
 #include <string>
 #include <vector>
@@ -198,14 +199,14 @@ const char* PortVersion() { return PEGGLE2_VERSION; }
 
 // Check for a newer release. interactive: report "up to date"/errors in message boxes (Check
 // now); otherwise only offer an update that exists (startup check, update_mode ask/auto).
-void CheckForUpdates(HWND owner, bool interactive)
+void CheckForUpdates(bool interactive)
 {
     Settings& s = GetSettings();
     // Started by RecompLauncher: it installs and updates the game, so never update ourselves.
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0)
     {
         Log("[update] RecompLauncher keeps this game up to date: own update check off");
-        if (interactive) MessageBoxA(owner, "RecompLauncher keeps Peggle 2 recompiled up to date.", "Peggle 2 - updates", MB_ICONINFORMATION);
+        if (interactive) OverlayMessage("Updates", "RecompLauncher keeps Peggle 2 recompiled up to date.");
         return;
     }
     if (!interactive && s.updateMode == "off") return;
@@ -214,25 +215,43 @@ void CheckForUpdates(HWND owner, bool interactive)
     if (!LatestRelease(rel, error))
     {
         Log("[update] check: %s", error.c_str());
-        if (interactive) MessageBoxA(owner, error.c_str(), "Peggle 2 - updates", MB_ICONINFORMATION);
+        if (interactive) OverlayMessage("Updates", error);
         return;
     }
     std::string current = PEGGLE2_VERSION;
+    // A build that isn't exactly a release tag ("v0.2.4-dirty", "v0.2.4-5-gabc1234") is a modified
+    // or development build: updating would replace it with the official release, losing its
+    // changes. It is never updated automatically, and Check now says so before asking.
+    bool modified = current.find('-') != std::string::npos;
     bool newer = rel.tag != current && current != "dev";
-    Log("[update] latest release %s, this build %s", rel.tag.c_str(), current.c_str());
+    Log("[update] latest release %s, this build %s%s", rel.tag.c_str(), current.c_str(), modified ? " (modified)" : "");
     if (!newer)
     {
         if (interactive)
         {
             std::string msg = current == "dev" ? "This is a development build (" + current + "); the latest release is " + rel.tag + "."
                                                : "Peggle 2 recompiled is up to date (" + current + ").";
-            MessageBoxA(owner, msg.c_str(), "Peggle 2 - updates", MB_ICONINFORMATION);
+            OverlayMessage("Updates", msg);
         }
         return;
     }
     if (rel.zipUrl.empty())
     {
-        if (interactive) MessageBoxA(owner, ("Release " + rel.tag + " has no Windows download.").c_str(), "Peggle 2 - updates", MB_ICONINFORMATION);
+        if (interactive) OverlayMessage("Updates", "Release " + rel.tag + " has no Windows download.");
+        return;
+    }
+    if (modified)
+    {
+        if (!interactive) return;
+        std::string msg = "Release " + rel.tag + " is available. This is a modified build (" + current + "): updating replaces it with the "
+                          "official release, and the changes in this build are lost.\n\nUpdate to the official release anyway? Your game "
+                          "files, saves and settings are kept.";
+        if (!OverlayAsk("Update available", msg)) return;
+        if (!Install(rel, error))
+        {
+            Log("[update] failed: %s", error.c_str());
+            OverlayMessage("Update failed", "The update failed: " + error);
+        }
         return;
     }
     if (!interactive && s.updateMode == "ask" && s.lastUpdateCheck == rel.tag) return;   // already declined this one
@@ -240,7 +259,7 @@ void CheckForUpdates(HWND owner, bool interactive)
     if (!go)
     {
         std::string msg = "Version " + rel.tag + " is available (you have " + current + ").\n\nUpdate now? Your game files, saves and settings are kept.";
-        go = MessageBoxA(owner, msg.c_str(), "Peggle 2 - update available", MB_YESNO | MB_ICONQUESTION) == IDYES;
+        go = OverlayAsk("Update available", msg);
     }
     s.lastUpdateCheck = rel.tag;
     SavePortSettings();
@@ -248,6 +267,6 @@ void CheckForUpdates(HWND owner, bool interactive)
     if (!Install(rel, error))
     {
         Log("[update] failed: %s", error.c_str());
-        MessageBoxA(owner, ("The update failed: " + error).c_str(), "Peggle 2 - updates", MB_ICONERROR);
+        OverlayMessage("Update failed", "The update failed: " + error);
     }
 }

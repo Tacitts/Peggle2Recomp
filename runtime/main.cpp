@@ -2,7 +2,7 @@
 //
 // Usage: Peggle2.exe [path\to\game]   (default: .\game next to the exe, then ..\game)
 #include "runtime.h"
-#include "launcher.h"
+#include "settings_overlay.h"
 #include "settings.h"
 #include "achievements.h"
 
@@ -335,8 +335,6 @@ static void MissingFunctionTrap(PPCContext& ctx, uint8_t* base)
 }
 
 // ---- Startup ------------------------------------------------------------------------------
-// Modules that add pages/buttons to the launcher (install, updater, achievements) register here.
-void AddLauncherExtras(LauncherInfo& info);
 
 static std::filesystem::path FindGameDir(int argc, char** argv)
 {
@@ -771,14 +769,16 @@ int main(int argc, char** argv)
 
     g_gameDir = FindGameDir(argc, argv);
     LoadPortSettings();
-    if (LauncherWanted(!g_gameDir.empty()))
+    // The start screen: the settings in the game window itself, before the game starts
+    // (settings_overlay.cpp), which also installs the game from the player's package when it isn't
+    // there yet. launcher.skip goes straight to an installed game (F1 opens the settings later);
+    // automated runs (scripts, the title-art capture, PEGGLE2_NO_LAUNCHER) skip it too.
+    bool automated = (getenv("PEGGLE2_NO_LAUNCHER") || getenv("PEGGLE2_AUTOPRESS") || getenv("PEGGLE2_CAPTURE_TITLE")) && !getenv("PEGGLE2_LAUNCHER");
+    if (!automated && (g_gameDir.empty() || !GetSettings().skipLauncher || getenv("PEGGLE2_LAUNCHER")))
     {
-        LauncherInfo info;
-        info.gameFound = !g_gameDir.empty();
-        info.gameDir = g_gameDir;
-        AddLauncherExtras(info);
-        if (!RunLauncher(info)) { Log("[boot] launcher closed without starting the game"); return 0; }
-        if (g_gameDir.empty()) g_gameDir = FindGameDir(argc, argv);   // installed from the launcher
+        StartRenderer();
+        if (!RunBootSettings(g_gameDir)) { Log("[boot] quit from the start screen"); LogFlush(); return 0; }
+        if (g_gameDir.empty()) g_gameDir = FindGameDir(argc, argv);   // installed from the start screen
     }
     ApplySettingsToEnvironment();
     if (g_gameDir.empty())

@@ -42,19 +42,29 @@ add_executable(Peggle2
     xmsg.cpp
     net.cpp
     input.cpp
+    mouse_aim.cpp
+    settings_overlay.cpp
+    skip_intro.cpp
     render.cpp
     draw.cpp
     xenos_shader.cpp
     zlib_native.cpp
     settings.cpp
-    launcher.cpp
-    launcher_extras.cpp
     achievements.cpp
     install.cpp
     updater.cpp
     generated/import_stubs.cpp
 )
 target_include_directories(Peggle2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+
+# Dear ImGui (MIT) for the F1 settings overlay (settings_overlay.cpp): third_party/imgui, v1.91.5.
+set(IMGUI ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui)
+add_library(imgui STATIC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
+    ${IMGUI}/backends/imgui_impl_win32.cpp ${IMGUI}/backends/imgui_impl_dx12.cpp)
+target_include_directories(imgui PUBLIC ${IMGUI})
+target_compile_definitions(imgui PUBLIC NOMINMAX)
+target_link_libraries(imgui PUBLIC d3dcompiler dxgi)
+target_link_libraries(Peggle2 PRIVATE imgui)
 
 # Port version for the updater and the launcher: the nearest git tag (or the commit), "dev" without git.
 find_package(Git QUIET)
