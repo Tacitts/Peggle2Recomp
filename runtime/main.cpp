@@ -21,6 +21,7 @@
 #include <dbghelp.h>
 #include <tlhelp32.h>
 #include <timeapi.h>
+#include <cstdlib>
 #include <thread>
 #include <xmmintrin.h>
 #include <unordered_map>
@@ -731,7 +732,7 @@ static void SpikeProfilerThread()
     }
 }
 
-int main(int argc, char** argv)
+static int RunMain(int argc, char** argv)
 {
     // Built as a Windows program, so there is no console; PEGGLE2_CONSOLE=1 opens one and shows
     // the log there too (stdout redirected by a script, as tools/run.ps1 does, works either way).
@@ -865,4 +866,9 @@ int main(int argc, char** argv)
     _xstart(ctx, g_base);
     Log("[boot] _xstart returned (r3 = 0x%08X)", ctx.r3.u32);
     return 0;
+}
+
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
+{
+    return RunMain(__argc, __argv);
 }
