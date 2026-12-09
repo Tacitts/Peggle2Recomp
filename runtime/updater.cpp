@@ -150,10 +150,26 @@ namespace
         return code == 0;
     }
 
+    // Remove leftover *.old / *.old.exe files renamed aside during a previous in-place update.
+    void CleanupOldUpdateFiles()
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        for (auto& e : fs::directory_iterator(PortDir(), ec))
+        {
+            if (!e.is_regular_file(ec)) continue;
+            std::wstring name = e.path().filename().wstring();
+            if ((name.size() > 4 && name.compare(name.size() - 4, 4, L".old") == 0) ||
+                (name.size() > 8 && name.compare(name.size() - 8, 8, L".old.exe") == 0))
+                fs::remove(e.path(), ec);
+        }
+    }
+
     // Unpack, swap the port's files in, restart. Returns only on failure.
     bool Install(const Release& rel, std::string& error)
     {
         namespace fs = std::filesystem;
+        CleanupOldUpdateFiles();
         fs::path dir = PortDir(), stage = dir / "update_staging", zip = dir / "update.zip";
         std::error_code ec;
         fs::remove_all(stage, ec);
@@ -170,20 +186,47 @@ namespace
             for (auto& e : fs::directory_iterator(stage, ec))
                 if (e.is_directory() && fs::exists(e.path() / "Peggle2.exe")) src = e.path();
         if (!fs::exists(src / "Peggle2.exe")) { error = "The update does not contain Peggle2.exe."; return false; }
-        // The running executable can be renamed, not overwritten.
+        // The running executable and any loaded DLLs (e.g. dxcompiler.dll, dxil.dll) can be renamed
+        // aside on Windows, not overwritten in place. Track everything moved so we can roll back cleanly.
         wchar_t self[MAX_PATH];
         GetModuleFileNameW(nullptr, self, MAX_PATH);
+        std::vector<std::pair<fs::path, fs::path>> moved;
+        auto rollback = [&] {
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it)
+            {
+                std::error_code rc;
+                fs::remove(it->first, rc);
+                fs::rename(it->second, it->first, rc);
+            }
+        };
         fs::path old = fs::path(self).replace_extension(".old.exe");
         fs::remove(old, ec);
         fs::rename(self, old, ec);
         if (ec) { error = "Could not move the running program aside."; return false; }
+        moved.push_back({ self, old });
         for (auto& e : fs::recursive_directory_iterator(src, ec))
         {
             fs::path rel_ = fs::relative(e.path(), src, ec), top = *rel_.begin();
             if (top == "game" || top == "userdata" || top == "crashes" || rel_ == "peggle2_settings.ini") continue;
-            if (e.is_directory()) { fs::create_directories(dir / rel_, ec); continue; }
-            fs::copy_file(e.path(), dir / rel_, fs::copy_options::overwrite_existing, ec);
-            if (ec) { fs::rename(old, self, ec); error = "Could not replace " + rel_.string() + "."; return false; }
+            fs::path dst = dir / rel_;
+            if (e.is_directory()) { fs::create_directories(dst, ec); continue; }
+            fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
+            if (ec && fs::exists(dst))
+            {
+                // Loaded DLL in use by this process: rename it aside first, then copy the new one.
+                fs::path bak = dst;
+                bak += L".old";
+                std::error_code rc;
+                fs::remove(bak, rc);
+                fs::rename(dst, bak, rc);
+                if (!rc)
+                {
+                    moved.push_back({ dst, bak });
+                    ec.clear();
+                    fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
+                }
+            }
+            if (ec) { rollback(); error = "Could not replace " + rel_.string() + "."; return false; }
         }
         fs::remove_all(stage, ec);
         fs::remove(zip, ec);
@@ -201,6 +244,7 @@ const char* PortVersion() { return PEGGLE2_VERSION; }
 // now); otherwise only offer an update that exists (startup check, update_mode ask/auto).
 void CheckForUpdates(bool interactive)
 {
+    CleanupOldUpdateFiles();
     Settings& s = GetSettings();
     // Started by RecompLauncher: it installs and updates the game, so never update ourselves.
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0)
@@ -276,6 +320,7 @@ void CheckForUpdates(bool interactive)
 // Non-blocking check when the start screen is skipped: only notifies the overlay (never restarts mid-game).
 void CheckForUpdatesBackground()
 {
+    CleanupOldUpdateFiles();
     Settings& s = GetSettings();
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0) return;
     if (s.updateMode == "off") return;
