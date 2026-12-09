@@ -64,7 +64,7 @@ namespace
     }
 
     // ---- Pop-ups -----------------------------------------------------------------------------
-    struct Popup { std::string title, detail; };
+    struct Popup { std::string title, detail; uint32_t id = 0xFFFFFFFF; };   // id: the achievement (its icon)
     std::deque<Popup> g_popups;
     std::chrono::steady_clock::time_point g_popupStart{};
     constexpr auto kPopupTime = std::chrono::milliseconds(5000);
@@ -235,13 +235,28 @@ void AwardAchievement(uint32_t id)
         if (!GetSettings().achievementPopups) return;
         p.title = "Achievement unlocked";
         p.detail = std::to_string(d->gamerscore) + "G - " + d->name;
+        p.id = d->id;
         g_popups.push_back(p);
         if (g_popups.size() == 1) g_popupStart = std::chrono::steady_clock::now();
     }
     PlayPopupSound();
 }
 
-bool CurrentAchievementPopup(std::string& title, std::string& detail)
+void PreviewAchievementPopup()
+{
+    {
+        std::lock_guard<std::mutex> g(g_lock);
+        Popup p;
+        p.title = "Achievement unlocked";
+        p.detail = g_defs.empty() ? std::string("10G - Test pop-up") : std::to_string(g_defs.front().gamerscore) + "G - " + g_defs.front().name;
+        if (!g_defs.empty()) p.id = g_defs.front().id;
+        g_popups.push_back(p);
+        if (g_popups.size() == 1) g_popupStart = std::chrono::steady_clock::now();
+    }
+    PlayPopupSound();
+}
+
+bool CurrentAchievementPopup(std::string& title, std::string& detail, uint32_t* achievementId)
 {
     bool next = false;
     {
@@ -257,6 +272,7 @@ bool CurrentAchievementPopup(std::string& title, std::string& detail)
         {
             title = g_popups.front().title;
             detail = g_popups.front().detail;
+            if (achievementId) *achievementId = g_popups.front().id;
         }
     }
     if (next) PlayPopupSound();

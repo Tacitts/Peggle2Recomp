@@ -11,6 +11,7 @@ CMake, Ninja, Python 3.12, Git.
 ```powershell
 git clone --recursive https://github.com/hedge-dev/XenonRecomp.git third_party/XenonRecomp
 git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
+git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
 git -C third_party/XenonRecomp apply ../../patches/xenonrecomp-peggle2-opcodes.patch
 git -C third_party/XenosRecomp apply ../../patches/xenosrecomp-peggle2.patch
 ```
@@ -30,7 +31,7 @@ If vcpkg lives elsewhere (for example because this repository's path contains a 
 its installed tree to the runtime build, quoted because cmd splits arguments at `=`:
 `tools\build.cmd runtime build\runtime "-DPEGGLE2_FFMPEG_ROOT=C:/dev/vcpkg/installed/x64-windows-static"`.
 
-Test scripts (all run the built `build\runtime\Peggle2.exe` without the launcher):
+Test scripts (all run the built `build\runtime\Peggle2.exe` without the start screen):
 
 | Script | What it does |
 |---|---|
@@ -49,44 +50,49 @@ Useful analysis scripts used during bring-up live in `tools/analysis/` (call gra
 finders, `.pdata` lookups, shader-container scanning); they take the decrypted image
 written by `xexdump --dump-image`.
 
-## Launcher and settings
+## Start screen and settings
 
-`Peggle2.exe` is both the launcher and the game: it always opens the launcher, and Play starts the
-game. Everything is saved to `peggle2_settings.ini` next to the program, a plain-text file that can
-also be edited by hand. Only automated runs (`PEGGLE2_AUTOPRESS`, `PEGGLE2_NO_LAUNCHER`) skip it. It is a Windows program: no console window opens. The log is `peggle2_runtime.log` next to the
-executable (older runs in `logs\`); `PEGGLE2_CONSOLE=1` also shows it in a console window.
+`Peggle2.exe` opens its own window on a start screen: the settings, drawn in the game window with
+Dear ImGui (`settings_overlay.cpp`), over the title art; the game starts only when Play is pressed.
+With "Don't show this at startup" (`[launcher] skip`) the game starts directly; the same settings
+open over the running game with F1 (the game keeps running; its input is held while they are open).
+Everything is saved to `peggle2_settings.ini` next to the program, a plain-text file that can also
+be edited by hand. Automated runs (`PEGGLE2_AUTOPRESS`, `PEGGLE2_NO_LAUNCHER`) skip the start
+screen. It is a Windows program: no console window opens. The log is `peggle2_runtime.log` next to
+the executable (older runs in `logs\`); `PEGGLE2_CONSOLE=1` also shows it in a console window.
 
-The launcher's art comes from your own copy of the game; none is stored in this repository or
-generated. On first start the launcher runs the game hidden and muted to its title screen and keeps
-that frame (`userdata\launcher_title.png`, "Recapture title art" on the About page redoes it); until
-then it shows the package's banner logo. The executable's icon is built from the package's 64x64
-dashboard logo (`game\SmallLogo.png`, wrapped by `tools/make_icon.py` at build time); without the
-game files the build simply has no icon.
+The start screen's art comes from your own copy of the game; none is stored in this repository or
+generated. On first start the game runs hidden and muted to its title screen and keeps that frame
+(`userdata\launcher_title.png`; "Recapture title art" on the About tab redoes it), of which the top
+80% is shown (the title screen draws its Play button from its first frame). The executable's icon is
+built from the package's 64x64 dashboard logo (`game\SmallLogo.png`, wrapped by
+`tools/make_icon.py` at build time); without the game files the build simply has no icon.
 
-Enter plays, Esc quits, Ctrl+S saves the settings without starting; a controller works too (A or
-Start plays, B quits, LB/RB switch pages).
+The settings work with mouse, keyboard and controller. F1 or Esc closes them in game.
 
-- **Play:** a "Ready to play" / "Game files needed" status card; install the game from your own
-  Xbox Live Arcade package with the button ("Reinstall from package..." once installed) or by
-  dropping the package file onto the window (the title ID is checked; the files go to `game\`
-  next to the program); full game or trial; your achievement progress.
-- **Display:** fullscreen (F11 or Alt+Enter while playing), monitor, window size (or fit to the
-  screen), keep 16:9 with bars or stretch, VSync. The game window remembers its size, position
-  and fullscreen state between runs and hides an idle mouse pointer.
-- **Graphics:** render resolution (the window's own resolution, or at least 2x-4x supersampled),
-  FXAA, anisotropic texture filtering. (No MSAA: the game draws sprites, which it would not smooth.)
-- **Gameplay:** 60 fps (one logic update per drawn frame; same game speed), F2 frame counter, F3
-  performance overlay (frame rate, worst frame and hitches as they reached the screen), language
-  (the game's six, given to it as the console's system language).
+- **Start screen:** "Ready to play" or "game files needed"; install the game from your own Xbox
+  Live Arcade package with the button ("Reinstall from package..." once installed) or by dropping
+  the package file onto the window (the title ID is checked; the files go to `game\` next to the
+  program).
 - **Controls:** keyboard bindings (two keys per control), controller button remapping, stick
   deadzone, axis inversion, vibration and its strength.
+- **Mouse:** aim with the pointer (the ball's path through it, or the cannon pointing at it), left
+  click A / right click B, hide the pointer while playing, keep it inside the window
+  (`mouse_aim.cpp`).
+- **Display:** fullscreen (F11 or Alt+Enter while playing), stretch instead of 16:9 bars, VSync,
+  render resolution (the window's own resolution, or 2x-4x supersampled), FXAA, anisotropic
+  texture filtering. The game window remembers its size, position and fullscreen state between
+  runs.
+- **Gameplay:** 60 fps (one logic update per drawn frame; same game speed), F2 frame counter, F3
+  performance overlay, skip the intro (`skip_intro.cpp`), language (the game's six, given to it as
+  the console's system language), full game or trial.
 - **Achievements:** the game's achievements with their icons, read from your copy of the game;
   unlocks are kept in `userdata\achievements.ini` and shown as a pop-up with a chime (or your own
   `.wav`).
 - **About:** update checks against this repository's GitHub releases (ask / automatic / off,
-  "Check now"; only the port's own files are replaced), buttons for the save, game, log and crash
-  folders and the settings file, reset all settings. Crashes write `crashes\crash-<time>.txt` and
-  a minidump.
+  "Check now" on the start screen; only the port's own files are replaced), buttons for the save,
+  game, log and crash folders and the settings file, recapture the title art, reset all settings.
+  Crashes write `crashes\crash-<time>.txt` and a minidump.
 
 ## Status
 
@@ -108,9 +114,9 @@ Start plays, B quits, LB/RB switch pages).
 | 4g. GPU command processor | Done. The frame loop runs continuously: ~30 presents/s, ~300k PM4 packets and ~16k fences per minute, 60 Hz vblank. See "GPU notes". |
 | 4h. Renderer | **Working for the title, menus and the first level.** Approach: translate the GPU command stream. **Shaders** (`xenos_shader.cpp`): microcode from `IM_LOAD*` packets is wrapped in a synthetic container (no constant table; one vertex element per vfetch as `TEXCOORDn`; interpolators 0-15), translated by XenosRecomp in-process and compiled by `dxcompiler.dll` at runtime; HLSL and microcode are saved to `build/runtime/microcode/`. Constants come from the raw register file, texture fetch slot N is descriptor N. (Earlier attempts captured shader *containers* from memory: only the 3 Bink movie shaders go through the creation hook, and the frame-300/1200 memory scan found headers whose microcode had been overwritten, which is why "19 of 28 failed"; the scan now writes to `shaders_scan/`.) **Draws** (`gpu.cpp` records, `draw.cpp` executes): auto-indexed triangle lists/strips, fans and quads via generated indices, rectangle lists expanded on the CPU; vertex streams byte-swapped per fetch constant; textures decoded on the CPU (8, 8_8, 565, 8888, DXT1/3/5) with the fetch swizzle; samplers, blending, colour mask, scissor, simple alpha test. **EDRAM**: each surface (colour base + pitch) is a host render target at native-resolution scale; `RB_MODECONTROL` mode 6 draws are resolves (scissor rectangle copied to a host texture keyed by `RB_COPY_DEST_BASE`, sampled by later fetches with the resolve's R/B swap); the texture `VdSwap` names is presented. The first level draws its playfield to a 960-wide surface and resolves it, which now works. **Not done**: depth (mode 5 draws are skipped), indexed draws, MSAA, other surface formats, resolves to memory for CPU readback. Debugging: `PEGGLE2_DUMP_FRAME=<n>` logs every draw's state for host frame n; `PEGGLE2_PREVIEW=1` shows the old texture preview instead of draws. |
 | 4i. Saves / content | Done (`content.cpp`). Device selector picks the one hard drive (device 1), `XamContentGetDeviceData`, `XamContentCreateEx/Close/Delete` with packages in `userdata/content/<type>/<file name>/` mounted at their root name (`savegame:`). A missing package returns `X_ERROR_PATH_NOT_FOUND`, and overlapped extended errors are `HRESULT_FROM_WIN32` (as in Xenia): with `FILE_NOT_FOUND` the game retried opening `PROFILE` forever. The game now creates and reloads its `PROFILE` save and reaches the main menu. |
-| 4j. Input | Done (`input.cpp`). Guest controller 1 merges the first host XInput controller (same `XINPUT_GAMEPAD` layout), the keyboard and `PEGGLE2_AUTOPRESS`. Keys come from the game window's own `WM_KEYDOWN/UP` (render.cpp), so they follow focus and work with injected input; a press is latched until the next poll so taps shorter than a frame still count. Keys: arrows = D-pad, Space/Z = A, Esc/X = B, C = X, V = Y, Enter/P = Start, Tab/Backspace = Back, Q/E = LB/RB, Shift/Ctrl = LT/RT, WASD = left stick, IJKL = right stick. Verified: key presses reach the game as buttons; the menus and levels are playable by keyboard and controller. Bindings, controller remapping, deadzone, inversion and vibration (`XamInputSetState` now drives the host controller's motors) come from the launcher's settings. |
+| 4j. Input | Done (`input.cpp`). Guest controller 1 merges the first host XInput controller (same `XINPUT_GAMEPAD` layout), the keyboard and `PEGGLE2_AUTOPRESS`. Keys come from the game window's own `WM_KEYDOWN/UP` (render.cpp), so they follow focus and work with injected input; a press is latched until the next poll so taps shorter than a frame still count. Keys: arrows = D-pad, Space/Z = A, Esc/X = B, C = X, V = Y, Enter/P = Start, Tab/Backspace = Back, Q/E = LB/RB, Shift/Ctrl = LT/RT, WASD = left stick, IJKL = right stick. Verified: key presses reach the game as buttons; the menus and levels are playable by keyboard and controller. Bindings, controller remapping, deadzone, inversion and vibration (`XamInputSetState` now drives the host controller's motors) come from the settings (`settings_overlay.cpp`). |
 | 4l. Display | Done (`render.cpp`). Resizable window; F11 or Alt+Enter toggles borderless fullscreen (these keys are not passed to the game); F12 saves a screenshot to `build/runtime/screenshots/` (`PEGGLE2_SCREENSHOT_FRAME=n,m,...` captures given frames); the 1280x720 frame is letterboxed and rendered at the window's resolution. |
-| 4m. Frame rate | **30 fps is the game's own target**, as on the console: every flip request is `0x205` (swap interval 2, 5% tear threshold), and the title's vblank handler (`0x8261EF88`) flips every second 60 Hz vblank. A frame that misses its 33 ms slot waits for the next vblank (20 fps for that frame). Profiling (`PEGGLE2_PROFILE=<start s>,<seconds>`: samples every thread about once a millisecond and logs each thread's time per function; threads are named) showed the main thread waiting on that flip, the GPU thread mostly idle and no CPU-bound thread. The logic itself runs at a fixed 60 updates/s: the frame step (`0x8242F8A8`) runs two updates per drawn frame. **Optional 60 fps:** `PEGGLE2_60FPS=1` skips the second update of each frame step and flips at interval 1, so the game draws every update: measured 59-60 fps at 59.6 updates/s (30 fps at 59.7 updates/s without it), same game speed. Off by default: a frame slower than 16.7 ms then slows the game down, as on a 60 fps console game. Checked with timed screenshot sequences in a level: the pause-menu slide (0.2 s per step) and the badge animation (1.0 s from appearing to full size) take the same time in both modes (`PEGGLE2_AUTOPRESS=A` presses only A, so it plays without pausing). Now also a launcher option; on screen it holds 601 of 601 frames one refresh apart in play (see 4n). Dips fixed on the way: the movie-texture retry slept 0.5 ms, which on Windows lasts a timer tick (up to 15.6 ms) and made intro frames miss their vblank (22 fps when the unicorn hits the logo); it now spins. The old shader memory scan at frames 300/1200 (~0.3 s stall) now runs only with `PEGGLE2_SHADER_SCAN=1`. Menu-switch hitches were render-thread work: DXT atlases up to 4096x4096 decoded on the CPU into RGBA8 (40-100 ms each) are now uploaded as BC1/2/3 with the fetch swizzle as the view's component mapping; one-texel formats (the movie's 8-bit planes) have a direct decode path (checked texel-for-texel against the general loop over 1,000+ textures); DXC output is cached in `build/runtime/shadercache/` by a hash of the HLSL (first sight of a shader cost 10-65 ms), and a shader starts compiling on a background thread as soon as the title loads it (`IM_LOAD`), about a frame before its first draw. Compiling at build time instead is not practical: the executable holds only the Bink containers and D3D's built-in clear/resolve microcode, the title's own shaders come packed in its data archive. Whole game: 9 shaders; first launch, empty cache: the renderer waited 6, 11 and 32 ms once each; later launches: 0.6-1.6 ms per shader from the cache. Intro and menus: slowest render frame 94 ms before, 15.6 ms after (second run, cache filled). Loading (e.g. choosing Single Player): `PEGGLE2_PROFILE=spikes` breaks every game frame over 40 ms down per thread; the remaining 100-200 ms frames are the title loading assets: its zlib 1.1.3 decompressor (`0x82500300`) on thread 11 while the main thread polls for the loads. Tried: XenonRecomp's CR/XER/reservation-as-local options (about 10% on those frames, left off) and non-argument registers as locals (deadlocked at boot, left off); the Windows timer resolution makes no difference. The old packet/draw statistics at swap 600 (a 143 ms stall) now need `PEGGLE2_GPU_STATS=1`. |
+| 4m. Frame rate | **30 fps is the game's own target**, as on the console: every flip request is `0x205` (swap interval 2, 5% tear threshold), and the title's vblank handler (`0x8261EF88`) flips every second 60 Hz vblank. A frame that misses its 33 ms slot waits for the next vblank (20 fps for that frame). Profiling (`PEGGLE2_PROFILE=<start s>,<seconds>`: samples every thread about once a millisecond and logs each thread's time per function; threads are named) showed the main thread waiting on that flip, the GPU thread mostly idle and no CPU-bound thread. The logic itself runs at a fixed 60 updates/s: the frame step (`0x8242F8A8`) runs two updates per drawn frame. **Optional 60 fps:** `PEGGLE2_60FPS=1` skips the second update of each frame step and flips at interval 1, so the game draws every update: measured 59-60 fps at 59.6 updates/s (30 fps at 59.7 updates/s without it), same game speed. Off by default: a frame slower than 16.7 ms then slows the game down, as on a 60 fps console game. Checked with timed screenshot sequences in a level: the pause-menu slide (0.2 s per step) and the badge animation (1.0 s from appearing to full size) take the same time in both modes (`PEGGLE2_AUTOPRESS=A` presses only A, so it plays without pausing). Now also a setting; on screen it holds 601 of 601 frames one refresh apart in play (see 4n). Dips fixed on the way: the movie-texture retry slept 0.5 ms, which on Windows lasts a timer tick (up to 15.6 ms) and made intro frames miss their vblank (22 fps when the unicorn hits the logo); it now spins. The old shader memory scan at frames 300/1200 (~0.3 s stall) now runs only with `PEGGLE2_SHADER_SCAN=1`. Menu-switch hitches were render-thread work: DXT atlases up to 4096x4096 decoded on the CPU into RGBA8 (40-100 ms each) are now uploaded as BC1/2/3 with the fetch swizzle as the view's component mapping; one-texel formats (the movie's 8-bit planes) have a direct decode path (checked texel-for-texel against the general loop over 1,000+ textures); DXC output is cached in `build/runtime/shadercache/` by a hash of the HLSL (first sight of a shader cost 10-65 ms), and a shader starts compiling on a background thread as soon as the title loads it (`IM_LOAD`), about a frame before its first draw. Compiling at build time instead is not practical: the executable holds only the Bink containers and D3D's built-in clear/resolve microcode, the title's own shaders come packed in its data archive. Whole game: 9 shaders; first launch, empty cache: the renderer waited 6, 11 and 32 ms once each; later launches: 0.6-1.6 ms per shader from the cache. Intro and menus: slowest render frame 94 ms before, 15.6 ms after (second run, cache filled). Loading (e.g. choosing Single Player): `PEGGLE2_PROFILE=spikes` breaks every game frame over 40 ms down per thread; the remaining 100-200 ms frames are the title loading assets: its zlib 1.1.3 decompressor (`0x82500300`) on thread 11 while the main thread polls for the loads. Tried: XenonRecomp's CR/XER/reservation-as-local options (about 10% on those frames, left off) and non-argument registers as locals (deadlocked at boot, left off); the Windows timer resolution makes no difference. The old packet/draw statistics at swap 600 (a 143 ms stall) now need `PEGGLE2_GPU_STATS=1`. |
 | 4k. XMA decoding | Done, confirmed by ear in the menus and a level (`xma.cpp`, FFmpeg's xma2 decoder). Each audio tick, before the render-driver clients mix, every live context (Xenia's documented `XMA_CONTEXT_DATA` layout) with a valid output ring and input buffer is decoded: 2 KB XMA2 packets to 16-bit big-endian PCM in 256-byte blocks, write offset advanced, finished input buffers invalidated and the other buffer taken; a read offset moved by the title restarts the decoder there. The title reads the output: its read offset follows ours. In the menus, ~1,200 packets/min decode (music: 48 kHz stereo, streamed in ~8-packet buffers, decoded peak ~0.4); a test tone (`PEGGLE2_XMA_TEST=1`) confirms decoded audio reaches the mix, the menu mix peaks at ~0.04, which sounds right in practice. Needs FFmpeg from vcpkg (see Setup). The log reports per-context packets and decoded peak every 10 s. Hardware loops (loop count 255 with loop start/end) are sample-accurate, with the hardware's loop subframes (as xenia-canary's XmaContextNew models them): `loop_end` is where the loop's last frame starts, and only its first `loop_subframe_end` + 1 subframes (128 samples each) are output; each later pass leaves out `loop_subframe_skip` subframes at `loop_start` (3 here: the XMA encoder's 384-sample delay), and a decode position the title sets leaves out `output_buffer_padding` subframes, after which the field is cleared. Checked against the sound files' own headers: a pass now lasts exactly the sound's `PlayLength` (before, 128-384 samples off per pass whenever `loop_subframe_end` was not 2). An XMA2 frame map per buffer, passes cut to the exact sample count, the decoder drained at the loop end; the reported read offset is the next frame to decode (like Xenia). XMA registers (`0x7FEA0000`): this title never writes the per-context Kick/Lock/Clear registers; it reads the context array address (`0x600`), writes `0x601`, and its sound engine waits at `0x8260BC70` (polling CurrentContextIndex, `0x606`) until the hardware has moved past a context before changing it. That wait now waits for the decoder tick (`XmaDecoderLock`), the same sync point; before, it returned at once (33,200 calls in 90 s) even mid-tick. Contexts are decoded every audio tick. The read offset advances per packet: at packet boundaries that is the hardware's value; with a full output ring the hardware stops mid-packet where we finish the packet into a host buffer, so ours can be up to one packet ahead (those frames are already decoded). The intermittent main-menu crash in the sound engine (about 1 run in 3 when the intro was skipped) was a recompiler bug in the game's `memset`, not an audio bug: see the `bdzlr` fix below. 20 runs after the fix: 0 of those crashes (9 of 20 before). **Sound-heap crash, fixed:** a crash in the sound engine's heap allocator (free-list corruption, write to `0x0000000C` at `0x82502A60`, thread 5) happened only with XMA decoding on (2 of 9 runs; 0 of 17 with XMA off). The audio tick decoded into contexts without the lock `XMAReleaseContext` takes, so a context released during a tick, with its buffers already freed, could still be written. Release now waits for the tick, and the decoder re-checks the output buffer before each block: 38 of 38 runs survived since (32 menu, 6 two-minute level runs). **Sound effects dying in long sessions, fixed:** finished voices never looked finished (the last partial 256-byte block of each sound was never written, so the ring never drained and the output buffer stayed valid); the title never freed them, live contexts climbed to ~160 in a level and new effects stopped while music went on. The last partial block is now padded with silence and written, and the output buffer's valid bit is cleared once the title has read everything, as the hardware does: 3-minute level runs hold 18-36 voices. **Music "cutting out" at the last orange peg (issue #2) is the game's design:** with one orange peg left (`OrangePegsLeft` = 1, `MusicStep` 7) the title stops the melody segments and plays looping tension layers plus random one-shots (`Play_Ambient_Tense_Trigger`, every ~2 s, some picking silence); traced with `PEGGLE2_XMA_DUMP` over several sessions, every voice it asked for was decoded and looped correctly. |
 | 4n. Frame pacing | Done. Frames reach the screen on the title's own flips: its flip counter (D3D device +16976) is watched in the vblank and flip-request handlers, and each flip presents the next submitted draw list, so the title's swap interval spaces frames even when it finishes them in bursts. The guest vblank follows the display's real vblank (`WaitForVBlank` thread; 60 Hz displays, else a drift-free timer), the render thread presents only new frames, the title's 5% tear window is widened to 100% (our output is always vsynced), and the process runs with 1 ms timer resolution. Smoothness is measured on screen with DXGI frame statistics (`[frames] on screen` lines, F3 overlay): in play, 300 of 300 frames per 10 s two refreshes apart at 30 fps, 601 of 601 one refresh apart at 60 fps. (An earlier "movie judder" was a CPU-side metric artifact: the intro plays at a locked 30 fps.) |
 | 4o. Loading and render cost | Mostly done. Texture uploads reuse a texture whose content changed (same size and format) and stage through the frame's upload ring, and 8-bit textures (the movies' planes) upload as R8: the intro's render thread went from 7.8 ms to under 2 ms per frame. The title's `memcpy` (`0x825F0AE0`) and `memmove` (`0x825EEB90`) are native, and its zlib `inflate()` runs on native zlib. Level load at 60 fps (`tools/bench_load.ps1`): frames shown late 601 -> 227 ms per load, worst frame about 245 -> 125 ms. What remains is the title's own loader logic on the main thread. |
@@ -133,7 +139,7 @@ recomp/
     jumptables/            jump-table finder (concrete interpretation) + leaf bounds
     gen_config.py          merges generated function bounds into peggle2.toml
     build.cmd              MSVC env + clang-cl + Ninja CMake build helper
-  third_party/             XenonRecomp, XenosRecomp (git clones)
+  third_party/             XenonRecomp, XenosRecomp, Dear ImGui (git clones)
   build/                   tool builds, Default.image.bin (decrypted image), recomp.log
 ```
 
@@ -249,8 +255,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run.ps1 -Seconds 30
 | `hooks.cpp` | `TRACE_FUNC(addr, label)` overrides any recompiled function to log arguments and result (XenonRecomp weak-alias mechanism). Also mirrors the game's own formatted messages (`0x82453B78`) into the log as `[game]` lines, traces `RakPeer::Startup`, watches the title's flips (frame pacing), the 60 fps mode, and native `memcpy` / `memmove`. |
 | `render.cpp` | Window, D3D12 swap chain, presenting on the title's flips, vblank thread, F2/F3 overlay and achievement pop-ups, on-screen statistics, screenshots, title-art capture |
 | `draw.cpp` | Draw translation: EDRAM surfaces, resolves, textures (reused, staged through the frame ring), samplers, FXAA blit |
-| `settings.cpp` | `peggle2_settings.ini` (read at start, written by the launcher) |
-| `launcher.cpp` | The launcher window (Win32, owner-drawn), title-art capture run, controller navigation |
+| `settings.cpp` | `peggle2_settings.ini` (read at start, written when the settings close) |
+| `settings_overlay.cpp` | Start screen and F1 settings (Dear ImGui in the game window), title-art capture run, install and update hooks |
+| `mouse_aim.cpp` | Mouse aiming (the game's absolute-aim query), pointer events for the menus (Kinect-era hover tree), click handling |
+| `skip_intro.cpp` | Boot straight to the main menu (no intro video, black until the menu) |
 | `achievements.cpp` | Achievements from the game's XDBF resource, unlocks, pop-up chime |
 | `install.cpp` | Install from an XBLA package (STFS), with a progress window |
 | `updater.cpp` | GitHub release check and port-file update (WinHTTP, `tar.exe`) |
@@ -274,10 +282,10 @@ Environment switches (set before starting `Peggle2.exe`):
 
 | Variable | Effect |
 |---|---|
-| `PEGGLE2_NO_LAUNCHER=1` / `PEGGLE2_LAUNCHER=1` | Skip / force the launcher |
+| `PEGGLE2_NO_LAUNCHER=1` / `PEGGLE2_LAUNCHER=1` | Skip / force the start screen |
 | `PEGGLE2_CONSOLE=1` | Also show the log in a console window |
-| `PEGGLE2_AUTOPRESS=1` or `A` | Pulse A and Start (walks the menus) or only A (plays a level); skips the launcher |
-| `PEGGLE2_60FPS=1` / `0` | Force the 60 fps mode on / off (overrides the launcher) |
+| `PEGGLE2_AUTOPRESS=1` or `A` | Pulse A and Start (walks the menus) or only A (plays a level); skips the start screen |
+| `PEGGLE2_60FPS=1` / `0` | Force the 60 fps mode on / off (overrides the setting) |
 | `PEGGLE2_PROFILE=spikes` | Per-thread breakdown (leaf and inclusive) of every game frame over 40 ms |
 | `PEGGLE2_PROFILE=<start>,<seconds>` | Whole-run profile of every thread |
 | `PEGGLE2_LATE_LOG=1` | Log each late game swap and late shown frame after swap 900 |
@@ -289,8 +297,7 @@ Environment switches (set before starting `Peggle2.exe`):
 | `PEGGLE2_NATIVE_ZLIB=0` | Use the title's own zlib |
 | `PEGGLE2_XMA_DUMP=1` | Audio debugging: each looping voice's decoded output to `xmadump/<context>_<n>_<rate>_<channels>.pcm` (16-bit LE), its loop jumps, seeks and restarts at their sample position (`[xmadump]`); every voice start and finish with its peak and rejected packets (`[xmavoice]`); the input of a voice that decodes to silence (`xmadump/raw_*.xma`); the sound engine's named commands (`[sndname]`) and parameter values (`[sndrtpc]`), all timestamped on one clock. The log grows large (100+ MB for a level) |
 | `PEGGLE2_SCREENSHOT_FRAME=n,m` | Save screenshots of frames n, m (F12 saves one any time) |
-| `PEGGLE2_CAPTURE_TITLE=<png>` | Run hidden and muted to the title screen, save it, exit (the launcher's art capture) |
-| `PEGGLE2_LAUNCHER_SHOT=<prefix>` | Save an image of every launcher page and exit |
+| `PEGGLE2_CAPTURE_TITLE=<png>` | Run hidden and muted to the title screen, save it, exit (the start screen's art capture) |
 
 - **Exact guest instructions in crash reports.** The patched XenonRecomp writes the guest
   address in every instruction comment (`// 82145888 lwz r10,0(r3)`), the guest library is
@@ -400,7 +407,7 @@ GPU data through the `0xC0000000` alias. Built with placeholder reservations
    resolves that the CPU reads back.
 3. **Loading:** a level load still costs two or three short hitches, in the title's own loader
    logic (see NEXT_STEPS.md for the profiles).
-4. **Untested with real hardware or files:** installing from a package through the launcher,
+4. **Untested with real hardware or files:** installing from a package on the start screen,
    controller vibration and remapping.
 5. **Instruction tests (optional):** the added opcodes were reviewed by hand; running Xenia's PPC
    tests through XenonTests would need a PowerPC assembler (binutils or an LLVM build with the PowerPC target).

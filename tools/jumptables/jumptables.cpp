@@ -298,6 +298,29 @@ int main(int argc, char** argv)
                 pre--;
             }
 
+            // Copies of the index made before the compare (`mr r29,r5 ; ... cmplwi r5,N ; ...
+            // rlwinm r0,r29,2` at 0x8256284C, `cmplwi r4,18` indexing r31 at 0x8262CD58) hold
+            // the same value: pin them at the compare too.
+            std::vector<uint32_t> aliases;
+            for (size_t k = *cmpK; k-- > 0 && *cmpK - k <= 24;)
+            {
+                Insn i = at(k);
+                if (IsBranch(i)) break;
+                if (i.op() == 31 && i.xop() == 444 && i.rD() == i.rB() && i.rD() == idxReg && i.rA() != idxReg)   // mr rA,idx
+                {
+                    bool clobbered = false;
+                    for (size_t j = k + 1; j < *cmpK; j++)
+                    {
+                        Insn w = at(j);
+                        uint32_t dst = (w.op() == 31 && (w.xop() == 444 || w.xop() == 28 || w.xop() == 24 || w.xop() == 536 || w.xop() == 824)) ||
+                                       w.op() == 21 || w.op() == 24 || w.op() == 28 ? w.rA() : w.rD();
+                        bool isStore = (w.op() >= 36 && w.op() <= 39) || (w.op() >= 44 && w.op() <= 47) || (w.op() >= 52 && w.op() <= 55);
+                        if (!isStore && w.op() != 10 && w.op() != 11 && dst == i.rA()) clobbered = true;
+                    }
+                    if (!clobbered) aliases.push_back(i.rA());
+                }
+            }
+
             Table t{};
             t.base = addr(windowStart);
             t.bctr = addr(b);
@@ -314,7 +337,7 @@ int main(int argc, char** argv)
                         Insn i = at(k);
                         // Pin first: for mask-bounded tables the "compare" and "branch" are the
                         // same masking instruction.
-                        if (k == *cmpK) { s.v[idxReg] = v; s.known[idxReg] = true; continue; }
+                        if (k == *cmpK) { s.v[idxReg] = v; s.known[idxReg] = true; for (uint32_t r : aliases) { s.v[r] = v; s.known[r] = true; } continue; }
                         if (k == *brK || IsNop(i)) continue;
                         if (!Step(image, i, s, nullptr)) return false;
                     }
