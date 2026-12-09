@@ -629,9 +629,18 @@ namespace
         else
         {
             if (ImGui::Button("Back to game", ImVec2(126.0f * s, 32.0f * s))) OverlayToggle();
-            ImGui::SameLine(0, 12.0f * s);
+            ImGui::SameLine(0, 14.0f * s);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f * s);
-            ImGui::TextDisabled("F1 or Esc closes and saves settings.");
+            ImGui::Checkbox("Don't show launcher at startup", &set.skipLauncher);
+            const char* hint = "F1 or Esc saves";
+            float hintW = ImGui::CalcTextSize(hint).x + 6.0f * s;
+            float rightX = ImGui::GetContentRegionMax().x - hintW;
+            if (rightX > ImGui::GetCursorPosX() + 12.0f * s)
+            {
+                ImGui::SameLine(rightX);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f * s);
+                ImGui::TextDisabled("%s", hint);
+            }
         }
         DrawDialogs();
         ImGui::End();
