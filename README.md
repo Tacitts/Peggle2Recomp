@@ -57,6 +57,7 @@ tools.
 ## Credits
 
 - **[Tacitts](https://github.com/Tacitts):** project lead, testing and releases
+- **[qurao](https://github.com/qurao):** native mouse support, skip-intro, and Dear ImGui in-game settings overlay
 - **Claude (Anthropic):** co-developer of the runtime, renderer, audio and launcher
 - **PopCap Games:** made Peggle 2
 
