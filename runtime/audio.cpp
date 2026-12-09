@@ -255,15 +255,17 @@ namespace
                 float l = fl + 0.7071f * (fc + bl), r = fr + 0.7071f * (fc + br);
                 g_clipped += (std::fabs(l) > 1.0f) + (std::fabs(r) > 1.0f);
                 g_samplesOut += 2;
-                // Limiter instead of hard clipping: the title mixes 5.1 (centre up to 0.8, rears
-                // up to ~0.35) and the downmix can pass full scale on loud moments. Gain drops at
-                // once to keep the peak at 0.98 and recovers over ~100 ms; below that, untouched.
-                static float gain = 1.0f;
-                float need = std::max(std::fabs(l), std::fabs(r)) * gain;
-                if (need > 0.98f) gain *= 0.98f / need;
-                else gain = std::min(1.0f, gain + (1.0f - gain) * 0.0002f);
-                lr[i * 2] = std::clamp(l * gain, -1.0f, 1.0f);
-                lr[i * 2 + 1] = std::clamp(r * gain, -1.0f, 1.0f);
+                // Smooth C1 soft-clip above 0.90 instead of an instant-attack gain step: the title
+                // mixes 5.1 (centre up to 0.8, rears up to ~0.5) so the stereo downmix can pass
+                // full scale on loud moments; soft-clipping rounds peaks cleanly without clicks.
+                auto softClip = [](float x) {
+                    float ax = std::fabs(x);
+                    if (ax <= 0.90f) return x;
+                    float y = 0.90f + 0.10f * std::tanh((ax - 0.90f) / 0.10f);
+                    return x < 0.0f ? -y : y;
+                };
+                lr[i * 2] = std::clamp(softClip(l), -1.0f, 1.0f);
+                lr[i * 2 + 1] = std::clamp(softClip(r), -1.0f, 1.0f);
                 peak = std::max({ peak, std::fabs(l), std::fabs(r) });
             }
             std::fill(std::begin(g_mix), std::end(g_mix), 0.0f);

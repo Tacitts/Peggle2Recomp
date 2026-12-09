@@ -233,7 +233,14 @@ namespace
                     if (testTone) v = ((i / 64) & 1) ? 0.5f : -0.5f;
                     h.peak = std::max(h.peak, std::fabs(v));
                     h.voicePeak = std::max(h.voicePeak, std::fabs(v));
-                    int s = int(std::clamp(v, -1.0f, 1.0f) * 32767.0f);
+                    // Smooth C1 soft-clip above 0.92 so lossy XMA2 overshoots (up to ~1.25) don't hard-clip to static.
+                    float sv = v;
+                    if (float av = std::fabs(v); av > 0.92f)
+                    {
+                        float y = 0.92f + 0.08f * std::tanh((av - 0.92f) / 0.08f);
+                        sv = v < 0.0f ? -y : y;
+                    }
+                    int s = int(std::lround(std::clamp(sv, -1.0f, 1.0f) * 32767.0f));
                     h.pending.push_back(uint8_t(uint16_t(s) >> 8));
                     h.pending.push_back(uint8_t(s));
                 }
