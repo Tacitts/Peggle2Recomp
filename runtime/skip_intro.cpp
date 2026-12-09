@@ -24,6 +24,7 @@ namespace
     std::atomic<Boot> g_boot{ Boot::Starting };
     std::atomic<ULONGLONG> g_skipStart{ 0 }, g_titleStart{ 0 };
     std::atomic<ULONGLONG> g_titleEntered{ 0 };   // when the title screen came up (title-art capture)
+    std::atomic<uint8_t> g_savedPlayVideos{ 1 };  // app+2254 gates ALL videos/cutscenes; restore after Init
     constexpr uint32_t kAppGlobal = 0x82D8D748;   // the app object (also read by 0x821EE1B0)
 }
 
@@ -35,7 +36,11 @@ PPC_FUNC(sub_82242FE0)   // Init: enter
     {
         g_boot = Boot::Skipping;
         g_skipStart = GetTickCount64();
-        if (uint32_t app = Load32(kAppGlobal)) Store8(app + 2254, 0);   // no intro video
+        if (uint32_t app = Load32(kAppGlobal))
+        {
+            g_savedPlayVideos = Load8(app + 2254);
+            Store8(app + 2254, 0);   // suppress the boot splash video only; restored on Title enter
+        }
         Log("[intro] skipping the intro");
     }
     __imp__sub_82242FE0(ctx, base);
@@ -60,7 +65,11 @@ PPC_FUNC(sub_82256DF8)   // Save-icon notice: enter
 PPC_FUNC_IMPL(__imp__sub_822574D8);
 PPC_FUNC(sub_822574D8)   // Title: enter
 {
-    if (g_boot.load() == Boot::Skipping) g_titleStart = GetTickCount64();
+    if (g_boot.load() == Boot::Skipping)
+    {
+        if (uint32_t app = Load32(kAppGlobal)) Store8(app + 2254, g_savedPlayVideos.load());
+        g_titleStart = GetTickCount64();
+    }
     g_titleEntered = GetTickCount64();
     Log("[intro] title screen");
     __imp__sub_822574D8(ctx, base);
