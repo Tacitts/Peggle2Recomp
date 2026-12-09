@@ -780,6 +780,10 @@ int main(int argc, char** argv)
         if (!RunBootSettings(g_gameDir)) { Log("[boot] quit from the start screen"); LogFlush(); return 0; }
         if (g_gameDir.empty()) g_gameDir = FindGameDir(argc, argv);   // installed from the start screen
     }
+    else if (!automated)
+    {
+        StartBackgroundUpdateCheck();
+    }
     ApplySettingsToEnvironment();
     if (g_gameDir.empty())
     {

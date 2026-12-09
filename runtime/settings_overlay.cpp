@@ -51,6 +51,7 @@ bool PickGamePackage(HWND owner, std::filesystem::path& file);              // i
 bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& error);   // install.cpp
 double InstallProgress();                                                  // install.cpp: 0..1 while installing
 void CheckForUpdates(bool interactive);                                    // updater.cpp
+void CheckForUpdatesBackground();                                          // updater.cpp
 const char* PortVersion();                                                 // updater.cpp
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -63,6 +64,12 @@ namespace
     std::mutex g_dialogLock;
     std::condition_variable g_dialogCv;
     std::deque<Dialog*> g_dialogs;
+
+    std::mutex g_updateLock;
+    std::string g_availableUpdate;       // latest newer tag found by background check
+    bool g_updateToastPending = false;
+    ULONGLONG g_updateToastStart = 0;
+    constexpr ULONGLONG kUpdateToastMs = 7000;
 }
 
 static int ShowDialog(const std::string& title, const std::string& text, bool question);
@@ -461,12 +468,21 @@ namespace
             for (auto& [name, code] : modes) if (ImGui::Selectable(name, s.updateMode == code)) s.updateMode = code;
             ImGui::EndCombo();
         }
-        if (g_boot.load())   // updating replaces the running program: only before the game starts
+        ImGui::SameLine();
+        std::string avail;
         {
-            ImGui::SameLine();
-            ImGui::BeginDisabled(g_busy.load());
-            if (ImGui::Button("Check now")) RunAsync([] { SavePortSettings(); CheckForUpdates(true); });
-            ImGui::EndDisabled();
+            std::lock_guard<std::mutex> lk(g_updateLock);
+            avail = g_availableUpdate;
+        }
+        ImGui::BeginDisabled(g_busy.load());
+        const char* btnLabel = !avail.empty() ? (g_boot.load() ? "Update now" : "Update & restart") : "Check now";
+        if (ImGui::Button(btnLabel)) RunAsync([] { SavePortSettings(); CheckForUpdates(true); });
+        ImGui::EndDisabled();
+        if (!avail.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.9f, 0.6f, 1));
+            ImGui::Text("Version %s is available.", avail.c_str());
+            ImGui::PopStyleColor();
         }
         ImGui::SeparatorText("Folders");
         if (ImGui::Button("Save folder")) OpenFolder(PortDir() / "userdata");
@@ -936,6 +952,38 @@ static void InstallFrom(const std::filesystem::path& file)
 }
 bool OverlayAsk(const std::string& title, const std::string& text) { return ShowDialog(title, text, true) == 1; }
 
+void OverlayNotifyUpdate(const std::string& tag)
+{
+    std::lock_guard<std::mutex> lk(g_updateLock);
+    g_availableUpdate = tag;
+    g_updateToastPending = true;
+    g_updateToastStart = 0;
+}
+
+void StartBackgroundUpdateCheck()
+{
+    if (GetSettings().updateMode != "off") std::thread([] { CheckForUpdatesBackground(); }).detach();
+}
+
+static bool CurrentUpdateToast(std::string& title, std::string& detail, bool startTimer)
+{
+    std::lock_guard<std::mutex> lk(g_updateLock);
+    if (!g_updateToastPending || g_availableUpdate.empty()) return false;
+    ULONGLONG now = GetTickCount64();
+    if (g_updateToastStart == 0)
+    {
+        if (startTimer) g_updateToastStart = now;
+    }
+    else if (now - g_updateToastStart >= kUpdateToastMs)
+    {
+        g_updateToastPending = false;
+        return false;
+    }
+    title = "Update available (" + g_availableUpdate + ")";
+    detail = "Open F1 > About to update and restart.";
+    return true;
+}
+
 // Render thread: the dialog at the front of the queue, as a modal over the settings.
 static void DrawDialogs()
 {
@@ -1202,7 +1250,7 @@ bool OverlayWantsFrame(const HudInfo& hud)
     if (!g_ready) return false;
     PollBackground();
     std::string title, detail;
-    return g_open.load() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail);
+    return g_open.load() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
@@ -1212,6 +1260,7 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     std::string title, detail;
     uint32_t popupId = 0xFFFFFFFF;
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
+    if (!popup) popup = CurrentUpdateToast(title, detail, true);
     if (!settings && !hud.fps && !hud.perf && !popup) return;
     // The font follows the window's height (rebuilt once the GPU is done with the old one).
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);

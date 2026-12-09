@@ -246,6 +246,7 @@ void CheckForUpdates(bool interactive)
         std::string msg = "Release " + rel.tag + " is available. This is a modified build (" + current + "): updating replaces it with the "
                           "official release, and the changes in this build are lost.\n\nUpdate to the official release anyway? Your game "
                           "files, saves and settings are kept.";
+        if (!OverlayBootMenu()) msg += " The game will restart to apply the update.";
         if (!OverlayAsk("Update available", msg)) return;
         if (!Install(rel, error))
         {
@@ -259,6 +260,7 @@ void CheckForUpdates(bool interactive)
     if (!go)
     {
         std::string msg = "Version " + rel.tag + " is available (you have " + current + ").\n\nUpdate now? Your game files, saves and settings are kept.";
+        if (!OverlayBootMenu()) msg += " The game will restart to apply the update.";
         go = OverlayAsk("Update available", msg);
     }
     s.lastUpdateCheck = rel.tag;
@@ -269,4 +271,26 @@ void CheckForUpdates(bool interactive)
         Log("[update] failed: %s", error.c_str());
         OverlayMessage("Update failed", "The update failed: " + error);
     }
+}
+
+// Non-blocking check when the start screen is skipped: only notifies the overlay (never restarts mid-game).
+void CheckForUpdatesBackground()
+{
+    Settings& s = GetSettings();
+    if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0) return;
+    if (s.updateMode == "off") return;
+    Release rel;
+    std::string error;
+    if (!LatestRelease(rel, error))
+    {
+        Log("[update] background check: %s", error.c_str());
+        return;
+    }
+    std::string current = PEGGLE2_VERSION;
+    bool modified = current.find('-') != std::string::npos;
+    bool newer = rel.tag != current && current != "dev";
+    Log("[update] background check: latest %s, this build %s%s", rel.tag.c_str(), current.c_str(), modified ? " (modified)" : "");
+    if (!newer || rel.zipUrl.empty() || modified) return;
+    if (s.updateMode == "ask" && s.lastUpdateCheck == rel.tag) return;
+    OverlayNotifyUpdate(rel.tag);
 }
