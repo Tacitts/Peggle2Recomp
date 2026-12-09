@@ -80,15 +80,18 @@ if (GIT_FOUND)
 endif()
 set_source_files_properties(updater.cpp PROPERTIES COMPILE_DEFINITIONS "PEGGLE2_VERSION=\"${PEGGLE2_VERSION}\"")
 message(STATUS "Peggle 2 port version: ${PEGGLE2_VERSION}")
+option(PEGGLE2_DEV_TOOLS "Enable hardware write watchpoint (WatchGuestWrite)" OFF)
+if (PEGGLE2_DEV_TOOLS)
+    target_compile_definitions(Peggle2 PRIVATE PEGGLE2_DEV_TOOLS)
+endif()
 target_compile_definitions(Peggle2 PRIVATE NOMINMAX)
 target_compile_options(Peggle2 PRIVATE $<$<CONFIG:Release>:/O2> /clang:-march=sandybridge -Wno-unused-parameter /Z7)
 target_compile_options(XenonUtils PRIVATE $<$<CONFIG:Release>:/O2>)
 set_source_files_properties(xenos_shader.cpp PROPERTIES COMPILE_OPTIONS "/FI${XENOS}/XenosRecomp/pch.h;-Wno-switch")
-target_link_options(Peggle2 PRIVATE /DEBUG /PDBALTPATH:%_PDB%)
-# A Windows (GUI) program: no console window opens with the launcher or the game. main() stays
-# the entry point; the log goes to peggle2_runtime.log. PEGGLE2_CONSOLE=1 opens a console for it.
+target_link_options(Peggle2 PRIVATE /DEBUG /PDBALTPATH:%_PDB% /MANIFEST:NO $<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>)
+# A Windows (GUI) program: no console window opens with the launcher or the game. WinMain
+# forwards to RunMain; the log goes to peggle2_runtime.log. PEGGLE2_CONSOLE=1 opens a console.
 set_target_properties(Peggle2 PROPERTIES WIN32_EXECUTABLE ON)
-target_link_options(Peggle2 PRIVATE /ENTRY:mainCRTStartup)
 target_link_libraries(Peggle2 PRIVATE Peggle2Recomp XenonUtils XenosShaderRecompiler ws2_32 dbghelp xinput winmm)
 
 # Optional: FFmpeg's libavcodec for XMA audio (xma.cpp), from vcpkg at ../vcpkg next to the repo:
@@ -119,7 +122,7 @@ else()
     message(STATUS "zlib not found (${PEGGLE2_FFMPEG_ROOT}): the title's own zlib is used")
 endif()
 
-# Windows version metadata resource (helps users and security tools identify the executable).
+# Windows version metadata + application manifest resource.
 enable_language(RC)
 set(PEGGLE2_VER_MAJOR 0)
 set(PEGGLE2_VER_MINOR 0)
@@ -129,8 +132,10 @@ if (PEGGLE2_VERSION MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
     set(PEGGLE2_VER_MINOR "${CMAKE_MATCH_2}")
     set(PEGGLE2_VER_PATCH "${CMAKE_MATCH_3}")
 endif()
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/peggle2.manifest ${CMAKE_CURRENT_BINARY_DIR}/peggle2.manifest COPYONLY)
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/peggle2_version.rc
 "#include <winver.h>
+1 24 \"peggle2.manifest\"
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION ${PEGGLE2_VER_MAJOR},${PEGGLE2_VER_MINOR},${PEGGLE2_VER_PATCH},0
  PRODUCTVERSION ${PEGGLE2_VER_MAJOR},${PEGGLE2_VER_MINOR},${PEGGLE2_VER_PATCH},0
@@ -144,9 +149,11 @@ BEGIN
     BEGIN
         BLOCK \"040904b0\"
         BEGIN
+            VALUE \"CompanyName\", \"Peggle2Recomp\"
             VALUE \"FileDescription\", \"Peggle 2 Recompiled\"
             VALUE \"FileVersion\", \"${PEGGLE2_VERSION}\"
             VALUE \"InternalName\", \"Peggle2\"
+            VALUE \"LegalCopyright\", \"GPL-3.0-or-later\"
             VALUE \"OriginalFilename\", \"Peggle2.exe\"
             VALUE \"ProductName\", \"Peggle 2 Recompiled\"
             VALUE \"ProductVersion\", \"${PEGGLE2_VERSION}\"
@@ -158,6 +165,7 @@ BEGIN
     END
 END
 ")
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/peggle2_version.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/peggle2.manifest)
 target_sources(Peggle2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/peggle2_version.rc)
 
 # Icon: built from the player's own game files (the XBLA package's 64x64 dashboard logo, extracted
