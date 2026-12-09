@@ -464,6 +464,7 @@ namespace
     // Mouse pointer: hidden over the game after 2 s without movement (the game uses the pad or keys).
     ULONGLONG g_lastMouseMove = 0;
     bool g_pointerHidden = false;
+    std::atomic<bool> g_displayChanged{ false };
     // confine_cursor: the pointer stays in the client area while the window has focus (any window
     // mode). Windows drops the clip on activation changes, so it is checked and re-applied here.
     void UpdateCursorClip(HWND hwnd)
@@ -720,6 +721,9 @@ namespace
         case WM_SYSKEYUP:
             SetHostKey(int(wp), false);
             break;
+        case WM_DISPLAYCHANGE:
+            g_displayChanged.store(true, std::memory_order_release);
+            break;
         case WM_KILLFOCUS:
             ClearHostKeys();
             MouseAimButton(0, false);
@@ -757,7 +761,8 @@ namespace
             RECT last{ set.lastX, set.lastY, set.lastX + set.lastW, set.lastY + set.lastH };
             if (MonitorFromRect(&last, MONITOR_DEFAULTTONULL)) { x = last.left; y = last.top; ww = set.lastW; wh = set.lastH; }
         }
-        g_hwnd = CreateWindowW(wc.lpszClassName, L"Peggle 2", WS_OVERLAPPEDWINDOW | (g_captureTitle ? 0 : WS_VISIBLE),
+        // Created hidden and shown after the first rendered frame so there is no black flash before the start screen.
+        g_hwnd = CreateWindowW(wc.lpszClassName, L"Peggle 2", WS_OVERLAPPEDWINDOW,
                                x, y, ww, wh, nullptr, nullptr, wc.hInstance, nullptr);
         if (!g_hwnd) { Log("[render] CreateWindow failed (%lu)", GetLastError()); return false; }
         {
@@ -1043,6 +1048,7 @@ namespace
         g_list->ClearRenderTargetView(rtv, black, 0, nullptr);
         if (!draws.empty() && !hideBoot)
         {
+            OverlayClearStartingGame();   // first real visible game frame: drop the start-screen backdrop
             // Letterboxed game area in back-buffer pixels.
             float scale = std::min(float(g_bbW) / kWidth, float(g_bbH) / kHeight);
             float area[4] = { (g_bbW - kWidth * scale) * 0.5f, (g_bbH - kHeight * scale) * 0.5f, kWidth * scale, kHeight * scale };
@@ -1184,6 +1190,7 @@ namespace
         }
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         IDXGIOutput* out = nullptr;
+        HMONITOR lastMon = nullptr;
         int recheck = 0, fast = 0;
         int lastMode = -1;   // logged state: 0 timer, 1 host
         auto last = std::chrono::steady_clock::now();
@@ -1191,23 +1198,27 @@ namespace
         {
             if (!out || --recheck <= 0)
             {
-                if (out) { out->Release(); out = nullptr; }
-                recheck = 300;   // re-pick the output every ~5 s (window moved, mode changed)
+                recheck = 300;   // check if the window moved to another monitor every ~5 s
                 HMONITOR mon = MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST);
-                MONITORINFOEXW mi{};
-                mi.cbSize = sizeof(mi);
-                DEVMODEW dm{};
-                dm.dmSize = sizeof(dm);
-                DWORD hz = GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
-                bool sixty = hz >= 59 && hz <= 61;
-                if (sixty && FAILED(g_swapChain->GetContainingOutput(&out))) out = nullptr;
-                int mode = out ? 1 : 0;
-                if (mode != lastMode)
+                if (!out || mon != lastMon || g_displayChanged.exchange(false, std::memory_order_acquire))
                 {
-                    Log("[render] vblank: %s (display %lu Hz)", mode ? "locked to the display" : "guest timer", (unsigned long)hz);
-                    lastMode = mode;
+                    if (out) { out->Release(); out = nullptr; }
+                    lastMon = mon;
+                    MONITORINFOEXW mi{};
+                    mi.cbSize = sizeof(mi);
+                    DEVMODEW dm{};
+                    dm.dmSize = sizeof(dm);
+                    DWORD hz = GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+                    bool sixty = hz >= 59 && hz <= 61;
+                    if (sixty && FAILED(g_swapChain->GetContainingOutput(&out))) out = nullptr;
+                    int mode = out ? 1 : 0;
+                    if (mode != lastMode)
+                    {
+                        Log("[render] vblank: %s (display %lu Hz)", mode ? "locked to the display" : "guest timer", (unsigned long)hz);
+                        lastMode = mode;
+                    }
+                    if (!out) { GpuHostVblankLost(); Sleep(500); recheck = 0; continue; }
                 }
-                if (!out) { GpuHostVblankLost(); Sleep(500); recheck = 0; continue; }
             }
             if (FAILED(out->WaitForVBlank()))
             {
@@ -1241,6 +1252,7 @@ namespace
         uint64_t lastFrames = 0;
         uint64_t lastStatFrame = 0, lastSerial = 0, dupPresents = 0, skippedLists = 0;
         std::chrono::steady_clock::time_point lastNew{}, lastStats = lastTitle;
+        bool windowShown = false;
         for (;;)
         {
             MSG msg;
@@ -1258,7 +1270,7 @@ namespace
                 // arrived during that Present() wait an extra vblank (50 ms instead of 33).
                 // Waited in 4 ms slices so the on-screen statistics see every present (DisplayStats).
                 bool fresh = false;
-                bool bootMenu = OverlayBootMenu();   // before the game: present on our own (VSync paces it)
+                bool bootMenu = OverlayBootMenu() || OverlayStartingGame();   // before the game draws: present on our own (VSync paces it)
                 static bool wasBootMenu = false;     // ... and once more when it closes: black, not its last frame
                 bool closing = wasBootMenu && !bootMenu;
                 wasBootMenu = bootMenu;
@@ -1276,6 +1288,11 @@ namespace
             UpdatePointer(g_hwnd);
             auto workStart = std::chrono::steady_clock::now();
             PresentFrame(frame, hasPreview ? &preview : nullptr);
+            if (!windowShown && !g_captureTitle && (!IntroSkipHidingScreen() || OverlayBootMenu() || OverlayStartingGame()))
+            {
+                ShowWindow(g_hwnd, SW_SHOW);
+                windowShown = true;
+            }
             auto now = std::chrono::steady_clock::now();
             double workMs = std::chrono::duration<double, std::milli>(now - workStart).count();
             g_renderWorkHist.Add(workMs);
@@ -1331,7 +1348,12 @@ namespace
                              (unsigned long long)frame, g_previewDesc);
                 else
                     swprintf(title, 160, L"Peggle 2");
-                SetWindowTextW(g_hwnd, title);
+                static wchar_t lastTitleStr[160] = L"";
+                if (wcscmp(title, lastTitleStr) != 0)
+                {
+                    wcscpy_s(lastTitleStr, title);
+                    SetWindowTextW(g_hwnd, title);
+                }
                 lastTitle = now;
                 lastFrames = frame;
             }

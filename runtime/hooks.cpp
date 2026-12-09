@@ -214,6 +214,172 @@ PPC_FUNC(sub_825EEB90)
     // r3 (the return value) is already the destination.
 }
 
+// ---- Native XMemCpy / XMemCpyStreaming --------------------------------------------------------
+// 0x8260C230 (XMemCpy), 0x8260C180 (cached VMX128 copy), 0x8260C0D0 (streaming VMX128 copy):
+// for copies >= 256 bytes they dispatched to 0x8260E9C0/0x8260E630, running emulated SIMDe
+// vperm128 + byte-by-byte stvlx128 loops (35-60% of 60-167 ms loading/gameplay spikes).
+PPC_FUNC_IMPL(__imp__sub_8260C0D0);
+PPC_FUNC(sub_8260C0D0)
+{
+    uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, len = ctx.r5.u32;
+    if (len && dst != src) memmove(GuestPtr(dst), GuestPtr(src), len);
+}
+PPC_FUNC_IMPL(__imp__sub_8260C180);
+PPC_FUNC(sub_8260C180)
+{
+    uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, len = ctx.r5.u32;
+    if (len && dst != src) memmove(GuestPtr(dst), GuestPtr(src), len);
+}
+PPC_FUNC_IMPL(__imp__sub_8260C230);
+PPC_FUNC(sub_8260C230)
+{
+    uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, len = ctx.r5.u32;
+    if (len && dst != src) memmove(GuestPtr(dst), GuestPtr(src), len);
+}
+PPC_FUNC_IMPL(__imp__sub_8260C2B8);
+PPC_FUNC(sub_8260C2B8)
+{
+    uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, len = ctx.r5.u32;
+    if (len && dst != src) memmove(GuestPtr(dst), GuestPtr(src), len);
+}
+PPC_FUNC_IMPL(__imp__sub_825F0F68);
+PPC_FUNC(sub_825F0F68)
+{
+    uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, len = ctx.r5.u32;
+    if (len && dst != src) memmove(GuestPtr(dst), GuestPtr(src), len);
+}
+
+// ---- Native CRT memset / memcmp / memchr / string routines ------------------------------------
+PPC_FUNC_IMPL(__imp__sub_825F10B0);
+PPC_FUNC(sub_825F10B0)   // memset(dst, c, len) -> dst
+{
+    uint32_t dst = ctx.r3.u32, len = ctx.r5.u32;
+    if (len) memset(GuestPtr(dst), int(ctx.r4.u8), len);
+}
+PPC_FUNC_IMPL(__imp__sub_825F1C50);
+PPC_FUNC(sub_825F1C50)   // memcmp(a, b, len)
+{
+    uint32_t len = ctx.r5.u32;
+    ctx.r3.s64 = len ? memcmp(GuestPtr(ctx.r3.u32), GuestPtr(ctx.r4.u32), len) : 0;
+}
+PPC_FUNC_IMPL(__imp__sub_825EEDC0);
+PPC_FUNC(sub_825EEDC0)   // memchr(s, c, len)
+{
+    uint32_t s = ctx.r3.u32, len = ctx.r5.u32;
+    if (!len) { ctx.r3.u64 = 0; return; }
+    const void* p = memchr(GuestPtr(s), int(ctx.r4.u8), len);
+    ctx.r3.u64 = p ? uint32_t(s + (static_cast<const uint8_t*>(p) - GuestPtr(s))) : 0;
+}
+PPC_FUNC_IMPL(__imp__sub_825F0850);
+PPC_FUNC(sub_825F0850)   // strchr(s, c)
+{
+    uint32_t s = ctx.r3.u32;
+    const char* base_s = reinterpret_cast<const char*>(GuestPtr(s));
+    const char* p = strchr(base_s, int(ctx.r4.u8));
+    ctx.r3.u64 = p ? uint32_t(s + (p - base_s)) : 0;
+}
+PPC_FUNC_IMPL(__imp__sub_825F1BF0);
+PPC_FUNC(sub_825F1BF0)   // strrchr(s, c)
+{
+    uint32_t s = ctx.r3.u32;
+    const char* base_s = reinterpret_cast<const char*>(GuestPtr(s));
+    const char* p = strrchr(base_s, int(ctx.r4.u8));
+    ctx.r3.u64 = p ? uint32_t(s + (p - base_s)) : 0;
+}
+PPC_FUNC_IMPL(__imp__sub_825EF500);
+PPC_FUNC(sub_825EF500)   // _stricmp(a, b) (ASCII A-Z -> a-z)
+{
+    const uint8_t* a = GuestPtr(ctx.r3.u32);
+    const uint8_t* b = GuestPtr(ctx.r4.u32);
+    for (;;)
+    {
+        uint8_t ca = *a++, cb = *b++;
+        if (ca != cb)
+        {
+            if (ca >= 'A' && ca <= 'Z') ca |= 32;
+            if (cb >= 'A' && cb <= 'Z') cb |= 32;
+            if (ca != cb) { ctx.r3.s64 = int32_t(ca) - int32_t(cb); return; }
+        }
+        if (cb == 0) { ctx.r3.s64 = 0; return; }
+    }
+}
+PPC_FUNC_IMPL(__imp__sub_825EED88);
+PPC_FUNC(sub_825EED88)   // wcslen(s) (16-bit big-endian units; 0 is 0x0000 in either endian)
+{
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(GuestPtr(ctx.r3.u32));
+    uint32_t n = 0;
+    while (p[n] != 0) n++;
+    ctx.r3.u64 = n;
+}
+
+// ---- Native Sexy::Buffer readers --------------------------------------------------------------
+// 0x82427508 (ReadByte), 0x824275A0 (ReadBoolean), 0x824275D0 (ReadShort), 0x82427620 (ReadLong):
+// called millions of times while deserializing PopCap resource/animation data during level loads
+// (40-50% of 70-200 ms loading spikes). Layout: +4 data, +8 end, +24 readBitPos (int32).
+static inline uint8_t BufferReadByte(uint32_t self, uint8_t* base)
+{
+    int32_t bitPos = int32_t(Load32(self + 24));
+    uint32_t data = Load32(self + 4), end = Load32(self + 8);
+    int32_t size = int32_t(end - data);
+    if ((bitPos + 7) / 8 >= size) return 0;
+    int32_t bytePos = bitPos / 8;
+    int32_t bitOff = bitPos - bytePos * 8;
+    Store32(self + 24, uint32_t(bitPos + 8));
+    if (bitOff == 0) return base[data + uint32_t(bytePos)];
+    uint8_t b0 = base[data + uint32_t(bytePos)];
+    uint8_t b1 = base[data + uint32_t(bytePos) + 1];
+    return uint8_t((b0 >> uint8_t(bitOff)) | (b1 << (8 - bitOff)));
+}
+PPC_FUNC_IMPL(__imp__sub_82427508);
+PPC_FUNC(sub_82427508)
+{
+    ctx.r3.u64 = BufferReadByte(ctx.r3.u32, base);
+}
+PPC_FUNC_IMPL(__imp__sub_824275A0);
+PPC_FUNC(sub_824275A0)
+{
+    ctx.r3.u64 = BufferReadByte(ctx.r3.u32, base) != 0 ? 1 : 0;
+}
+PPC_FUNC_IMPL(__imp__sub_824275D0);
+PPC_FUNC(sub_824275D0)
+{
+    uint32_t self = ctx.r3.u32;
+    int32_t bitPos = int32_t(Load32(self + 24));
+    uint32_t data = Load32(self + 4), end = Load32(self + 8);
+    int32_t size = int32_t(end - data);
+    if (bitPos >= 0 && (bitPos & 7) == 0 && (bitPos >> 3) + 2 <= size)
+    {
+        const uint8_t* p = base + data + uint32_t(bitPos >> 3);
+        Store32(self + 24, uint32_t(bitPos + 16));
+        ctx.r3.s64 = int16_t(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+        return;
+    }
+    uint16_t lo = BufferReadByte(self, base);
+    uint16_t hi = BufferReadByte(self, base);
+    ctx.r3.s64 = int16_t(lo | (hi << 8));
+}
+PPC_FUNC_IMPL(__imp__sub_82427620);
+PPC_FUNC(sub_82427620)
+{
+    uint32_t self = ctx.r3.u32;
+    int32_t bitPos = int32_t(Load32(self + 24));
+    uint32_t data = Load32(self + 4), end = Load32(self + 8);
+    int32_t size = int32_t(end - data);
+    if (bitPos >= 0 && (bitPos & 7) == 0 && (bitPos >> 3) + 4 <= size)
+    {
+        uint32_t v;
+        memcpy(&v, base + data + uint32_t(bitPos >> 3), 4);   // little-endian host matches LE buffer
+        Store32(self + 24, uint32_t(bitPos + 32));
+        ctx.r3.u64 = v;
+        return;
+    }
+    uint32_t b0 = BufferReadByte(self, base);
+    uint32_t b1 = BufferReadByte(self, base);
+    uint32_t b2 = BufferReadByte(self, base);
+    uint32_t b3 = BufferReadByte(self, base);
+    ctx.r3.u64 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
 // ---- PEGGLE2_XMA_DUMP: the sound engine's named commands (debugging) ----------------------------
 // Wwise turns event, state and switch names into IDs (AK::SoundEngine::GetIDFromString: 0x82521538
 // for char names, lowercased, 0x825213F8 for wide names; both hash with FNV-1 at 0x825213B0). With
