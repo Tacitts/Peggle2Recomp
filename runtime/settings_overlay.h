@@ -16,6 +16,7 @@ bool OverlayInit(HWND__* hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, 
 bool RunBootSettings(const std::filesystem::path& gameDir);   // gameDir empty: offers to install
 bool OverlayBootMenu();   // the start screen is up (render.cpp presents on its own then)
 bool OverlayStartingGame();          // between Play on the start screen and the first visible game frame
+void OverlaySetStartingGame();       // show title art + "Loading..." immediately (when skipping start screen)
 void OverlayClearStartingGame();     // first visible game frame is ready (render.cpp)
 // Messages and questions in the overlay (install, updates), from worker threads only: they wait
 // until the player answers. A question returns true for Yes; when the overlay isn't open the

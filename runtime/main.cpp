@@ -782,6 +782,8 @@ int main(int argc, char** argv)
     }
     else if (!automated)
     {
+        OverlaySetStartingGame();
+        StartRenderer();
         StartBackgroundUpdateCheck();
     }
     ApplySettingsToEnvironment();

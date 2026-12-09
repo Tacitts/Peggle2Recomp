@@ -12,6 +12,7 @@
 #include "runtime.h"
 #include "settings.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -32,7 +33,8 @@ namespace
     std::mutex g_lock;
     std::vector<AchievementDef> g_defs;
     std::map<uint32_t, std::vector<uint8_t>> g_images;
-    bool g_loaded = false;
+    std::atomic<bool> g_loaded{ false };
+    uint32_t g_loadedLanguage = 0;
 
     uint16_t BE16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
     uint32_t BE32(const uint8_t* p) { return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3]; }
@@ -191,10 +193,12 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
         if (e.ns == 2) images[uint32_t(e.id)].assign(e.data, e.data + e.len);
 
     std::lock_guard<std::mutex> g(g_lock);
+    if (g_loaded.load(std::memory_order_relaxed) && g_loadedLanguage == languageId) return true;
     g_defs = std::move(defs);
     g_images = std::move(images);
     LoadUnlocks();
-    g_loaded = true;
+    g_loadedLanguage = languageId;
+    g_loaded.store(true, std::memory_order_release);
     uint32_t unlocked = 0, total = 0, score = 0;
     for (auto& d : g_defs) { total += d.gamerscore; if (d.unlockedAt) { unlocked++; score += d.gamerscore; } }
     Log("[achievements] %zu achievements (%u G), %u unlocked (%u G); strings in language %u%s", g_defs.size(), total, unlocked,
@@ -204,18 +208,27 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
 
 bool LoadAchievements(const std::filesystem::path& gameDir, uint32_t languageId)
 {
-    std::ifstream f(gameDir / "Default.xex", std::ios::binary);
-    std::vector<uint8_t> xex((std::istreambuf_iterator<char>(f)), {});
-    if (xex.empty()) return false;
+    std::ifstream f(gameDir / "Default.xex", std::ios::binary | std::ios::ate);
+    if (!f) return false;
+    auto size = f.tellg();
+    if (size <= 0) return false;
+    std::vector<uint8_t> xex(static_cast<size_t>(size));
+    f.seekg(0);
+    if (!f.read((char*)xex.data(), size)) return false;
     Image image = Image::ParseImage(xex.data(), xex.size());
     if (!image.data) return false;
     return LoadAchievementsFromImage(xex.data(), xex.size(), image.data.get(), image.base, image.size, languageId);
 }
 
-const std::vector<AchievementDef>& Achievements() { return g_defs; }
+const std::vector<AchievementDef>& Achievements()
+{
+    static const std::vector<AchievementDef> kEmpty;
+    return g_loaded.load(std::memory_order_acquire) ? g_defs : kEmpty;
+}
 
 const std::vector<uint8_t>* AchievementImage(uint32_t imageId)
 {
+    if (!g_loaded.load(std::memory_order_acquire)) return nullptr;
     auto it = g_images.find(imageId);
     return it == g_images.end() ? nullptr : &it->second;
 }

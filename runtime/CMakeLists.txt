@@ -63,6 +63,7 @@ add_library(imgui STATIC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/img
     ${IMGUI}/backends/imgui_impl_win32.cpp ${IMGUI}/backends/imgui_impl_dx12.cpp)
 target_include_directories(imgui PUBLIC ${IMGUI})
 target_compile_definitions(imgui PUBLIC NOMINMAX)
+target_compile_options(imgui PRIVATE $<$<CONFIG:Release>:/O2>)
 target_link_libraries(imgui PUBLIC d3dcompiler dxgi)
 target_link_libraries(Peggle2 PRIVATE imgui)
 
@@ -80,7 +81,8 @@ endif()
 set_source_files_properties(updater.cpp PROPERTIES COMPILE_DEFINITIONS "PEGGLE2_VERSION=\"${PEGGLE2_VERSION}\"")
 message(STATUS "Peggle 2 port version: ${PEGGLE2_VERSION}")
 target_compile_definitions(Peggle2 PRIVATE NOMINMAX)
-target_compile_options(Peggle2 PRIVATE /clang:-march=sandybridge -Wno-unused-parameter /Z7)
+target_compile_options(Peggle2 PRIVATE $<$<CONFIG:Release>:/O2> /clang:-march=sandybridge -Wno-unused-parameter /Z7)
+target_compile_options(XenonUtils PRIVATE $<$<CONFIG:Release>:/O2>)
 set_source_files_properties(xenos_shader.cpp PROPERTIES COMPILE_OPTIONS "/FI${XENOS}/XenosRecomp/pch.h;-Wno-switch")
 target_link_options(Peggle2 PRIVATE /DEBUG)
 # A Windows (GUI) program: no console window opens with the launcher or the game. main() stays
