@@ -12,8 +12,14 @@
 #include "settings.h"
 #include "settings_overlay.h"
 
+#include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#ifdef PEGGLE2_HAVE_ZLIB
+#include <zlib.h>
+#endif
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -137,18 +143,93 @@ namespace
         return true;
     }
 
-    bool RunAndWait(std::wstring cmd)
+#ifdef PEGGLE2_HAVE_ZLIB
+    uint16_t ReadLE16(const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+    uint32_t ReadLE32(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24); }
+
+    bool ExtractZip(const std::filesystem::path& zipPath, const std::filesystem::path& dstDir)
     {
-        STARTUPINFOW si{ sizeof(si) };
-        PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        DWORD code = 1;
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return code == 0;
+        namespace fs = std::filesystem;
+        std::ifstream f(zipPath, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        auto fsize = f.tellg();
+        if (fsize < 22) return false;
+        std::vector<uint8_t> buf(static_cast<size_t>(fsize));
+        f.seekg(0);
+        if (!f.read(reinterpret_cast<char*>(buf.data()), fsize)) return false;
+
+        // Locate End of Central Directory (0x06054B50) within the last 65557 bytes.
+        size_t eocd = std::string::npos;
+        size_t minOff = buf.size() > 65557 ? buf.size() - 65557 : 0;
+        for (size_t i = buf.size() - 22; ; --i)
+        {
+            if (ReadLE32(buf.data() + i) == 0x06054B50u) { eocd = i; break; }
+            if (i == minOff) break;
+        }
+        if (eocd == std::string::npos) return false;
+
+        uint16_t entries = ReadLE16(buf.data() + eocd + 10);
+        uint32_t cdSize = ReadLE32(buf.data() + eocd + 12);
+        uint32_t cdOff = ReadLE32(buf.data() + eocd + 16);
+        if (size_t(cdOff) + size_t(cdSize) > buf.size()) return false;
+
+        std::error_code ec;
+        size_t pos = cdOff;
+        for (uint16_t i = 0; i < entries; i++)
+        {
+            if (pos + 46 > buf.size() || ReadLE32(buf.data() + pos) != 0x02014B50u) return false;
+            uint16_t method = ReadLE16(buf.data() + pos + 10);
+            uint32_t compSize = ReadLE32(buf.data() + pos + 20);
+            uint32_t uncompSize = ReadLE32(buf.data() + pos + 24);
+            uint16_t nameLen = ReadLE16(buf.data() + pos + 28);
+            uint16_t extraLen = ReadLE16(buf.data() + pos + 30);
+            uint16_t commentLen = ReadLE16(buf.data() + pos + 32);
+            uint32_t localOff = ReadLE32(buf.data() + pos + 42);
+            if (pos + 46 + nameLen + extraLen + commentLen > buf.size()) return false;
+
+            std::string name(reinterpret_cast<const char*>(buf.data() + pos + 46), nameLen);
+            pos += 46 + nameLen + extraLen + commentLen;
+            if (name.empty() || name[0] == '/' || name[0] == '\\' || name.find(':') != std::string::npos) return false;
+            fs::path rel = fs::u8path(name);
+            for (auto& part : rel) if (part == "..") return false;
+            fs::path outPath = dstDir / rel;
+            if (name.back() == '/' || name.back() == '\\') { fs::create_directories(outPath, ec); continue; }
+
+            if (size_t(localOff) + 30 > buf.size() || ReadLE32(buf.data() + localOff) != 0x04034B50u) return false;
+            uint16_t lNameLen = ReadLE16(buf.data() + localOff + 26);
+            uint16_t lExtraLen = ReadLE16(buf.data() + localOff + 28);
+            size_t dataOff = size_t(localOff) + 30 + lNameLen + lExtraLen;
+            if (dataOff + compSize > buf.size()) return false;
+
+            fs::create_directories(outPath.parent_path(), ec);
+            std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
+            if (!out) return false;
+
+            if (method == 0)
+            {
+                if (compSize && !out.write(reinterpret_cast<const char*>(buf.data() + dataOff), compSize)) return false;
+            }
+            else if (method == 8)
+            {
+                std::vector<uint8_t> plain(uncompSize);
+                z_stream zs{};
+                zs.next_in = buf.data() + dataOff;
+                zs.avail_in = compSize;
+                zs.next_out = plain.data();
+                zs.avail_out = uncompSize;
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+                int ret = inflate(&zs, Z_FINISH);
+                inflateEnd(&zs);
+                if (ret != Z_STREAM_END || zs.total_out != uncompSize) return false;
+                if (uncompSize && !out.write(reinterpret_cast<const char*>(plain.data()), uncompSize)) return false;
+            }
+            else return false;
+        }
+        return true;
     }
+#else
+    bool ExtractZip(const std::filesystem::path&, const std::filesystem::path&) { return false; }
+#endif
 
     // Remove leftover *.old / *.old.exe files renamed aside during a previous in-place update.
     void CleanupOldUpdateFiles()
@@ -176,10 +257,7 @@ namespace
         fs::create_directories(stage, ec);
         Log("[update] downloading %s", rel.zipUrl.c_str());
         if (!Download(rel.zipUrl, zip, error)) return false;
-        wchar_t sys[MAX_PATH];
-        GetSystemDirectoryW(sys, MAX_PATH);
-        std::wstring cmd = L"\"" + std::wstring(sys) + L"\\tar.exe\" -xf \"" + zip.wstring() + L"\" -C \"" + stage.wstring() + L"\"";
-        if (!RunAndWait(cmd)) { error = "Could not unpack the update."; return false; }
+        if (!ExtractZip(zip, stage)) { error = "Could not unpack the update."; return false; }
         // The zip may hold the files directly or in one top folder.
         fs::path src = stage;
         if (!fs::exists(src / "Peggle2.exe"))

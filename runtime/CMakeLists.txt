@@ -84,7 +84,7 @@ target_compile_definitions(Peggle2 PRIVATE NOMINMAX)
 target_compile_options(Peggle2 PRIVATE $<$<CONFIG:Release>:/O2> /clang:-march=sandybridge -Wno-unused-parameter /Z7)
 target_compile_options(XenonUtils PRIVATE $<$<CONFIG:Release>:/O2>)
 set_source_files_properties(xenos_shader.cpp PROPERTIES COMPILE_OPTIONS "/FI${XENOS}/XenosRecomp/pch.h;-Wno-switch")
-target_link_options(Peggle2 PRIVATE /DEBUG)
+target_link_options(Peggle2 PRIVATE /DEBUG /PDBALTPATH:%_PDB%)
 # A Windows (GUI) program: no console window opens with the launcher or the game. main() stays
 # the entry point; the log goes to peggle2_runtime.log. PEGGLE2_CONSOLE=1 opens a console for it.
 set_target_properties(Peggle2 PROPERTIES WIN32_EXECUTABLE ON)
@@ -119,12 +119,52 @@ else()
     message(STATUS "zlib not found (${PEGGLE2_FFMPEG_ROOT}): the title's own zlib is used")
 endif()
 
+# Windows version metadata resource (helps users and security tools identify the executable).
+enable_language(RC)
+set(PEGGLE2_VER_MAJOR 0)
+set(PEGGLE2_VER_MINOR 0)
+set(PEGGLE2_VER_PATCH 0)
+if (PEGGLE2_VERSION MATCHES "^v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
+    set(PEGGLE2_VER_MAJOR "${CMAKE_MATCH_1}")
+    set(PEGGLE2_VER_MINOR "${CMAKE_MATCH_2}")
+    set(PEGGLE2_VER_PATCH "${CMAKE_MATCH_3}")
+endif()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/peggle2_version.rc
+"#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION ${PEGGLE2_VER_MAJOR},${PEGGLE2_VER_MINOR},${PEGGLE2_VER_PATCH},0
+ PRODUCTVERSION ${PEGGLE2_VER_MAJOR},${PEGGLE2_VER_MINOR},${PEGGLE2_VER_PATCH},0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK \"StringFileInfo\"
+    BEGIN
+        BLOCK \"040904b0\"
+        BEGIN
+            VALUE \"FileDescription\", \"Peggle 2 Recompiled\"
+            VALUE \"FileVersion\", \"${PEGGLE2_VERSION}\"
+            VALUE \"InternalName\", \"Peggle2\"
+            VALUE \"OriginalFilename\", \"Peggle2.exe\"
+            VALUE \"ProductName\", \"Peggle 2 Recompiled\"
+            VALUE \"ProductVersion\", \"${PEGGLE2_VERSION}\"
+        END
+    END
+    BLOCK \"VarFileInfo\"
+    BEGIN
+        VALUE \"Translation\", 0x409, 1200
+    END
+END
+")
+target_sources(Peggle2 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/peggle2_version.rc)
+
 # Icon: built from the player's own game files (the XBLA package's 64x64 dashboard logo, extracted
 # to game/SmallLogo.png). No art is kept in this repository; without the file there is no icon.
 set(PEGGLE2_ICON_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../game/SmallLogo.png" CACHE FILEPATH "PNG to build the executable icon from")
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if (EXISTS "${PEGGLE2_ICON_SOURCE}" AND Python3_Interpreter_FOUND)
-    enable_language(RC)
     set(PEGGLE2_ICO "${CMAKE_CURRENT_BINARY_DIR}/peggle2.ico")
     add_custom_command(OUTPUT ${PEGGLE2_ICO}
         COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/../tools/make_icon.py ${PEGGLE2_ICON_SOURCE} ${PEGGLE2_ICO}

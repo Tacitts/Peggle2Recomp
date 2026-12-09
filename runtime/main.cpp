@@ -210,6 +210,7 @@ void SampleThreadStack(void* hThread)
 // every write is logged with the new value and the guest call chain.
 static std::atomic<uint32_t> g_watchAddr{ 0 };
 
+#ifdef PEGGLE2_DEV_TOOLS
 static void SetDr0(HANDLE thread, uintptr_t addr, bool enable)
 {
     SuspendThread(thread);
@@ -243,6 +244,10 @@ void UnwatchGuestWrite()
     ArmWatch(0, false);
     g_watchAddr = 0;
 }
+#else
+void WatchGuestWrite(uint32_t) {}
+void UnwatchGuestWrite() {}
+#endif
 
 // crashes\crash-<time>.dmp (minidump with thread state) and crash-<time>.txt (the log so far)
 // next to the executable, for bug reports.
