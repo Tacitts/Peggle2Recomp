@@ -92,6 +92,7 @@ namespace
     float g_fontScale = 0;                 // window height / 720 the font atlas was built for
     int g_captureRow = -1, g_captureSlot = 0;   // keyboard binding waiting for a key
     std::atomic<bool> g_boot{ false };     // the start screen (before the game runs)
+    std::atomic<bool> g_starting{ false }; // after Play on the start screen, until the first visible game frame
     std::atomic<int> g_bootResult{ 0 };    // 1 = Play, 2 = Quit
     ID3D12Resource* g_art = nullptr;       // userdata/launcher_title.png, the start screen's backdrop
     D3D12_GPU_DESCRIPTOR_HANDLE g_artSrv{};
@@ -564,13 +565,12 @@ namespace
         ImGui::Spacing();
     }
 
-    void DrawUi(unsigned width, unsigned height)
+    void DrawBackdrop()
     {
         ImGuiViewport* vp = ImGui::GetMainViewport();
         ImVec2 end(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        bool boot = g_boot.load();
-        if (boot && g_art)
+        if (g_art)
         {
             // The title art, filling the window (cropped to keep its shape). Only its top 80% is
             // used: the title screen draws its Play button and copyright line from its first
@@ -585,8 +585,33 @@ namespace
         }
         else
         {
-            bg->AddRectFilled(vp->Pos, end, boot ? IM_COL32(13, 14, 17, 255) : IM_COL32(0, 0, 0, 130));
+            bg->AddRectFilled(vp->Pos, end, IM_COL32(13, 14, 17, 255));
         }
+    }
+
+    void DrawLoading()
+    {
+        DrawBackdrop();
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImDrawList* dl = ImGui::GetForegroundDrawList();
+        const char* msg = "Loading...";
+        float s = g_fontScale;
+        ImVec2 t = ImGui::CalcTextSize(msg);
+        float px = 22 * s, py = 12 * s;
+        ImVec2 size(t.x + px * 2, t.y + py * 2);
+        ImVec2 pos(vp->Pos.x + (vp->Size.x - size.x) * 0.5f, vp->Pos.y + (vp->Size.y - size.y) * 0.5f);
+        dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), IM_COL32(18, 20, 28, 220), 8 * s);
+        dl->AddText(ImVec2(pos.x + px, pos.y + py), IM_COL32(240, 240, 240, 255), msg);
+    }
+
+    void DrawUi(unsigned width, unsigned height)
+    {
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImVec2 end(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        bool boot = g_boot.load();
+        if (boot) DrawBackdrop();
+        else bg->AddRectFilled(vp->Pos, end, IM_COL32(0, 0, 0, 130));
 
         float s = g_fontScale;
         ImVec2 size(std::min(vp->Size.x * 0.90f, 780.0f * s), std::min(vp->Size.y * 0.90f, 640.0f * s));
@@ -1162,6 +1187,8 @@ void OverlayToggle()
 bool OverlayTakeClosed() { return g_closed.exchange(false); }
 
 bool OverlayBootMenu() { return g_boot.load(); }
+bool OverlayStartingGame() { return g_starting.load(); }
+void OverlayClearStartingGame() { g_starting.store(false); }
 
 bool RunBootSettings(const std::filesystem::path& gameDir)
 {
@@ -1181,6 +1208,7 @@ bool RunBootSettings(const std::filesystem::path& gameDir)
     Log("[overlay] start screen");
     while (g_bootResult.load() == 0) Sleep(10);
     DragAcceptFiles(g_hwnd, FALSE);
+    if (g_bootResult.load() == 1) g_starting = true;   // keep title art + "Loading..." until first game frame
     g_open = false;
     g_boot = false;
     SavePortSettings();
@@ -1250,18 +1278,19 @@ bool OverlayWantsFrame(const HudInfo& hud)
     if (!g_ready) return false;
     PollBackground();
     std::string title, detail;
-    return g_open.load() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
+    return g_open.load() || g_starting.load() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
 {
     if (!g_ready) return;
     bool settings = g_open.load();
+    bool starting = !settings && g_starting.load();
     std::string title, detail;
     uint32_t popupId = 0xFFFFFFFF;
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
-    if (!settings && !hud.fps && !hud.perf && !popup) return;
+    if (!settings && !starting && !hud.fps && !hud.perf && !popup) return;
     // The font follows the window's height (rebuilt once the GPU is done with the old one).
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
     if (std::fabs(scale - g_fontScale) > 0.05f)
@@ -1278,6 +1307,7 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    if (starting) DrawLoading();
     if (hud.fps || hud.perf) DrawHud(hud);
     if (popup) DrawPopup(title, detail, popupId);
     if (settings) DrawUi(width, height);

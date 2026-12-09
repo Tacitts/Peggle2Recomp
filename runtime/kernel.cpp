@@ -466,9 +466,20 @@ static std::unordered_map<uint32_t, std::recursive_mutex*> g_csMap;
 
 static std::recursive_mutex& HostCs(uint32_t cs)
 {
-    std::lock_guard<std::mutex> g(g_csMapLock);
-    auto& m = g_csMap[cs];
-    if (!m) m = new std::recursive_mutex();
+    // Entries in g_csMap are never destroyed, so a tiny thread-local direct-mapped cache
+    // avoids global lock contention and hash lookups on the hot path.
+    struct CacheSlot { uint32_t addr = 0; std::recursive_mutex* mtx = nullptr; };
+    static thread_local CacheSlot t_cache[32];
+    CacheSlot& slot = t_cache[(cs >> 4) & 31];
+    if (slot.addr == cs && slot.mtx) return *slot.mtx;
+    std::recursive_mutex* m;
+    {
+        std::lock_guard<std::mutex> g(g_csMapLock);
+        auto& entry = g_csMap[cs];
+        if (!entry) entry = new std::recursive_mutex();
+        m = entry;
+    }
+    slot = { cs, m };
     return *m;
 }
 

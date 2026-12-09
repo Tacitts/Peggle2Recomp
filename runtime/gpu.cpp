@@ -202,13 +202,14 @@ namespace
             return plane;
         }
         auto& e = g_snapshots[(uint64_t(t.address) << 32) | bytes];
-        // Change detection: textures up to 4 MB are hashed in full (once per frame); larger ones
-        // (atlases) by 64 sampled 16-byte spots.
+        if (e.hashFrame == g_gpuFrame && e.snap) return e.snap;   // already checked this frame
+        e.hashFrame = g_gpuFrame;
+        // Change detection: small textures (<= 256 KB) are hashed in full (once per frame);
+        // larger ones (atlases, movie planes) by 64 sampled 16-byte spots to avoid hashing
+        // tens of megabytes per frame at 60 fps.
         uint64_t h = 1469598103934665603ull;
-        if (bytes <= (4u << 20))
+        if (bytes <= (256u << 10))
         {
-            if (e.hashFrame == g_gpuFrame && e.snap) return e.snap;   // already checked this frame
-            e.hashFrame = g_gpuFrame;
             size_t words = bytes / 8;
             for (size_t i = 0; i < words; i++)
             {
@@ -1087,6 +1088,7 @@ IMPORT(VdSwap)
         g_frameDraws = 0;
     }
     RendererPresent(best.address ? &best : nullptr);
+    SetEvent(g_gpuWake);   // wake the GPU thread immediately instead of waiting for its 1 ms poll
     if (n <= 3 || (n % 600) == 0)
         Log("[gpu] VdSwap #%u: %u draws this frame (%llu total); main texture %ux%u fmt %u endian %u %s at 0x%08X",
             n, frameDraws, (unsigned long long)g_draws.load(), best.width, best.height, best.format, best.endian,
