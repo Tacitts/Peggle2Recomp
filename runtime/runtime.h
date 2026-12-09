@@ -119,6 +119,7 @@ bool SaveShaderContainer(uint32_t addr, const char* source);
 // `preview` (may be null) is the frame's largest bound texture, shown until draws are
 // translated.
 void StartRenderer();
+void RendererWake();
 void RendererPresent(const GuestTextureInfo* preview);
 void SavePngFile(const char* path, const uint32_t* bgra, unsigned w, unsigned h, unsigned pitchPixels);   // render.cpp
 void GpuHostVblank();       // gpu.cpp: the host display's vblank (drives the guest's at 60 Hz)

@@ -371,7 +371,8 @@ namespace
         const auto& list = Achievements();
         if (list.empty())
         {
-            ImGui::TextUnformatted("Achievements appear here once the game files are installed.");
+            ImGui::TextUnformatted(g_gameFound.load() ? "Loading achievements..."
+                                                      : "Achievements appear here once the game files are installed.");
         }
         else
         {
@@ -1156,6 +1157,7 @@ bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int
     BuildFonts(1.0f);
     LoadArt();
     g_ready = true;
+    RendererWake();
     Log("[overlay] ready (F1)");
     return true;
 }
@@ -1188,24 +1190,27 @@ bool OverlayTakeClosed() { return g_closed.exchange(false); }
 
 bool OverlayBootMenu() { return g_boot.load(); }
 bool OverlayStartingGame() { return g_starting.load(); }
+void OverlaySetStartingGame() { g_starting.store(true); RendererWake(); }
 void OverlayClearStartingGame() { g_starting.store(false); }
 
 bool RunBootSettings(const std::filesystem::path& gameDir)
 {
-    for (int i = 0; i < 1000 && !g_ready; i++) Sleep(10);   // the renderer creates the overlay
+    for (int i = 0; i < 10000 && !g_ready; i++) Sleep(1);   // the renderer creates the overlay
     if (!g_ready) { Log("[overlay] not available: starting the game"); return !gameDir.empty(); }
     g_startGameDir = gameDir;
     g_gameFound = !gameDir.empty();
-    if (g_gameFound.load() && Achievements().empty()) LoadAchievements(gameDir, XboxLanguageId());
     DragAcceptFiles(g_hwnd, TRUE);   // a package dropped onto the window installs it
-    if (GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
-    StartTitleCapture(false);        // first start after installing: the backdrop
     g_captureRow = -1;
     g_bootResult = 0;
     g_focusFirst = true;
     g_boot = true;
     g_open = true;
+    RendererWake();
     Log("[overlay] start screen");
+    if (g_gameFound.load() && Achievements().empty())
+        std::thread([gameDir] { LoadAchievements(gameDir, XboxLanguageId()); }).detach();
+    if (GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
+    StartTitleCapture(false);        // first start after installing: the backdrop
     while (g_bootResult.load() == 0) Sleep(10);
     DragAcceptFiles(g_hwnd, FALSE);
     if (g_bootResult.load() == 1) g_starting = true;   // keep title art + "Loading..." until first game frame

@@ -1276,9 +1276,12 @@ namespace
                 wasBootMenu = bootMenu;
                 for (int slice = 0; slice < (bootMenu ? 1 : 12) && !fresh; slice++)
                 {
-                    fresh = g_presentCv.wait_for(lk, std::chrono::milliseconds(4), [] { return g_requested != g_presented; });
+                    fresh = g_presentCv.wait_for(lk, std::chrono::milliseconds(4), [&] {
+                        return g_requested != g_presented || (!bootMenu && (OverlayBootMenu() || OverlayStartingGame()));
+                    });
                     if (!fresh && g_swapChain) g_display.Poll(g_swapChain);
                 }
+                bootMenu = OverlayBootMenu() || OverlayStartingGame();
                 if (!fresh && !g_resizePending && !bootMenu && !closing) continue;   // keep pumping window messages
                 frame = g_requested;
                 g_presented = g_requested;
@@ -1434,6 +1437,11 @@ void StartRenderer()
 {
     static std::atomic<bool> started{ false };   // early for the start screen, or at boot
     if (!started.exchange(true)) std::thread(RenderThread).detach();
+}
+
+void RendererWake()
+{
+    g_presentCv.notify_one();
 }
 
 // Called from VdSwap: one game frame finished. A frame without a usable texture keeps showing
