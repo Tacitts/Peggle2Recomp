@@ -20,7 +20,7 @@ target_include_directories(XenosShaderRecompiler PUBLIC
     ${XENOS}/thirdparty/xxHash
     ${XENOS}/thirdparty/zstd/lib)
 target_compile_definitions(XenosShaderRecompiler PUBLIC FMT_HEADER_ONLY NOMINMAX _CRT_SECURE_NO_WARNINGS)
-target_compile_options(XenosShaderRecompiler PRIVATE /FI${XENOS}/XenosRecomp/pch.h -Wno-switch -Wno-unused-variable)
+target_compile_options(XenosShaderRecompiler PRIVATE $<$<CONFIG:Release>:/O2> /FI${XENOS}/XenosRecomp/pch.h -Wno-switch -Wno-unused-variable)
 
 # shader_common.h as a string literal for the translator (shader_common_text.inc).
 file(READ ${XENOS}/XenosRecomp/shader_common.h SHADER_COMMON_TEXT)

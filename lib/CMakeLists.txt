@@ -15,6 +15,7 @@ file(GLOB PPC_SOURCES ${PPC_DIR}/ppc_recomp.*.cpp ${PPC_DIR}/ppc_func_mapping.cp
 add_library(Peggle2Recomp STATIC ${PPC_SOURCES})
 target_include_directories(Peggle2Recomp PUBLIC ${PPC_DIR} ${SIMDE_DIR})
 target_compile_options(Peggle2Recomp PRIVATE
+    $<$<CONFIG:Release>:/O2>
     /clang:-march=sandybridge
     /clang:-fno-strict-aliasing
     -Wno-unused-label
