@@ -29,6 +29,8 @@ struct GuestThreadInfo
 };
 static std::mutex g_threadInfoLock;
 static std::vector<GuestThreadInfo> g_threadInfo;
+static thread_local uint32_t t_stackRegion = 0;
+static thread_local uint32_t t_stackTotal = 0;
 
 void StartWatchdog(int periodSeconds)
 {
@@ -57,15 +59,23 @@ void StartWatchdog(int periodSeconds)
 // to be destroyed, so the watchdog must stop reading it.
 void UnregisterGuestThread()
 {
-    std::lock_guard<std::mutex> g(g_threadInfoLock);
-    for (auto it = g_threadInfo.begin(); it != g_threadInfo.end(); ++it)
     {
-        if (it->lastImport == &g_lastImport)
+        std::lock_guard<std::mutex> g(g_threadInfoLock);
+        for (auto it = g_threadInfo.begin(); it != g_threadInfo.end(); ++it)
         {
-            ::CloseHandle(it->host);
-            g_threadInfo.erase(it);
-            break;
+            if (it->lastImport == &g_lastImport)
+            {
+                ::CloseHandle(it->host);
+                g_threadInfo.erase(it);
+                break;
+            }
         }
+    }
+    if (t_stackRegion && t_stackTotal)
+    {
+        FreeVirtual(t_stackRegion, t_stackTotal);
+        t_stackRegion = 0;
+        t_stackTotal = 0;
     }
 }
 
@@ -76,12 +86,15 @@ void UnregisterGuestThread()
 //   KTHREAD+0x05C stack_base, +0x060 stack_limit, +0x14C thread_id
 void InitGuestThread(PPCContext& ctx, uint32_t stackSize, uint32_t threadId, uint32_t kthread)
 {
-    // 64 KB guard below every stack: decommitted, so an overflow faults right away instead
+    // 64 KB guard below every stack: left uncommitted, so an overflow faults right away instead
     // of silently corrupting whatever was allocated before it.
     constexpr uint32_t kGuard = 0x10000;
-    uint32_t region = AllocVirtual(stackSize + kGuard, 0x10000);
-    VirtualFree(GuestPtr(region), kGuard, MEM_DECOMMIT);
+    uint32_t total = ((stackSize + 0xFFFu) & ~0xFFFu) + kGuard;
+    uint32_t region = AllocVirtual(total, 0x10000, false);
     uint32_t stack = region + kGuard;
+    CommitGuest(stack, total - kGuard);
+    t_stackRegion = region;
+    t_stackTotal = total;
     uint32_t stackTop = stack + stackSize;
     uint32_t pcr = AllocRuntime(0x2D8, 0x1000);
     uint32_t tls = AllocRuntime(0x1000, 0x10);
@@ -389,12 +402,11 @@ IMPORT(NtAllocateVirtualMemory)
         return;
     }
     uint32_t aligned = (size + 0xFFFF) & ~0xFFFFu;
-    uint32_t a = AllocVirtual(aligned, 0x10000);
+    if (aligned == 0) aligned = 0x10000;
+    bool commitNow = (type & 0x1000) != 0;
+    uint32_t a = AllocVirtual(aligned, 0x10000, commitNow);
     if (LogSome()) Log("[mem] NtAllocateVirtualMemory(want 0x%08X, size 0x%X, type 0x%X, protect 0x%X) -> 0x%08X", want, size, type, ctx.r6.u32, a);
     if (!a) { ctx.r3.u64 = STATUS_NO_MEMORY; return; }
-    // Reserve without commit leaves the pages uncommitted, as on hardware (the title's heap
-    // commits pieces explicitly and inspects commit state with NtQueryVirtualMemory).
-    if (!(type & 0x1000)) VirtualFree(GuestPtr(a), aligned, MEM_DECOMMIT);
     {
         std::lock_guard<std::mutex> g(g_reservationLock);
         g_reservations[a] = { aligned, ctx.r6.u32 };
@@ -405,15 +417,70 @@ IMPORT(NtAllocateVirtualMemory)
 }
 
 // NtFreeVirtualMemory(u32* base, u32* size, u32 type, u32 debug)
-// MEM_DECOMMIT (0x4000): pages are decommitted, so a later commit sees zeroed memory as on
-// hardware. MEM_RELEASE (0x8000): decommitted too; the address range is not reused (bump).
+// MEM_DECOMMIT (0x4000): pages are decommitted so a later commit sees zeroed memory.
+// MEM_RELEASE (0x8000): with size == 0 (standard NT/Xbox convention) or full reservation size,
+// decommits and returns the whole reservation to the virtual free list.
 IMPORT(NtFreeVirtualMemory)
 {
     uint32_t addr = Load32(ctx.r3.u32), size = Load32(ctx.r4.u32), type = ctx.r5.u32;
-    uint32_t start = addr & ~0xFFFu, end = (addr + size + 0xFFF) & ~0xFFFu;
-    if ((type & 0xC000) && end > start)
-        VirtualFree(GuestPtr(start), end - start, MEM_DECOMMIT);
-    if (LogSome()) Log("[mem] NtFreeVirtualMemory(0x%08X, size 0x%X, type 0x%X)", start, end - start, type);
+    uint32_t start = addr & ~0xFFFu;
+    uint32_t freedSize = 0;
+    if (type & 0x8000)
+    {
+        uint32_t resBase = 0, resSize = 0;
+        {
+            std::lock_guard<std::mutex> g(g_reservationLock);
+            auto it = g_reservations.upper_bound(addr);
+            if (it != g_reservations.begin())
+            {
+                --it;
+                if (addr >= it->first && addr < it->first + it->second.size)
+                {
+                    uint64_t rounded = (uint64_t(size) + 0xFFFFull) & ~0xFFFFull;
+                    if (size == 0 || (addr == it->first && rounded >= it->second.size))
+                    {
+                        resBase = it->first;
+                        resSize = it->second.size;
+                        g_reservations.erase(it);
+                    }
+                }
+            }
+        }
+        if (resBase && resSize)
+        {
+            FreeVirtual(resBase, resSize);
+            start = resBase;
+            freedSize = resSize;
+        }
+        else if (size > 0)
+        {
+            uint64_t end = (uint64_t(addr) + size + 0xFFFull) & ~0xFFFull;
+            if (end > start) { VirtualFree(GuestPtr(start), size_t(end - start), MEM_DECOMMIT); freedSize = uint32_t(end - start); }
+        }
+    }
+    else if (type & 0x4000)
+    {
+        uint32_t decommitSize = size;
+        uint64_t rawBase = addr;
+        if (decommitSize == 0)
+        {
+            std::lock_guard<std::mutex> g(g_reservationLock);
+            auto it = g_reservations.upper_bound(addr);
+            if (it != g_reservations.begin())
+            {
+                --it;
+                if (addr >= it->first && addr < it->first + it->second.size)
+                {
+                    start = it->first;
+                    rawBase = it->first;
+                    decommitSize = it->second.size;
+                }
+            }
+        }
+        uint64_t end = (rawBase + decommitSize + 0xFFFull) & ~0xFFFull;
+        if (end > start) { VirtualFree(GuestPtr(start), size_t(end - start), MEM_DECOMMIT); freedSize = uint32_t(end - start); }
+    }
+    if (LogSome()) Log("[mem] NtFreeVirtualMemory(0x%08X, size 0x%X, type 0x%X)", start, freedSize, type);
     ctx.r3.u64 = STATUS_SUCCESS;
 }
 
@@ -436,14 +503,37 @@ IMPORT(MmGetPhysicalAddress) { ctx.r3.u64 = ctx.r3.u32 & 0x1FFFFFFF; }
 IMPORT(MmQueryAddressProtect) { ctx.r3.u64 = 0x04; } // PAGE_READWRITE
 
 // u32 XamAlloc(u32 flags, u32 size, u32* out)
+static std::mutex g_xamAllocLock;
+static std::unordered_map<uint32_t, uint32_t> g_xamAllocs;
+
 IMPORT(XamAlloc)
 {
-    uint32_t a = AllocVirtual(ctx.r4.u32, 16);
-    Log("[mem] XamAlloc(flags 0x%X, size 0x%X) -> 0x%08X", ctx.r3.u32, ctx.r4.u32, a);
+    uint32_t size = ctx.r4.u32;
+    uint32_t a = AllocVirtual(size, 0x1000, true);
+    if (a)
+    {
+        std::lock_guard<std::mutex> g(g_xamAllocLock);
+        g_xamAllocs[a] = (size + 0xFFFu) & ~0xFFFu;
+    }
+    Log("[mem] XamAlloc(flags 0x%X, size 0x%X) -> 0x%08X", ctx.r3.u32, size, a);
     if (ctx.r5.u32) Store32(ctx.r5.u32, a);
     ctx.r3.u64 = a ? 0 : 0x8007000E; // E_OUTOFMEMORY
 }
-IMPORT(XamFree) { ctx.r3.u64 = 0; }
+IMPORT(XamFree)
+{
+    uint32_t addr = ctx.r3.u32;
+    uint32_t size = 0;
+    {
+        std::lock_guard<std::mutex> g(g_xamAllocLock);
+        if (auto it = g_xamAllocs.find(addr); it != g_xamAllocs.end())
+        {
+            size = it->second;
+            g_xamAllocs.erase(it);
+        }
+    }
+    if (size) FreeVirtual(addr, size);
+    ctx.r3.u64 = 0;
+}
 
 IMPORT(RtlFillMemoryUlong)
 {

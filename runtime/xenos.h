@@ -123,11 +123,17 @@ bool GuestR8Uploadable(const GuestTextureInfo& t);
 bool CopyGuestR8(const GuestTextureInfo& t, uint8_t* dst, uint32_t dstPitch, const uint8_t* snapshot, size_t snapshotSize);
 bool GuestDxtUploadable(const GuestTextureInfo& t, uint32_t& bytesPerBlock);
 
+// Notify GPU/draw caches when physical RAM [physBase, physBase+size) is handed out for a reused
+// allocation so stale texture snapshots or EDRAM resolve targets at that address are evicted.
+void GpuNotifyPhysicalReused(uint32_t physBase, uint32_t size);
+void DrawNotifyPhysicalReused(uint32_t physBase, uint32_t size);
+
 // Texture memory copied when a draw is recorded (the title may overwrite it right after the
 // GPU signals the draw done, e.g. Bink's next movie frame). Shared between draws while the
 // memory is unchanged.
 struct TextureSnapshot
 {
     uint32_t address = 0;              // guest address of mip 0
-    std::vector<uint8_t> data;         // the footprint, as in memory
+    uint64_t id = 0;                   // unique content generation id (draw.cpp caches by id without pinning data)
+    std::vector<uint8_t> data;         // the footprint, as in memory (empty on lightweight cache-hit tokens)
 };
