@@ -746,7 +746,7 @@ namespace
         MONITORINFO mi{ sizeof(mi) };
         GetMonitorInfoW(PickMonitor(set.monitor), &mi);
         LONG workW = mi.rcWork.right - mi.rcWork.left, workH = mi.rcWork.bottom - mi.rcWork.top;
-        LONG cw = set.windowWidth > 0 ? set.windowWidth : std::min<LONG>(workW * 85 / 100, workH * 85 / 100 * 16 / 9);
+        LONG cw = set.windowWidth > 0 ? set.windowWidth : ((std::min<LONG>(workW * 85 / 100, workH * 85 / 100 * 16 / 9) / 16) * 16);
         cw = std::max<LONG>(cw, 640);
         if (g_captureTitle) cw = LONG(kWidth);   // art capture: native 1280x720
         LONG ch = cw * 9 / 16;
@@ -787,9 +787,17 @@ namespace
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_queue));
 
+        RECT clientRc{};
+        GetClientRect(g_hwnd, &clientRc);
+        g_bbW = std::max<UINT>(1, UINT(clientRc.right - clientRc.left));
+        g_bbH = std::max<UINT>(1, UINT(clientRc.bottom - clientRc.top));
+        g_pendingW = g_bbW;
+        g_pendingH = g_bbH;
+        g_resizePending = false;
+
         DXGI_SWAP_CHAIN_DESC1 sd{};
-        sd.Width = kWidth;
-        sd.Height = kHeight;
+        sd.Width = g_bbW;
+        sd.Height = g_bbH;
         sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;   // matches the preview's CPU-side BGRA8
         sd.SampleDesc.Count = 1;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -834,7 +842,7 @@ namespace
         g_list->Close();
         g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence));
         g_fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        Log("[render] window + D3D12 swap chain ready (%ux%u)", kWidth, kHeight);
+        Log("[render] window + D3D12 swap chain ready (%ux%u)", g_bbW, g_bbH);
         g_drawReady = DrawInit(g_device, kBuffers);
         if (!g_drawReady) Log("[render] draw translation unavailable: showing the texture preview only");
         return true;
@@ -1158,7 +1166,7 @@ namespace
         const auto presentEnd = std::chrono::steady_clock::now();
         const double presentMs = std::chrono::duration<double, std::milli>(presentEnd - presentStart).count();
         static auto nextPresentWarning = presentStart;
-        if ((presentResult != S_OK || presentMs >= 250.0) && presentEnd >= nextPresentWarning)
+        if (((presentResult != S_OK && presentResult != DXGI_STATUS_OCCLUDED) || presentMs >= 250.0) && presentEnd >= nextPresentWarning)
         {
             Log("[render] Present at frame %llu took %.1f ms (sync interval %u, HRESULT 0x%08lX)",
                 (unsigned long long)frame, presentMs, syncInterval, (unsigned long)presentResult);

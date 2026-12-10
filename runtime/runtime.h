@@ -124,6 +124,8 @@ void RendererPresent(const GuestTextureInfo* preview);
 void SavePngFile(const char* path, const uint32_t* bgra, unsigned w, unsigned h, unsigned pitchPixels);   // render.cpp
 void GpuHostVblank();       // gpu.cpp: the host display's vblank (drives the guest's at 60 Hz)
 void GpuHostVblankLost();   // gpu.cpp: back to the guest's own 60 Hz timer
+void GpuWake();             // gpu.cpp: wake the GPU thread immediately after CP_RB_WPTR updates
+void GpuDrainRing();        // gpu.cpp: wait until the GPU thread has consumed kicked-off ring packets
 
 // Host keyboard state (input.cpp), fed by the renderer window's key messages.
 void SetHostKey(int vk, bool down);
