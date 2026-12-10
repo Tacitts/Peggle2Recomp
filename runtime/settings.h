@@ -26,7 +26,7 @@ struct Settings
     int anisotropy = 16;               // texture filtering: 1 (off) .. 16
 
     // [gameplay]
-    bool fps60 = false;                // draw every logic update (60 fps); see hooks.cpp
+    bool fps60 = true;                 // draw every logic update (60 fps); see hooks.cpp
     bool skipIntro = false;            // boot straight to the main menu (skip_intro.cpp)
     bool fpsCounter = false;           // F2
     bool perfOverlay = false;          // F3
