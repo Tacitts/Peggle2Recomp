@@ -187,7 +187,9 @@ bool MouseAimSpeedUpDown()
 bool MouseAimBackDown()
 {
     if (!GetSettings().mouseAim) return false;
-    if (MouseGameplayActive() && !g_menuTargets.load())
+    // Never send B on right-click during live gameplay or in-level results/Try Again overlays
+    // (where right-click is speed-up during play and overlays should require clicking a button).
+    if (MouseGameplayActive())
     {
         g_rightTapped.store(false);
         return false;
@@ -478,15 +480,11 @@ PPC_FUNC(sub_8225C9D0)
 // stale pointer reads as 0 instead of faulting.
 static bool GuestReadable(uint32_t a)
 {
-    static thread_local uintptr_t lo = 0, hi = 0;
     uintptr_t h = uintptr_t(g_base) + a;
-    if (h >= lo && h + 4 <= hi) return true;
     MEMORY_BASIC_INFORMATION m{};
     if (!VirtualQuery((void*)h, &m, sizeof(m)) || m.State != MEM_COMMIT || m.Protect == 0 || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
         return false;
-    lo = uintptr_t(m.BaseAddress);
-    hi = lo + m.RegionSize;
-    return h + 4 <= hi;
+    return h + 4 <= uintptr_t(m.BaseAddress) + m.RegionSize;
 }
 static uint32_t SLoad32(uint32_t a) { return (a & 3) == 0 && a >= 0x10000 && GuestReadable(a) ? Load32(a) : 0; }
 static float SLoadF(uint32_t a) { uint32_t u = SLoad32(a); float f; memcpy(&f, &u, 4); return f; }
@@ -649,6 +647,10 @@ static bool AnyTargets()
 // one: the regions were drawn up for the Xbox One's Kinect cursor and don't always cover the art
 // (the results screen's Next: region from 41% into the button to past its right end).
 constexpr float kSnap = 96.0f;
+// In-level overlays (Try Again / Results): the authored 140x62 regions already cover the button's
+// full height (~42 px) and only fall ~30 px short on the left/right edges of the ~190 px pill art.
+constexpr float kOverlaySnapX = 32.0f;
+constexpr float kOverlaySnapY = 0.0f;
 static bool InsideTarget(float x, float y)
 {
     bool in = false;
@@ -657,10 +659,14 @@ static bool InsideTarget(float x, float y)
 }
 static bool NearestTarget(float x, float y, float& cx, float& cy)
 {
+    bool overlay = MouseGameplayActive();
+    float maxDx = overlay ? kOverlaySnapX : kSnap;
+    float maxDy = overlay ? kOverlaySnapY : kSnap;
     float best = kSnap * kSnap;
     bool found = false;
     ForEachTarget([&](uint32_t, const Bounds& b) {
         float dx = x < b.x0 ? b.x0 - x : x > b.x1 ? x - b.x1 : 0, dy = y < b.y0 ? b.y0 - y : y > b.y1 ? y - b.y1 : 0;
+        if (dx > maxDx || dy > maxDy) return;
         float d = dx * dx + dy * dy;
         if (d <= best) { best = d; found = true; cx = (b.x0 + b.x1) * 0.5f; cy = (b.y0 + b.y1) * 0.5f; }
     });
@@ -688,35 +694,59 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     static bool pointerClick = false;   // the click in progress went to the menu as a pointer press
     static int sentX = -1, sentY = -1;  // where the game last saw the pointer (snapped)
     static bool movedThisUpdate = false;
+    static bool wasAiming = false;
+    static ULONGLONG lastProbeTime = 0;
     uint64_t moves = g_moves.load(), presses = g_leftPresses.load(), releases = g_leftReleases.load();
+    ULONGLONG now = GetTickCount64();
     bool aiming = Aiming();
     bool settingsOpen = !aiming && SettingsMenuOpen();
     bool howToPlayOpen = !aiming && HowToPlayOpen();
     bool customMenuOpen = settingsOpen || howToPlayOpen;
     movedThisUpdate = false;
     if (aiming) g_menuTargets = false;
-    else
+    else if (!MouseGameplayActive() || g_menuTargets.load())
     {
         if (!howToPlayOpen) g_wheelDelta.store(0, std::memory_order_relaxed);
         g_wheelMode.store(false, std::memory_order_relaxed);
     }
 
-    if (moves != sentMove)
+    bool mouseMoved = moves != sentMove;
+    bool needProbe = !aiming && widget && (mouseMoved || wasAiming || (now - lastProbeTime >= 100) ||
+                                           (presses != sentPresses && now - lastProbeTime >= 16));
+    if (mouseMoved) sentMove = moves;
+    wasAiming = aiming;
+    if (needProbe)
     {
-        sentMove = moves;
-        if (!aiming && widget)
+        // Snap to the nearest button when the pointer is near one, except on custom PopAnim
+        // menus (SettingsMenu / HowToPlay) where snapping would hit buttons behind them.
+        float cx = px, cy = py;
+        if (!customMenuOpen && !InsideTarget(px, py)) NearestTarget(px, py, cx, cy);
+        int nextX = int(std::lround(cx));
+        int nextY = int(std::lround(cy));
+        bool prevTargets = g_menuTargets.load();
+        bool posChanged = nextX != sentX || nextY != sentY;
+        sentX = nextX;
+        sentY = nextY;
+        g_treeCount = 0;   // collected again by this move
+        CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
+        // Re-snap once if new targets just appeared on this probe (e.g. Try Again / Results screen).
+        bool nowTargets = customMenuOpen || AnyTargets();
+        if (!customMenuOpen && nowTargets && !InsideTarget(px, py) && NearestTarget(px, py, cx, cy))
         {
-            // Snap to the nearest button when the pointer is near one, except on custom PopAnim
-            // menus (SettingsMenu / HowToPlay) where snapping would hit buttons behind them.
-            float cx = px, cy = py;
-            if (!customMenuOpen && !InsideTarget(px, py)) NearestTarget(px, py, cx, cy);
-            sentX = int(std::lround(cx));
-            sentY = int(std::lround(cy));
-            g_treeCount = 0;   // collected again by this move
-            CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
-            movedThisUpdate = true;
-            g_menuTargets = customMenuOpen || AnyTargets();
+            int snapX = int(std::lround(cx)), snapY = int(std::lround(cy));
+            if (snapX != sentX || snapY != sentY)
+            {
+                sentX = snapX;
+                sentY = snapY;
+                g_treeCount = 0;
+                CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
+                posChanged = true;
+            }
         }
+        g_menuTargets = nowTargets;
+        lastProbeTime = now;
+        if (mouseMoved || posChanged || (!prevTargets && nowTargets))
+            movedThisUpdate = true;
     }
     if (presses != sentPresses)
     {
@@ -747,7 +777,11 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     if (releases != sentReleases && presses == sentPresses)
     {
         sentReleases = releases;
-        if (pointerClick && widget) CallWidget(ctx, base, sub_8226C3F8, widget, sentX, sentY, 1);
+        if (pointerClick && widget)
+        {
+            CallWidget(ctx, base, sub_8226C3F8, widget, sentX, sentY, 1);
+            g_treeCount = 0;   // the activated button may have destroyed/unloaded the current screen
+        }
         pointerClick = false;
         g_clickAsA = false;
     }
@@ -797,11 +831,16 @@ PPC_FUNC(sub_823C2A78)
     if (ctx.lr == kAbsoluteAimReturn)
     {
         uint32_t shooter = Load32(ctx.r31.u32 + 204);   // r31 = the aim controller (0x8223BD24)
-        // Only aim when the launcher's aim-preview dots vector (+1800..+1804) is populated;
-        // it is empty during Master dialogue bubbles, level intro fly-ins, and ball flight.
-        bool canAim = shooter && Load32(shooter + 1800) != Load32(shooter + 1804);
-        if (canAim) g_aimQueryTime = GetTickCount64();
-        if (canAim && MouseAimOwnsAim())
+        // Keep moving the cannon with the mouse whenever aim dots are populated (including during
+        // ball flight so you can pre-aim the next shot), unless a menu overlay is up over the board.
+        // Only treat the player as actively "aiming" (suppressing menu probes and firing on click)
+        // when the launcher is in the ready-to-fire state (shooter+528 == 3) with a ball loaded
+        // (shooter+1528 != 0); otherwise UpdateAimDots (0x821A8068) leaves +1800..+1804 stale on
+        // the Try Again screen and blocks menu hit-testing.
+        bool hasAimDots = shooter && Load32(shooter + 1800) != Load32(shooter + 1804);
+        bool readyToFire = hasAimDots && Load32(shooter + 528) == 3 && Load32(shooter + 1528) != 0;
+        if (readyToFire) g_aimQueryTime = GetTickCount64();
+        if (hasAimDots && (readyToFire || !g_menuTargets.load()) && MouseAimOwnsAim())
         {
             uint32_t out = ctx.r4.u32;
             if (out)
