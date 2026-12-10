@@ -441,7 +441,7 @@ namespace
     }
 
     // Translated draws: the latest complete frame from the GPU thread (RendererSubmitDraws).
-    bool g_drawReady = false;
+    std::atomic<bool> g_drawReady{ false };
     std::mutex g_drawsLock;
     // Flip pacing (under g_drawsLock): every swap the title requests ends in exactly one flip, in
     // order, so submitted draw lists wait in a queue and each guest flip shows the next one, at
@@ -1282,9 +1282,12 @@ namespace
                 static bool wasBootMenu = false;     // ... and once more when it closes: black, not its last frame
                 bool closing = wasBootMenu && !bootMenu;
                 wasBootMenu = bootMenu;
-                for (int slice = 0; slice < (bootMenu ? 1 : 12) && !fresh; slice++)
+                const bool pollFast = g_showPerf.load(std::memory_order_relaxed);
+                const int sliceMs = (bootMenu || pollFast) ? 4 : 16;
+                const int slices = bootMenu ? 1 : (pollFast ? 12 : 3);
+                for (int slice = 0; slice < slices && !fresh; slice++)
                 {
-                    fresh = g_presentCv.wait_for(lk, std::chrono::milliseconds(4), [&] {
+                    fresh = g_presentCv.wait_for(lk, std::chrono::milliseconds(sliceMs), [&] {
                         return g_requested != g_presented || (!bootMenu && (OverlayBootMenu() || OverlayStartingGame()));
                     });
                     if (!fresh && g_swapChain) g_display.Poll(g_swapChain);
@@ -1445,6 +1448,11 @@ void StartRenderer()
 {
     static std::atomic<bool> started{ false };   // early for the start screen, or at boot
     if (!started.exchange(true)) std::thread(RenderThread).detach();
+}
+
+bool RendererNeedsPreview()
+{
+    return !g_drawReady.load(std::memory_order_acquire) || g_forcePreview;
 }
 
 void RendererWake()

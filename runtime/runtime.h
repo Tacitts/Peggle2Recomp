@@ -126,6 +126,9 @@ void GpuHostVblank();       // gpu.cpp: the host display's vblank (drives the gu
 void GpuHostVblankLost();   // gpu.cpp: back to the guest's own 60 Hz timer
 void GpuWake();             // gpu.cpp: wake the GPU thread immediately after CP_RB_WPTR updates
 void GpuDrainRing();        // gpu.cpp: wait until the GPU thread has consumed kicked-off ring packets
+uint64_t GpuProgressSeq();  // gpu.cpp: monotonic counter incremented on fences, interrupts, and ring advances
+void GpuWaitForProgress(uint64_t& lastSeq);   // gpu.cpp: sleep until GPU progress advances (replaces D3D spin-waits)
+bool RendererNeedsPreview(); // render.cpp: true only when the fallback texture preview is active
 
 // Host keyboard state (input.cpp), fed by the renderer window's key messages.
 void SetHostKey(int vk, bool down);

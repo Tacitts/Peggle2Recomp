@@ -31,8 +31,65 @@ namespace
     constexpr uint32_t kRate = 48000, kFrameSamples = 256, kGuestChannels = 6;
     std::mutex g_outLock;
     std::condition_variable_any g_outReady;
-    std::deque<float> g_out;                     // interleaved stereo, waiting for the device
-    constexpr size_t kMaxQueued = kRate / 5 * 2; // 200 ms: beyond this, drop the oldest samples
+    constexpr size_t kMaxQueuedFrames = kRate / 5;  // 200 ms: beyond this, drop the oldest frames
+    constexpr size_t kRingCapFrames = 16384;        // power-of-2 circular buffer (> kMaxQueuedFrames)
+    constexpr size_t kRingMask = kRingCapFrames - 1;
+    struct StereoRing
+    {
+        std::vector<float> data = std::vector<float>(kRingCapFrames * 2, 0.0f);
+        size_t head = 0, count = 0;                 // in stereo frames
+        size_t Frames() const { return count; }
+        bool Empty() const { return count == 0; }
+        size_t Push(const float* lr, size_t frames)
+        {
+            size_t dropped = 0;
+            if (frames > kMaxQueuedFrames)
+            {
+                dropped += frames - kMaxQueuedFrames;
+                lr += (frames - kMaxQueuedFrames) * 2;
+                frames = kMaxQueuedFrames;
+            }
+            if (count + frames > kMaxQueuedFrames)
+            {
+                size_t drop = count + frames - kMaxQueuedFrames;
+                head = (head + drop) & kRingMask;
+                count -= drop;
+                dropped += drop;
+            }
+            size_t tail = (head + count) & kRingMask;
+            size_t first = std::min(frames, kRingCapFrames - tail);
+            memcpy(data.data() + tail * 2, lr, first * 2 * sizeof(float));
+            if (frames > first)
+                memcpy(data.data(), lr + first * 2, (frames - first) * 2 * sizeof(float));
+            count += frames;
+            return dropped;
+        }
+        size_t Pop(float* dst, size_t maxFrames)
+        {
+            size_t n = std::min(count, maxFrames);
+            if (!n) return 0;
+            size_t first = std::min(n, kRingCapFrames - head);
+            if (dst)
+            {
+                memcpy(dst, data.data() + head * 2, first * 2 * sizeof(float));
+                if (n > first)
+                    memcpy(dst + first * 2, data.data(), (n - first) * 2 * sizeof(float));
+            }
+            head = (head + n) & kRingMask;
+            count -= n;
+            return n;
+        }
+        void KeepNewest(size_t keepFrames)
+        {
+            if (count > keepFrames)
+            {
+                size_t drop = count - keepFrames;
+                head = (head + drop) & kRingMask;
+                count -= drop;
+            }
+        }
+    } g_out;
+    constexpr size_t kMaxQueued = kMaxQueuedFrames * 2;
     constexpr size_t kStartupFrames = kRate / 10; // allow up to 100 ms of pre-roll during the first open
     bool g_startupPending = false;              // guarded by g_outLock
     std::atomic<float> g_peak{ 0 };
@@ -47,7 +104,7 @@ namespace
     size_t QueuedFrames()
     {
         std::lock_guard<std::mutex> lock(g_outLock);
-        return g_out.size() / 2;
+        return g_out.Frames();
     }
 
     void EndStartupWait()
@@ -63,7 +120,7 @@ namespace
     bool WaitForInitialOutput()
     {
         std::unique_lock<std::mutex> lock(g_outLock);
-        if (!g_startupPending || g_out.size() / 2 < kStartupFrames) return false;
+        if (!g_startupPending || g_out.Frames() < kStartupFrames) return false;
         // Pause the producer once at startup. If Windows has no working device, the game
         // must still be able to advance while the endpoint thread tries to reconnect.
         if (!g_outReady.wait_for(lock, std::chrono::milliseconds(750), [] { return !g_startupPending; }))
@@ -77,20 +134,23 @@ namespace
         if (muted) return;
         {
             std::lock_guard<std::mutex> g(g_outLock);
-            g_out.insert(g_out.end(), lr, lr + frames * 2);
-            while (g_out.size() > kMaxQueued) { g_out.pop_front(); g_out.pop_front(); g_droppedFrames++; }
+            size_t dropped = g_out.Push(lr, frames);
+            if (dropped) g_droppedFrames.fetch_add(dropped, std::memory_order_relaxed);
         }
         if (!g_wasapiRunning) g_outReady.notify_one();
     }
 
     // 16-tap Blackman-windowed sinc resampler (48 kHz -> device native rate, e.g. 44.1 kHz)
-    // so Windows WASAPI never invokes its default-quality sample-rate converter.
+    // using a precomputed 64-phase polyphase table (zero per-sample trig calls).
     struct Resampler
     {
         static constexpr int kHalf = 8;
+        static constexpr int kTaps = kHalf * 2;
+        static constexpr int kPhases = 64;
         uint32_t outRate = kRate;
         double step = 1.0, cutoff = 1.0, phase = 0.0;
         std::vector<float> buf;   // interleaved stereo: kHalf lookbehind + pending input frames
+        float table[kPhases + 1][kTaps]{};
 
         void Init(uint32_t targetRate)
         {
@@ -99,6 +159,28 @@ namespace
             cutoff = std::min(1.0, double(outRate) / double(kRate)) * 0.92;
             phase = 0.0;
             buf.assign(size_t(kHalf) * 2, 0.0f);
+            if (outRate != kRate)
+            {
+                constexpr double kPi = 3.14159265358979323846;
+                for (int p = 0; p <= kPhases; p++)
+                {
+                    double frac = double(p) / double(kPhases);
+                    double wSum = 0.0, raw[kTaps];
+                    for (int t = 0; t < kTaps; t++)
+                    {
+                        int j = t - kHalf + 1;
+                        double x = double(j) - frac;
+                        double u = (x + kHalf) / double(kTaps);
+                        double win = 0.42 - 0.5 * std::cos(2.0 * kPi * u) + 0.08 * std::cos(4.0 * kPi * u);
+                        double arg = kPi * cutoff * x;
+                        double sinc = std::fabs(arg) < 1e-9 ? cutoff : std::sin(arg) / (kPi * x);
+                        raw[t] = sinc * win;
+                        wSum += raw[t];
+                    }
+                    double inv = wSum > 1e-9 ? 1.0 / wSum : 1.0;
+                    for (int t = 0; t < kTaps; t++) table[p][t] = float(raw[t] * inv);
+                }
+            }
         }
 
         size_t AvailableOut(size_t queuedInFrames) const
@@ -116,11 +198,7 @@ namespace
             if (outRate == kRate)
             {
                 std::lock_guard<std::mutex> g(g_outLock);
-                UINT32 n = static_cast<UINT32>(std::min<size_t>(g_out.size() / 2, maxOut));
-                auto end = g_out.begin() + n * 2;
-                if (!muted) std::copy(g_out.begin(), end, dst);
-                g_out.erase(g_out.begin(), end);
-                return n;
+                return static_cast<UINT32>(g_out.Pop(muted ? nullptr : dst, maxOut));
             }
             size_t needTotal = size_t(std::ceil(phase + double(maxOut) * step)) + size_t(kHalf * 2) + 2;
             {
@@ -128,39 +206,39 @@ namespace
                 size_t cur = buf.size() / 2;
                 if (needTotal > cur)
                 {
-                    size_t take = std::min<size_t>(g_out.size() / 2, needTotal - cur);
-                    auto end = g_out.begin() + take * 2;
-                    buf.insert(buf.end(), g_out.begin(), end);
-                    g_out.erase(g_out.begin(), end);
+                    size_t take = std::min<size_t>(g_out.Frames(), needTotal - cur);
+                    if (take)
+                    {
+                        buf.resize((cur + take) * 2);
+                        g_out.Pop(buf.data() + cur * 2, take);
+                    }
                 }
             }
             size_t totalFrames = buf.size() / 2;
             UINT32 produced = 0;
-            constexpr double kPi = 3.14159265358979323846;
             while (produced < maxOut)
             {
-                int center = kHalf + int(std::floor(phase));
+                int iPhase = int(std::floor(phase));
+                int center = kHalf + iPhase;
                 if (center + kHalf >= int(totalFrames)) break;
                 if (!muted)
                 {
-                    double frac = phase - std::floor(phase);
-                    double sumL = 0.0, sumR = 0.0, wSum = 0.0;
-                    for (int j = -kHalf + 1; j <= kHalf; j++)
+                    double frac = phase - double(iPhase);
+                    double scaled = frac * double(kPhases);
+                    int p0 = std::clamp(int(scaled), 0, kPhases - 1);
+                    float alpha = std::clamp(float(scaled - double(p0)), 0.0f, 1.0f);
+                    const float* w0 = table[p0];
+                    const float* w1 = table[p0 + 1];
+                    const float* s = &buf[size_t(center - kHalf + 1) * 2];
+                    float sumL = 0.0f, sumR = 0.0f;
+                    for (int t = 0; t < kTaps; t++)
                     {
-                        double x = double(j) - frac;
-                        double u = (x + kHalf) / double(2 * kHalf);
-                        double win = 0.42 - 0.5 * std::cos(2.0 * kPi * u) + 0.08 * std::cos(4.0 * kPi * u);
-                        double arg = kPi * cutoff * x;
-                        double sinc = std::fabs(arg) < 1e-9 ? cutoff : std::sin(arg) / (kPi * x);
-                        double w = sinc * win;
-                        const float* s = &buf[size_t(center + j) * 2];
-                        sumL += w * s[0];
-                        sumR += w * s[1];
-                        wSum += w;
+                        float w = w0[t] + (w1[t] - w0[t]) * alpha;
+                        sumL += w * s[t * 2];
+                        sumR += w * s[t * 2 + 1];
                     }
-                    double inv = wSum > 1e-9 ? 1.0 / wSum : 1.0;
-                    dst[produced * 2] = std::clamp(float(sumL * inv), -1.0f, 1.0f);
-                    dst[produced * 2 + 1] = std::clamp(float(sumR * inv), -1.0f, 1.0f);
+                    dst[produced * 2] = std::clamp(sumL, -1.0f, 1.0f);
+                    dst[produced * 2 + 1] = std::clamp(sumR, -1.0f, 1.0f);
                 }
                 phase += step;
                 produced++;
@@ -240,12 +318,12 @@ namespace
         const size_t bufIn = size_t(std::ceil(double(bufferFrames) * double(kRate) / double(outRate)));
         {
             std::unique_lock<std::mutex> lock(g_outLock);
-            if (!g_outReady.wait(lock, stop, [] { return !g_out.empty(); })) return S_OK;
+            if (!g_outReady.wait(lock, stop, [] { return !g_out.Empty(); })) return S_OK;
             const size_t target = std::min(kMaxQueued / 2, bufIn + reserveIn);
-            g_outReady.wait_for(lock, stop, std::chrono::milliseconds(250), [target] { return g_out.size() / 2 >= target; });
+            g_outReady.wait_for(lock, stop, std::chrono::milliseconds(250), [target] { return g_out.Frames() >= target; });
             // Resume with recent audio after an outage instead of replaying the whole backlog.
-            if (!g_startupPending && g_out.size() / 2 > target + kFrameSamples)
-                g_out.erase(g_out.begin(), g_out.end() - target * 2);
+            if (!g_startupPending && g_out.Frames() > target + kFrameSamples)
+                g_out.KeepNewest(target);
         }
         if (stop.stop_requested()) return S_OK;
         // If the guest is still loading, prime with what's ready and cover only the
@@ -545,24 +623,32 @@ IMPORT(XAudioUnregisterRenderDriverClient)
 // XAudioSubmitRenderDriverFrame(u32 driver, f32* samples /* 6 channels x 256, planar, big-endian */)
 IMPORT(XAudioSubmitRenderDriverFrame)
 {
-    g_framesSubmitted++;
+    g_framesSubmitted.fetch_add(1, std::memory_order_relaxed);
     if (uint32_t p = ctx.r4.u32)
     {
+        const uint8_t* src = GuestPtr(p);
+        const uint32_t client = ctx.r3.u32 & 0xFFFF;
         std::lock_guard<std::mutex> g(g_mixLock);
         g_mixHasData = true;
-        for (uint32_t i = 0; i < kGuestChannels * kFrameSamples; i++)
+        for (uint32_t ch = 0; ch < kGuestChannels; ch++)
         {
-            uint32_t bits = Load32(p + i * 4);
-            float f;
-            memcpy(&f, &bits, 4);
-            if (std::isfinite(f))
+            const uint8_t* cs = src + size_t(ch) * kFrameSamples * 4;
+            float* dst = g_mix + ch * kFrameSamples;
+            float chPeak = client < 4 ? g_clientPeak[client][ch] : 0.0f;
+            for (uint32_t i = 0; i < kFrameSamples; i++)
             {
-                g_mix[i] += f;
-                uint32_t client = ctx.r3.u32 & 0xFFFF;
-                if (client < 4) g_clientPeak[client][i / kFrameSamples] = std::max(g_clientPeak[client][i / kFrameSamples], std::fabs(f));
+                uint32_t raw;
+                memcpy(&raw, cs + size_t(i) * 4, 4);
+                uint32_t bits = __builtin_bswap32(raw);
+                if ((bits & 0x7F800000u) == 0x7F800000u) continue;   // skip NaN/Inf
+                float f;
+                memcpy(&f, &bits, 4);
+                dst[i] += f;
+                float af = std::fabs(f);
+                if (af > chPeak) chPeak = af;
             }
+            if (client < 4) g_clientPeak[client][ch] = chPeak;
         }
-        g_mixHasData = true;
     }
     ctx.r3.u64 = 0;
 }

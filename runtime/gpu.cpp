@@ -14,6 +14,7 @@
 bool IntroSkipHidingScreen();   // skip_intro.cpp
 #include "frame_stats.h"
 #include <windows.h>
+#include <intrin.h>
 #include "xenos.h"
 
 #include <algorithm>
@@ -47,14 +48,15 @@ namespace
     GuestTextureInfo g_frameBest{};      // largest texture bound by a draw this frame
     uint64_t g_frameBestArea = 0;
     std::atomic<uint64_t> g_draws{ 0 };
-    uint32_t g_frameDraws = 0;
+    std::atomic<uint32_t> g_frameDraws{ 0 };
 
     uint32_t* RegsPtr();
 
     void OnDraw()
     {
-        g_draws++;
-        g_frameDraws++;
+        g_draws.fetch_add(1, std::memory_order_relaxed);
+        g_frameDraws.fetch_add(1, std::memory_order_relaxed);
+        if (!RendererNeedsPreview()) return;
         const uint32_t* regs = RegsPtr();
         std::lock_guard<std::mutex> g(g_frameLock);
         for (uint32_t slot = 0; slot < 32; slot++)
@@ -146,18 +148,39 @@ namespace
         vs.fetchSlot = slot;
         vs.data.resize(size_t(dwords) * 4);
         const uint8_t* src = GuestPtr(PhysToGuest(address));
-        for (uint32_t i = 0; i < dwords; i++)
+        uint8_t* dst = vs.data.data();
+        switch (endian)   // to little-endian, as the GPU would read it
         {
-            uint8_t b[4];
-            memcpy(b, src + i * 4, 4);
-            uint8_t* d = vs.data.data() + i * 4;
-            switch (endian)   // to little-endian, as the GPU would read it
+        case 0:
+            memcpy(dst, src, size_t(dwords) * 4);
+            break;
+        case 1:   // 8in16
+            for (uint32_t i = 0; i < dwords; i++)
             {
-            case 1: d[0] = b[1]; d[1] = b[0]; d[2] = b[3]; d[3] = b[2]; break;   // 8in16
-            case 2: d[0] = b[3]; d[1] = b[2]; d[2] = b[1]; d[3] = b[0]; break;   // 8in32
-            case 3: d[0] = b[2]; d[1] = b[3]; d[2] = b[0]; d[3] = b[1]; break;   // 16in32
-            default: memcpy(d, b, 4); break;
+                uint32_t v;
+                memcpy(&v, src + size_t(i) * 4, 4);
+                v = ((v >> 8) & 0x00FF00FFu) | ((v << 8) & 0xFF00FF00u);
+                memcpy(dst + size_t(i) * 4, &v, 4);
             }
+            break;
+        case 2:   // 8in32
+            for (uint32_t i = 0; i < dwords; i++)
+            {
+                uint32_t v;
+                memcpy(&v, src + size_t(i) * 4, 4);
+                v = __builtin_bswap32(v);
+                memcpy(dst + size_t(i) * 4, &v, 4);
+            }
+            break;
+        case 3:   // 16in32
+            for (uint32_t i = 0; i < dwords; i++)
+            {
+                uint32_t v;
+                memcpy(&v, src + size_t(i) * 4, 4);
+                v = (v >> 16) | (v << 16);
+                memcpy(dst + size_t(i) * 4, &v, 4);
+            }
+            break;
         }
         out.push_back(std::move(vs));
     }
@@ -181,6 +204,52 @@ namespace
     struct BinkCleanPlane { std::shared_ptr<const TextureSnapshot> snap; uint64_t frame = 0; };
     std::unordered_map<uint32_t, BinkCleanPlane> g_binkCleanPlanes;   // guest addr -> latest clean Bink plane
 
+    // Recycle large uncached movie plane buffers instead of hitting VirtualAlloc/VirtualFree
+    // 60+ times/sec during 720p Bink playback (Y plane is ~921 KB > 512 KB NT heap threshold).
+    // Intentionally immortal singleton so cross-TU TextureSnapshot destructors at process exit
+    // can never touch a destroyed mutex/vector.
+    struct PlanePool
+    {
+        std::mutex lock;
+        std::vector<std::vector<uint8_t>> bufs;
+    };
+    PlanePool& BinkPlanePool()
+    {
+        static auto* pool = new PlanePool();
+        return *pool;
+    }
+
+    std::shared_ptr<TextureSnapshot> AllocPooledSnapshot(size_t bytes)
+    {
+        std::vector<uint8_t> buf;
+        {
+            auto& pool = BinkPlanePool();
+            std::lock_guard<std::mutex> g(pool.lock);
+            for (size_t i = 0; i < pool.bufs.size(); i++)
+            {
+                if (pool.bufs[i].capacity() >= bytes && pool.bufs[i].capacity() <= bytes * 2 + 4096)
+                {
+                    buf = std::move(pool.bufs[i]);
+                    pool.bufs[i] = std::move(pool.bufs.back());
+                    pool.bufs.pop_back();
+                    break;
+                }
+            }
+        }
+        buf.resize(bytes);
+        auto* raw = new TextureSnapshot{};
+        raw->data = std::move(buf);
+        return std::shared_ptr<TextureSnapshot>(raw, [](TextureSnapshot* p) {
+            if (p->data.capacity() >= 65536)
+            {
+                auto& pool = BinkPlanePool();
+                std::lock_guard<std::mutex> g(pool.lock);
+                if (pool.bufs.size() < 16) pool.bufs.push_back(std::move(p->data));
+            }
+            delete p;
+        });
+    }
+
     std::shared_ptr<const TextureSnapshot> SnapshotTexture(const uint32_t* f, bool cache = true)
     {
         GuestTextureInfo t{};
@@ -199,9 +268,9 @@ namespace
         const uint8_t* p = GuestPtr(t.address);
         if (!cache)
         {
-            auto plane = std::make_shared<TextureSnapshot>();
+            auto plane = AllocPooledSnapshot(bytes);
             plane->address = t.address;
-            plane->data.assign(p, p + bytes);
+            memcpy(plane->data.data(), p, bytes);
             return plane;
         }
         // If a non-Bink draw still has an active Bink movie plane left bound in a fetch slot
@@ -435,7 +504,21 @@ namespace
     std::condition_variable g_drainCv;
     std::atomic<uint32_t> g_readPtrAtomic{ 0 };
     std::atomic<bool> g_ringBusy{ false };
+    std::mutex g_progressLock;
+    std::condition_variable g_progressCv;
+    std::atomic<uint64_t> g_gpuProgressSeq{ 0 };
+    std::atomic<uint32_t> g_progressWaiters{ 0 };
     thread_local bool t_onGpuThread = false;
+
+    void NotifyGpuProgress()
+    {
+        g_gpuProgressSeq.fetch_add(1, std::memory_order_seq_cst);
+        if (g_progressWaiters.load(std::memory_order_seq_cst) != 0)
+        {
+            { std::lock_guard<std::mutex> lk(g_progressLock); }
+            g_progressCv.notify_all();
+        }
+    }
 
     uint32_t PhysToGuest(uint32_t phys) { return 0xA0000000u | (phys & 0x1FFFFFFFu); }
 
@@ -474,7 +557,8 @@ namespace
         // set it to the target (PM4_INTERRUPT cpu mask; vblank uses CPU 2).
         Store8(c.r13.u32 + 0x10C, uint8_t(cpu));
         CallGuest(c, cb);
-        g_interrupts++;
+        g_interrupts.fetch_add(1, std::memory_order_relaxed);
+        NotifyGpuProgress();
     }
 
     // Fire vblank (source 0) when due. Called from the command loop and from inside waits so
@@ -557,7 +641,8 @@ namespace
             {
                 // Scratch registers mirror to memory: a common fence mechanism.
                 Store32(PhysToGuest(g_regs[REG_SCRATCH_ADDR] + n * 4), value);
-                g_fences++;
+                g_fences.fetch_add(1, std::memory_order_relaxed);
+                NotifyGpuProgress();
             }
         }
     }
@@ -645,11 +730,15 @@ namespace
 
     void ExecutePacket(Reader& r, int depth)
     {
+        static const bool gpuStats = getenv("PEGGLE2_GPU_STATS") != nullptr;
         uint32_t headerPos = r.pos;
         uint32_t header = r.Read();
-        g_packets++;
-        if ((header >> 30) == 3) g_opHist[(header >> 8) & 0x7F]++;
-        else if ((header >> 30) == 0) g_regBlockHist[((header & 0x7FFF) >> 12) & 15]++;
+        g_packets.fetch_add(1, std::memory_order_relaxed);
+        if (gpuStats)
+        {
+            if ((header >> 30) == 3) g_opHist[(header >> 8) & 0x7F].fetch_add(1, std::memory_order_relaxed);
+            else if ((header >> 30) == 0) g_regBlockHist[((header & 0x7FFF) >> 12) & 15].fetch_add(1, std::memory_order_relaxed);
+        }
         {
             // Peek at the first three payload dwords for the history (no consumption).
             Reader peek = r;
@@ -697,13 +786,36 @@ namespace
             (void)wait;
             auto start = std::chrono::steady_clock::now();
             bool warned = false;
+            uint32_t spins = 0;
             for (;;)
             {
                 SyncCpuRegisterWrites();
                 uint32_t v = (info & 0x10) ? GpuRead(poll) : ReadRegister(poll);
                 if (Compare(info, v & mask, ref)) break;
                 TickVblank();
-                std::this_thread::yield();
+                SyncCpuRegisterWrites();
+                v = (info & 0x10) ? GpuRead(poll) : ReadRegister(poll);
+                if (Compare(info, v & mask, ref)) break;
+                if (spins < 2)
+                {
+                    ++spins;
+                    _mm_pause();
+                    continue;
+                }
+                DWORD waitMs = 1;
+                if (!IntroSkipHidingScreen())
+                {
+                    if (g_hostVblankMode.load(std::memory_order_relaxed))
+                    {
+                        waitMs = 2;   // GpuHostVblank() and GpuWake() wake this event immediately
+                    }
+                    else
+                    {
+                        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(g_nextVblank - std::chrono::steady_clock::now()).count();
+                        waitMs = DWORD(std::clamp<long long>(rem, 1, 2));
+                    }
+                }
+                WaitForSingleObject(g_gpuWake, waitMs);
                 if (!warned && std::chrono::steady_clock::now() - start > std::chrono::seconds(2))
                 {
                     Log("[gpu] WAIT_REG_MEM still waiting: %s 0x%08X & 0x%X func %u ref 0x%X (value 0x%X)",
@@ -739,14 +851,16 @@ namespace
         {
             uint32_t addr = r.Read();
             for (uint32_t i = 1; i < count; i++) GpuWrite(addr + (i - 1) * 4, r.Read());
-            g_fences++;
+            g_fences.fetch_add(1, std::memory_order_relaxed);
+            NotifyGpuProgress();
             break;
         }
         case PM4_EVENT_WRITE_SHD:
         {
             uint32_t initiator = r.Read(), addr = r.Read(), value = r.Read();
             GpuWrite(addr, (initiator >> 31) ? uint32_t(g_vblanks.load()) : value);
-            g_fences++;
+            g_fences.fetch_add(1, std::memory_order_relaxed);
+            NotifyGpuProgress();
             break;
         }
         case PM4_INTERRUPT:
@@ -781,7 +895,7 @@ namespace
             // DRAW_INDX_2: dword0 VGT_DRAW_INITIATOR, then immediate indices.
             if (opcode == PM4_DRAW_INDX) r.Read();
             uint32_t initiator = r.Read();
-            RecordDrawKind(initiator, opcode == PM4_DRAW_INDX_2);
+            if (gpuStats) RecordDrawKind(initiator, opcode == PM4_DRAW_INDX_2);
             RecordDraw(initiator);
             OnDraw();   // texture preview bookkeeping
             break;
@@ -880,13 +994,26 @@ namespace
                     g_ringBusy.store(false, std::memory_order_release);
                 }
                 g_drainCv.notify_all();
+                NotifyGpuProgress();
             }
             TickVblank();
             uint32_t wptrAfter = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % (g_ringDwords ? g_ringDwords : 1);
             if (g_ringDwords && wptrAfter != g_readPtr) continue;
-            // Idle: wake at once for a host vblank or ring kickoff, otherwise poll every ~1 ms
-            // (timeBeginPeriod(1) is set at startup).
-            WaitForSingleObject(g_gpuWake, 1);
+            // Idle: wake at once for a host vblank or ring kickoff.
+            DWORD idleMs = 1;
+            if (!IntroSkipHidingScreen())
+            {
+                if (g_hostVblankMode.load(std::memory_order_relaxed))
+                {
+                    idleMs = 4;
+                }
+                else
+                {
+                    auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(g_nextVblank - std::chrono::steady_clock::now()).count();
+                    idleMs = DWORD(std::clamp<long long>(rem, 1, 4));
+                }
+            }
+            WaitForSingleObject(g_gpuWake, idleMs);
         }
     }
 
@@ -916,6 +1043,29 @@ void GpuDrainRing()
         uint32_t curWptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
         return g_readPtrAtomic.load(std::memory_order_acquire) == curWptr && !g_ringBusy.load(std::memory_order_acquire);
     });
+}
+uint64_t GpuProgressSeq() { return g_gpuProgressSeq.load(std::memory_order_acquire); }
+void GpuWaitForProgress(uint64_t& lastSeq)
+{
+    if (t_onGpuThread) return;
+    uint64_t cur = g_gpuProgressSeq.load(std::memory_order_acquire);
+    if (cur != lastSeq) { lastSeq = cur; return; }
+    // Only poke the GPU event if there are actually unconsumed ring packets waiting.
+    if (g_ringDwords)
+    {
+        uint32_t wptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
+        if (wptr != g_readPtrAtomic.load(std::memory_order_acquire))
+            SetEvent(g_gpuWake);
+    }
+    g_progressWaiters.fetch_add(1, std::memory_order_seq_cst);
+    {
+        std::unique_lock<std::mutex> lk(g_progressLock);
+        g_progressCv.wait_for(lk, std::chrono::milliseconds(8), [&] {
+            return g_gpuProgressSeq.load(std::memory_order_seq_cst) != lastSeq;
+        });
+    }
+    g_progressWaiters.fetch_sub(1, std::memory_order_release);
+    lastSeq = g_gpuProgressSeq.load(std::memory_order_acquire);
 }
 
 // ---- Display queries ---------------------------------------------------------------------------
@@ -1139,15 +1289,14 @@ IMPORT(VdSwap)
         Log("[gpu] VdSwap #%u front buffer fetch: %08X %08X %08X %08X %08X %08X", n, Load32(fetch), Load32(fetch + 4),
             Load32(fetch + 8), Load32(fetch + 12), Load32(fetch + 16), Load32(fetch + 20));
     // Hand the frame's main texture to the renderer, then start a new frame.
-    GuestTextureInfo best;
-    uint32_t frameDraws;
+    GuestTextureInfo best{};
+    uint32_t frameDraws = g_frameDraws.exchange(0, std::memory_order_relaxed);
+    if (RendererNeedsPreview())
     {
         std::lock_guard<std::mutex> g(g_frameLock);
         best = g_frameBest;
-        frameDraws = g_frameDraws;
         g_frameBest = {};
         g_frameBestArea = 0;
-        g_frameDraws = 0;
     }
     RendererPresent(best.address ? &best : nullptr);
     SetEvent(g_gpuWake);   // wake the GPU thread immediately instead of waiting for its 1 ms poll
