@@ -97,7 +97,6 @@ static uint32_t GuestFuncForHost(uintptr_t rip)
 // the nearest such comment at or above the line is the guest instruction being executed.
 static std::mutex g_symLock;
 static bool g_symReady = false;
-static std::unordered_map<std::string, std::vector<std::string>> g_sourceCache;
 
 static std::string GuestInsnForHost(uintptr_t rip)
 {
@@ -114,28 +113,33 @@ static std::string GuestInsnForHost(uintptr_t rip)
     if (!SymGetLineFromAddr64(GetCurrentProcess(), rip, &disp, &line)) return {};
     std::string file = line.FileName;
     if (file.find("ppc_recomp") == std::string::npos) return {};
-    auto& lines = g_sourceCache[file];
-    if (lines.empty())
+    FILE* f = fopen(file.c_str(), "rb");
+    if (!f) return {};
+    // Keep only the last matching "// XXXXXXXX ..." comment within 200 lines above line.LineNumber
+    // so we never cache multi-megabyte generated C++ files in host RAM.
+    std::string best;
+    DWORD target = line.LineNumber;
+    DWORD minLine = target > 200 ? target - 200 : 1;
+    char buf[1024];
+    DWORD curLine = 1;
+    while (curLine <= target && fgets(buf, sizeof(buf), f))
     {
-        FILE* f = fopen(file.c_str(), "rb");
-        if (!f) return {};
-        std::string cur;
-        for (int ch; (ch = fgetc(f)) != EOF;)
+        if (curLine >= minLine)
         {
-            if (ch == '\n') { lines.push_back(cur); cur.clear(); }
-            else if (ch != '\r') cur.push_back(char(ch));
+            if (const char* p = strstr(buf, "// "))
+            {
+                size_t len = strlen(p);
+                while (len > 0 && (p[len - 1] == '\n' || p[len - 1] == '\r')) --len;
+                if (len > 11 && isxdigit((unsigned char)p[3]) && p[11] == ' ')
+                    best.assign(p + 3, len - 3);
+            }
         }
-        lines.push_back(cur);
-        fclose(f);
+        // Only advance line counter on full lines (long lines split across fgets stay on same line).
+        size_t n = strlen(buf);
+        if (n > 0 && buf[n - 1] == '\n') ++curLine;
     }
-    for (int i = int(line.LineNumber) - 1; i >= 0 && i > int(line.LineNumber) - 200; i--)
-    {
-        const std::string& s = lines[size_t(i)];
-        size_t p = s.find("// ");
-        if (p != std::string::npos && s.size() > p + 11 && isxdigit((unsigned char)s[p + 3]) && s[p + 11] == ' ')
-            return s.substr(p + 3);
-    }
-    return {};
+    fclose(f);
+    return best;
 }
 
 // Log the guest call chain for a host CONTEXT (shared by the crash handler and hooks).
@@ -856,13 +860,23 @@ static int RunMain(int argc, char** argv)
     Log("[boot] MMIO window 0x%08X-0x%08X backed by plain memory (no GPU/XMA emulation yet)", kMmioBase, kMmioBase + kMmioSize - 1);
 
     InitImports(xex.data(), xex.size());
+    // Release boot-only XEX and parsed image buffers (~18 MB) before entering the title loop.
+    uint32_t entryPoint = uint32_t(image.entry_point);
+    xex.clear();
+    xex.shrink_to_fit();
+    image = {};
 
-    StartWatchdog(10);
+    // Watchdog samples running threads with dbghelp (loading the 96 MB PDB); opt-in only.
+    if (const char* w = getenv("PEGGLE2_WATCHDOG"); w && *w && *w != '0')
+    {
+        int period = atoi(w);
+        StartWatchdog(period > 0 ? period : 10);
+    }
     StartRenderer();
 
     PPCContext ctx{};
     InitGuestThread(ctx, 1024 * 1024, 1);
-    Log("[boot] calling _xstart (0x%08zX)", image.entry_point);
+    Log("[boot] calling _xstart (0x%08X)", entryPoint);
     _xstart(ctx, g_base);
     Log("[boot] _xstart returned (r3 = 0x%08X)", ctx.r3.u32);
     return 0;

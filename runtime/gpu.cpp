@@ -193,16 +193,45 @@ namespace
     struct SnapshotEntry
     {
         uint64_t sample = 0;
-        std::shared_ptr<const TextureSnapshot> snap;
+        std::shared_ptr<const TextureSnapshot> snap;   // full copy, held only briefly after creation/change
+        std::shared_ptr<const TextureSnapshot> token;  // 0-byte {address, id} token for steady-state cache hits
         uint64_t dynamicUntil = 0;     // GPU frame until which the texture counts as dynamic
         uint64_t copiedFrame = ~0ull;  // GPU frame of the last copy
         uint64_t hashFrame = ~0ull;    // GPU frame of the last full hash
     };
     uint64_t g_gpuFrame = 0;           // swap markers seen
+    uint64_t g_nextSnapshotId = 1;     // monotonic content generation id (GPU thread only)
     constexpr uint64_t kDynamicFrames = 300;
     std::unordered_map<uint64_t, SnapshotEntry> g_snapshots;   // (address, size) -> latest copy
+    std::mutex g_reusedPhysLock;
+    std::atomic<bool> g_reusedPhysPending{ false };
+    std::vector<std::pair<uint32_t, uint32_t>> g_reusedPhys;   // [guestStart, guestEnd) reused in PhysicalAllocator
+
+    void DrainReusedPhysical()
+    {
+        if (!g_reusedPhysPending.load(std::memory_order_acquire)) return;
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        {
+            std::lock_guard<std::mutex> g(g_reusedPhysLock);
+            ranges.swap(g_reusedPhys);
+            g_reusedPhysPending.store(false, std::memory_order_release);
+        }
+        if (ranges.empty() || g_snapshots.empty()) return;
+        for (auto it = g_snapshots.begin(); it != g_snapshots.end();)
+        {
+            uint64_t a0 = it->first >> 32;
+            uint64_t a1 = a0 + (it->first & 0xFFFFFFFFu);
+            bool hit = false;
+            for (auto [r0, r1] : ranges)
+                if (a0 < r1 && a1 > r0) { hit = true; break; }
+            if (hit) it = g_snapshots.erase(it);
+            else ++it;
+        }
+    }
     struct BinkCleanPlane { std::shared_ptr<const TextureSnapshot> snap; uint64_t frame = 0; };
     std::unordered_map<uint32_t, BinkCleanPlane> g_binkCleanPlanes;   // guest addr -> latest clean Bink plane
+    std::shared_ptr<const DrawRecord> g_lastMovieFrame;
+    uint64_t g_lastMovieDraw = 0;
 
     // Recycle large uncached movie plane buffers instead of hitting VirtualAlloc/VirtualFree
     // 60+ times/sec during 720p Bink playback (Y plane is ~921 KB > 512 KB NT heap threshold).
@@ -217,6 +246,17 @@ namespace
     {
         static auto* pool = new PlanePool();
         return *pool;
+    }
+
+    void ClearBinkPlanePool()
+    {
+        auto& pool = BinkPlanePool();
+        std::lock_guard<std::mutex> g(pool.lock);
+        if (!pool.bufs.empty())
+        {
+            pool.bufs.clear();
+            pool.bufs.shrink_to_fit();
+        }
     }
 
     std::shared_ptr<TextureSnapshot> AllocPooledSnapshot(size_t bytes)
@@ -238,6 +278,7 @@ namespace
         }
         buf.resize(bytes);
         auto* raw = new TextureSnapshot{};
+        raw->id = g_nextSnapshotId++;
         raw->data = std::move(buf);
         return std::shared_ptr<TextureSnapshot>(raw, [](TextureSnapshot* p) {
             if (p->data.capacity() >= 65536)
@@ -282,8 +323,10 @@ namespace
                 return bit->second.snap;
             if (g_gpuFrame - bit->second.frame > 2) g_binkCleanPlanes.erase(bit);
         }
+        DrainReusedPhysical();
         auto& e = g_snapshots[(uint64_t(t.address) << 32) | bytes];
-        if (e.hashFrame == g_gpuFrame && e.snap) return e.snap;   // already checked this frame
+        if (e.hashFrame == g_gpuFrame && (e.snap || e.token))
+            return e.snap ? e.snap : e.token;   // already checked this frame
         e.hashFrame = g_gpuFrame;
         // Change detection: small textures (<= 256 KB) are hashed in full (once per frame);
         // larger ones (atlases, movie planes) by 64 sampled 16-byte spots to avoid hashing
@@ -309,10 +352,11 @@ namespace
                 for (int k = 0; k < 16 && at + k < bytes; k++) { h ^= p[at + k]; h *= 1099511628211ull; }
             }
         }
-        bool changed = e.snap && e.sample != h;
+        bool hasEntry = e.snap || e.token;
+        bool changed = hasEntry && e.sample != h;
         if (changed) e.dynamicUntil = g_gpuFrame + kDynamicFrames;
         bool dynamicRefresh = g_gpuFrame <= e.dynamicUntil && e.copiedFrame != g_gpuFrame;
-        if (!e.snap || changed || dynamicRefresh)
+        if (!hasEntry || changed || dynamicRefresh)
         {
             e.copiedFrame = g_gpuFrame;
             auto snap = std::make_shared<TextureSnapshot>();
@@ -339,18 +383,28 @@ namespace
                      std::chrono::steady_clock::now() < until;)
                     std::this_thread::yield();
             }
-            if (changedDuringCopy && e.snap)
+            if (changedDuringCopy && hasEntry)
             {
                 if (++torn <= 5 || (torn % 500) == 0)
                     Log("[gpu] texture %08X (%ux%u fmt %u) was being written while copied: kept the previous copy (%llu times)",
                         t.address, t.width, t.height, t.format, (unsigned long long)torn);
                 e.copiedFrame = ~0ull;   // copy again next frame
-                return e.snap;
+                return e.snap ? e.snap : e.token;
             }
+            snap->id = g_nextSnapshotId++;
+            auto tok = std::make_shared<TextureSnapshot>();
+            tok->address = t.address;
+            tok->id = snap->id;
             e.snap = std::move(snap);
+            e.token = std::move(tok);
             e.sample = h;
+            return e.snap;
         }
-        return e.snap;
+        // Static texture already uploaded: release the multi-MB CPU copy after a few frames and
+        // pass the 0-byte {address, id} token instead so draw.cpp hits its cache with ~0 host RAM.
+        if (e.snap && e.copiedFrame != ~0ull && g_gpuFrame >= e.copiedFrame && g_gpuFrame - e.copiedFrame >= 4)
+            e.snap.reset();
+        return e.snap ? e.snap : e.token;
     }
 
     void RecordDraw(uint32_t initiator)
@@ -383,12 +437,10 @@ namespace
         {
             // Capture all Bink YUV(A) planes together so planes can never come from different
             // movie frames or tear mid-decode.
-            static std::shared_ptr<const DrawRecord> lastMovieFrame;
-            static uint64_t lastMovieDraw = 0;
             static uint64_t movieFallbacks = 0;
-            if (g_gpuFrame - lastMovieDraw > 1 || (lastMovieFrame && lastMovieFrame->psHash != rec->psHash))
-                lastMovieFrame.reset();
-            lastMovieDraw = g_gpuFrame;
+            if (g_gpuFrame - g_lastMovieDraw > 1 || (g_lastMovieFrame && g_lastMovieFrame->psHash != rec->psHash))
+                g_lastMovieFrame.reset();
+            g_lastMovieDraw = g_gpuFrame;
             bool stable = false;
             for (int attempt = 0; attempt < 4 && !stable; ++attempt)
             {
@@ -409,11 +461,11 @@ namespace
             }
             if (stable)
             {
-                if (lastMovieFrame)
+                if (g_lastMovieFrame)
                 {
                     for (unsigned slot = 0; slot < moviePlanes; ++slot)
                     {
-                        const auto& previous = lastMovieFrame->textures[slot];
+                        const auto& previous = g_lastMovieFrame->textures[slot];
                         const auto& current = rec->textures[slot];
                         if (previous && current && previous->address == current->address && previous->data == current->data)
                             rec->textures[slot] = previous;
@@ -422,17 +474,17 @@ namespace
                 for (unsigned slot = 0; slot < moviePlanes; ++slot)
                     if (rec->textures[slot])
                         g_binkCleanPlanes[rec->textures[slot]->address] = { rec->textures[slot], g_gpuFrame };
-                lastMovieFrame = rec;
+                g_lastMovieFrame = rec;
             }
             else
             {
                 if (++movieFallbacks <= 5 || (movieFallbacks % 100) == 0)
                     Log("[gpu] Bink %u-plane frame was being written while copied: kept previous frame (%llu times)",
                         moviePlanes, (unsigned long long)movieFallbacks);
-                if (!lastMovieFrame) return;
+                if (!g_lastMovieFrame) return;
                 for (unsigned slot = 0; slot < moviePlanes; ++slot)
-                    rec->textures[slot] = lastMovieFrame->textures[slot];
-                memcpy(rec->fetch, lastMovieFrame->fetch, moviePlanes * 6 * sizeof(uint32_t));
+                    rec->textures[slot] = g_lastMovieFrame->textures[slot];
+                memcpy(rec->fetch, g_lastMovieFrame->fetch, moviePlanes * 6 * sizeof(uint32_t));
             }
         }
         else
@@ -938,6 +990,37 @@ namespace
                 uint32_t frontBuffer = r.Read();   // physical address VdSwap displays
                 RendererSubmitDraws(std::move(g_frameDrawList), frontBuffer);
                 g_frameDrawList = {};
+                // Release Bink plane buffers shortly after a movie finishes playing.
+                if ((g_gpuFrame % 60) == 0)
+                {
+                    for (auto it = g_binkCleanPlanes.begin(); it != g_binkCleanPlanes.end();)
+                    {
+                        if (g_gpuFrame - it->second.frame > 4) it = g_binkCleanPlanes.erase(it);
+                        else ++it;
+                    }
+                    if (g_lastMovieFrame && g_gpuFrame - g_lastMovieDraw > 10)
+                        g_lastMovieFrame.reset();
+                    if (g_gpuFrame - g_lastMovieDraw > 60)
+                        ClearBinkPlanePool();
+                }
+                // Drop full CPU snapshot byte buffers a few frames after upload (keep 0-byte tokens)
+                // and evict snapshot entries unused for > 600 frames.
+                if ((g_gpuFrame % 15) == 0)
+                {
+                    bool evict = (g_gpuFrame % 300) == 0;
+                    for (auto it = g_snapshots.begin(); it != g_snapshots.end();)
+                    {
+                        if (evict && g_gpuFrame >= it->second.hashFrame && g_gpuFrame - it->second.hashFrame > 600)
+                        {
+                            it = g_snapshots.erase(it);
+                            continue;
+                        }
+                        if (it->second.snap && it->second.copiedFrame != ~0ull &&
+                            g_gpuFrame >= it->second.copiedFrame && g_gpuFrame - it->second.copiedFrame >= 4)
+                            it->second.snap.reset();
+                        ++it;
+                    }
+                }
             }
             break;
         default:   // ME_INIT, EVENT_WRITE(_EXT/_ZPD), constants, state: skipped
@@ -1020,6 +1103,17 @@ namespace
     void StartGpu() { std::call_once(g_startOnce, [] { std::thread(GpuThread).detach(); }); }
 
     uint32_t* RegsPtr() { return g_regs; }
+}
+
+void GpuNotifyPhysicalReused(uint32_t physBase, uint32_t size)
+{
+    if (!size) return;
+    uint32_t lo = 0xA0000000u | (physBase & 0x1FFFFFFFu);
+    uint64_t hi64 = uint64_t(lo) + size;
+    uint32_t hi = hi64 > 0xC0000000ull ? 0xC0000000u : uint32_t(hi64);
+    std::lock_guard<std::mutex> g(g_reusedPhysLock);
+    g_reusedPhys.emplace_back(lo, hi);
+    g_reusedPhysPending.store(true, std::memory_order_release);
 }
 
 // Render thread's vblank thread: one call per host display vblank (60 Hz displays only).

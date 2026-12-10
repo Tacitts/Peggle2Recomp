@@ -1,6 +1,9 @@
 // Guest address space and simple allocators.
 #include "runtime.h"
+#include "xenos.h"
 
+#include <algorithm>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -49,20 +52,180 @@ namespace
         }
     };
 
-    // Next-fit coalescing free-list allocator for the 512 MB physical region (0xA0000000-0xC0000000).
-    // Next-fit preserves bump-like temporal spacing so recently freed GPU buffers aren't immediately
-    // overwritten while the render thread is still finishing a previous frame.
+    // First-fit coalescing free-list allocator for guest virtual memory (0x40000000-0x7C000000).
+    // All ranges in freeBlocks are guaranteed uncommitted (MEM_RESERVE), so committing on Alloc
+    // yields OS-zeroed demand-zero pages without faulting untouched pages into physical RAM.
+    struct VirtualAllocator
+    {
+        static constexpr uint32_t kBase = 0x40000000u;
+        static constexpr uint32_t kLimit = 0x7C000000u;
+        static constexpr uint32_t kSize = kLimit - kBase;
+
+        std::mutex lock;
+        std::map<uint32_t, uint32_t> freeBlocks{ { kBase, kSize } };
+
+        void InsertFreeLocked(uint32_t base, uint32_t size)
+        {
+            auto next = freeBlocks.lower_bound(base);
+            if (next != freeBlocks.end() && uint64_t(base) + size == next->first)
+            {
+                size += next->second;
+                next = freeBlocks.erase(next);
+            }
+            if (next != freeBlocks.begin())
+            {
+                auto prev = std::prev(next);
+                if (uint64_t(prev->first) + prev->second == base)
+                {
+                    prev->second += size;
+                    return;
+                }
+            }
+            freeBlocks.emplace(base, size);
+        }
+
+        uint32_t Alloc(uint32_t size, uint32_t align, bool commit)
+        {
+            if (align < 0x1000) align = 0x1000;
+            if ((align & (align - 1)) != 0)
+            {
+                uint32_t p = 0x1000;
+                while (p < align && p < 0x10000000u) p <<= 1;
+                align = p;
+            }
+            uint64_t allocSize = (uint64_t(size) + 0xFFFull) & ~0xFFFull;
+            if (allocSize == 0) allocSize = 0x1000;
+            if (allocSize > kSize)
+            {
+                Log("[mem] virtual allocation too large (size 0x%X)", size);
+                return 0;
+            }
+
+            std::lock_guard<std::mutex> g(lock);
+            for (auto it = freeBlocks.begin(); it != freeBlocks.end(); ++it)
+            {
+                uint64_t blkStart = it->first;
+                uint64_t blkEnd = blkStart + it->second;
+                uint64_t a = (blkStart + align - 1) & ~uint64_t(align - 1);
+                uint64_t end = a + allocSize;
+                if (end <= blkEnd)
+                {
+                    freeBlocks.erase(it);
+                    if (a > blkStart)
+                        freeBlocks.emplace(uint32_t(blkStart), uint32_t(a - blkStart));
+                    if (end < blkEnd)
+                        freeBlocks.emplace(uint32_t(end), uint32_t(blkEnd - end));
+                    if (commit && !CommitGuest(uint32_t(a), uint32_t(allocSize)))
+                    {
+                        Log("[mem] commit failed at 0x%08X size 0x%X", uint32_t(a), size);
+                        InsertFreeLocked(uint32_t(a), uint32_t(allocSize));
+                        return 0;
+                    }
+                    return uint32_t(a);
+                }
+            }
+            Log("[mem] virtual region exhausted (size 0x%X, align 0x%X, freeBlocks %zu)", size, align, freeBlocks.size());
+            return 0;
+        }
+
+        void Free(uint32_t addr, uint32_t size)
+        {
+            if (addr < kBase || addr >= kLimit || size == 0) return;
+            uint32_t base = addr & ~0xFFFu;
+            uint64_t end = std::min<uint64_t>((uint64_t(addr) + size + 0xFFFull) & ~0xFFFull, kLimit);
+            if (end <= base) return;
+            uint32_t freeSize = uint32_t(end - base);
+
+            std::lock_guard<std::mutex> g(lock);
+            // Ignore overlapping / duplicate frees safely.
+            auto next = freeBlocks.lower_bound(base);
+            if (next != freeBlocks.end() && next->first < end) return;
+            if (next != freeBlocks.begin())
+            {
+                auto prev = std::prev(next);
+                if (uint64_t(prev->first) + prev->second > base) return;
+            }
+            VirtualFree(g_base + base, freeSize, MEM_DECOMMIT);
+            InsertFreeLocked(base, freeSize);
+        }
+    };
+
+    // Quarantined first-fit coalescing allocator for the 512 MB physical region (0xA0000000-0xC0000000).
+    // Recently freed GPU buffers sit in a 16 MB FIFO quarantine before reuse so the render thread
+    // can finish reading prior frames, while first-fit packs live allocations low in the section so
+    // untouched upper pages are never faulted into physical RAM.
     struct PhysicalAllocator
     {
         static constexpr uint32_t kBase = 0xA0000000u;
         static constexpr uint32_t kLimit = 0xC0000000u;
         static constexpr uint32_t kSize = kLimit - kBase;
+        static constexpr uint64_t kQuarantineLimit = 16ull << 20;
+
+        struct Quarantined { uint32_t base, size; };
 
         std::mutex lock;
         std::map<uint32_t, uint32_t> freeBlocks{ { kBase, kSize } }; // start -> size (always coalesced)
         std::unordered_map<uint32_t, uint32_t> liveAllocs;           // start -> size
-        uint32_t cursor = kBase;
+        std::deque<Quarantined> quarantine;
+        uint64_t quarantineBytes = 0;
         uint64_t liveBytes = 0;
+        uint64_t highWater = kBase;  // highest guest address ever returned (bytes >= highWater are zero)
+
+        void InsertFreeLocked(uint32_t base, uint32_t size)
+        {
+            auto next = freeBlocks.lower_bound(base);
+            if (next != freeBlocks.end() && uint64_t(base) + size == next->first)
+            {
+                size += next->second;
+                next = freeBlocks.erase(next);
+            }
+            if (next != freeBlocks.begin())
+            {
+                auto prev = std::prev(next);
+                if (uint64_t(prev->first) + prev->second == base)
+                {
+                    prev->second += size;
+                    return;
+                }
+            }
+            freeBlocks.emplace(base, size);
+        }
+
+        uint32_t TryFirstFitLocked(uint64_t allocSize, uint32_t align)
+        {
+            for (auto it = freeBlocks.begin(); it != freeBlocks.end(); ++it)
+            {
+                uint64_t blkStart = it->first;
+                uint64_t blkEnd = blkStart + it->second;
+                uint64_t a = (blkStart + align - 1) & ~uint64_t(align - 1);
+                uint64_t end = a + allocSize;
+                if (end <= blkEnd)
+                {
+                    freeBlocks.erase(it);
+                    if (a > blkStart)
+                        freeBlocks.emplace(uint32_t(blkStart), uint32_t(a - blkStart));
+                    if (end < blkEnd)
+                        freeBlocks.emplace(uint32_t(end), uint32_t(blkEnd - end));
+                    liveAllocs.emplace(uint32_t(a), uint32_t(allocSize));
+                    liveBytes += allocSize;
+                    bool reused = a < highWater;
+                    if (reused)
+                    {
+                        uint64_t dirtyEnd = std::min<uint64_t>(end, highWater);
+                        memset(g_base + a, 0, size_t(dirtyEnd - a));
+                    }
+                    if (end > highWater) highWater = end;
+                    if (reused)
+                    {
+                        uint32_t physBase = uint32_t(a - kBase);
+                        GpuNotifyPhysicalReused(physBase, uint32_t(allocSize));
+                        DrawNotifyPhysicalReused(physBase, uint32_t(allocSize));
+                    }
+                    return uint32_t(a);
+                }
+            }
+            return 0;
+        }
 
         uint32_t Alloc(uint32_t size, uint32_t align)
         {
@@ -82,45 +245,18 @@ namespace
             }
 
             std::lock_guard<std::mutex> g(lock);
-            auto tryRange = [&](std::map<uint32_t, uint32_t>::iterator begin,
-                                std::map<uint32_t, uint32_t>::iterator endIt,
-                                uint64_t minAddr) -> uint32_t
+            if (uint32_t a = TryFirstFitLocked(allocSize, align))
+                return a;
+            // Drain quarantined blocks oldest-first if needed to satisfy the allocation.
+            while (!quarantine.empty())
             {
-                for (auto it = begin; it != endIt; ++it)
-                {
-                    uint64_t blkStart = it->first;
-                    uint64_t blkEnd = blkStart + it->second;
-                    uint64_t startFrom = (minAddr > blkStart) ? minAddr : blkStart;
-                    uint64_t a = (startFrom + align - 1) & ~uint64_t(align - 1);
-                    uint64_t end = a + allocSize;
-                    if (end <= blkEnd)
-                    {
-                        freeBlocks.erase(it);
-                        if (a > blkStart)
-                            freeBlocks.emplace(uint32_t(blkStart), uint32_t(a - blkStart));
-                        if (end < blkEnd)
-                            freeBlocks.emplace(uint32_t(end), uint32_t(blkEnd - end));
-                        liveAllocs.emplace(uint32_t(a), uint32_t(allocSize));
-                        liveBytes += allocSize;
-                        cursor = (end < kLimit) ? uint32_t(end) : kBase;
-                        memset(g_base + a, 0, size_t(allocSize));
-                        return uint32_t(a);
-                    }
-                }
-                return 0;
-            };
-
-            auto startIt = freeBlocks.upper_bound(cursor);
-            if (startIt != freeBlocks.begin())
-            {
-                auto prev = std::prev(startIt);
-                if (uint64_t(prev->first) + prev->second > cursor)
-                    startIt = prev;
+                auto q = quarantine.front();
+                quarantine.pop_front();
+                quarantineBytes -= q.size;
+                InsertFreeLocked(q.base, q.size);
+                if (uint32_t a = TryFirstFitLocked(allocSize, align))
+                    return a;
             }
-            if (uint32_t a = tryRange(startIt, freeBlocks.end(), cursor))
-                return a;
-            if (uint32_t a = tryRange(freeBlocks.begin(), freeBlocks.end(), kBase))
-                return a;
 
             Log("[mem] physical region exhausted (size 0x%X, align 0x%X, live 0x%llX, freeBlocks %zu)",
                 size, align, (unsigned long long)liveBytes, freeBlocks.size());
@@ -139,27 +275,20 @@ namespace
             liveAllocs.erase(it);
             liveBytes -= size;
 
-            auto next = freeBlocks.lower_bound(base);
-            if (next != freeBlocks.end() && uint64_t(base) + size == next->first)
+            quarantine.push_back({ base, size });
+            quarantineBytes += size;
+            while (quarantineBytes > kQuarantineLimit && !quarantine.empty())
             {
-                size += next->second;
-                next = freeBlocks.erase(next);
+                auto q = quarantine.front();
+                quarantine.pop_front();
+                quarantineBytes -= q.size;
+                InsertFreeLocked(q.base, q.size);
             }
-            if (next != freeBlocks.begin())
-            {
-                auto prev = std::prev(next);
-                if (uint64_t(prev->first) + prev->second == base)
-                {
-                    prev->second += size;
-                    return;
-                }
-            }
-            freeBlocks.emplace(base, size);
         }
     };
 
     // 0x7FC80000-0x7FCFFFFF is the Xenos GPU register window (MMIO); keep allocators below it.
-    BumpRegion g_virtual{ "virtual", 0x40000000, 0x7C000000 };
+    VirtualAllocator g_virtual;
     // Physical memory: allocated through the 0xA0000000 view; the same bytes are visible at
     // 0xC0000000 and 0xE0000000 (see ReserveGuestSpace).
     PhysicalAllocator g_physical;
@@ -167,7 +296,8 @@ namespace
     BumpRegion g_runtime{ "runtime", 0x7C000000, 0x7F000000 };
 }
 
-uint32_t AllocVirtual(uint32_t size, uint32_t align) { return g_virtual.Alloc(size, align); }
+uint32_t AllocVirtual(uint32_t size, uint32_t align, bool commit) { return g_virtual.Alloc(size, align, commit); }
+void FreeVirtual(uint32_t addr, uint32_t size) { g_virtual.Free(addr, size); }
 uint32_t AllocPhysical(uint32_t size, uint32_t align) { return g_physical.Alloc(size, align); }
 void FreePhysical(uint32_t addr) { g_physical.Free(addr); }
 uint32_t AllocRuntime(uint32_t size, uint32_t align) { return g_runtime.Alloc(size, align); }
@@ -227,8 +357,9 @@ bool ReserveGuestSpace()
     for (uint64_t at = kPhysStart; at < kGuestSpace; at += kPhysSize)
     {
         if (!pMapViewOfFile3(section, GetCurrentProcess(), g_base + at, 0, kPhysSize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0))
-        { Log("[mem] physical view at 0x%llX failed (%lu)", at, GetLastError()); return false; }
+        { Log("[mem] physical view at 0x%llX failed (%lu)", at, GetLastError()); ::CloseHandle(section); return false; }
     }
+    ::CloseHandle(section);
     Log("[mem] guest space at %p: physical RAM (512 MB) aliased at 0xA0000000, 0xC0000000, 0xE0000000", g_base);
     return true;
 }

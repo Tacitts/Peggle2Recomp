@@ -224,6 +224,7 @@ namespace
         return ok;
     }
 
+    std::mutex g_translateLock;
     std::mutex g_cacheLock;
     std::unordered_map<uint64_t, std::shared_ptr<const TranslatedShader>> g_cache;
     std::unordered_map<uint64_t, bool> g_failed;
@@ -263,8 +264,7 @@ static std::shared_ptr<const TranslatedShader> TranslateShaderNow(uint64_t hash,
 {
     // One translation at a time (XenosRecomp and the shared DXC compiler object are not
     // documented as thread-safe); waiting callers get this result through g_inflight.
-    static std::mutex translateLock;
-    std::lock_guard<std::mutex> one(translateLock);
+    std::lock_guard<std::mutex> one(g_translateLock);
     auto start = std::chrono::steady_clock::now();
     auto t = std::make_shared<TranslatedShader>();
     t->info = AnalyzeShader(pixel, be);
@@ -396,5 +396,39 @@ void PrefetchShader(uint64_t hash, bool pixel, std::vector<uint32_t> beWords)
 
 bool CompileHlsl(const std::string& hlsl, const wchar_t* target, std::vector<uint8_t>& dxil, std::string& errors)
 {
-    return CompileDxil(hlsl, target, dxil, errors);
+    // Cache compiled HLSL (e.g. blit shaders) on disk so warm launches never need to load dxcompiler.dll (~18 MB + LLVM heap).
+    uint64_t key = 1469598103934665603ull;
+    for (char ch : hlsl) { key ^= uint8_t(ch); key *= 1099511628211ull; }
+    if (target)
+        for (const wchar_t* p = target; *p; ++p) { key ^= uint64_t(*p); key *= 1099511628211ull; }
+    auto cacheDir = UserDataDir().parent_path() / "shadercache";
+    char cacheName[48];
+    snprintf(cacheName, sizeof(cacheName), "hlsl_%016llX.dxil", (unsigned long long)key);
+    auto cachePath = cacheDir / cacheName;
+    if (FILE* f = fopen(cachePath.string().c_str(), "rb"))
+    {
+        fseek(f, 0, SEEK_END);
+        long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        bool ok = false;
+        if (n > 0) { dxil.resize(size_t(n)); ok = fread(dxil.data(), 1, size_t(n), f) == size_t(n); }
+        fclose(f);
+        if (ok) return true;
+        dxil.clear();
+    }
+    {
+        std::lock_guard<std::mutex> one(g_translateLock);
+        if (!CompileDxil(hlsl, target, dxil, errors)) return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(cacheDir, ec);
+    auto tmp = cachePath; tmp += ".tmp";
+    if (FILE* f = fopen(tmp.string().c_str(), "wb"))
+    {
+        bool written = fwrite(dxil.data(), 1, dxil.size(), f) == dxil.size();
+        fclose(f);
+        if (written) std::filesystem::rename(tmp, cachePath, ec);
+        else std::filesystem::remove(tmp, ec);
+    }
+    return true;
 }

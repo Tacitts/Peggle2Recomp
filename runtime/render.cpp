@@ -823,21 +823,6 @@ namespace
             g_device->CreateRenderTargetView(g_backBuffers[i], nullptr, h);
             g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_allocators[i]));
         }
-        for (UINT i = 0; i < kBuffers; i++)
-        {
-            D3D12_HEAP_PROPERTIES hp{};
-            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-            D3D12_RESOURCE_DESC rd{};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            rd.Width = UINT64(kUploadPitch) * kHeight;
-            rd.Height = 1;
-            rd.DepthOrArraySize = 1;
-            rd.MipLevels = 1;
-            rd.SampleDesc.Count = 1;
-            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_upload[i]));
-            g_upload[i]->Map(0, nullptr, (void**)&g_uploadPtr[i]);
-        }
         g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_allocators[0], nullptr, IID_PPV_ARGS(&g_list));
         g_list->Close();
         g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_fence));
@@ -915,6 +900,28 @@ namespace
         {
             snprintf(g_previewDesc, sizeof(g_previewDesc), "%ux%u fmt %u (unsupported)", tex->width, tex->height, tex->format);
             return;
+        }
+        if (!g_upload[i])
+        {
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+            D3D12_RESOURCE_DESC rd{};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rd.Width = UINT64(kUploadPitch) * kHeight;
+            rd.Height = 1;
+            rd.DepthOrArraySize = 1;
+            rd.MipLevels = 1;
+            rd.SampleDesc.Count = 1;
+            rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_upload[i]))))
+                return;
+            if (FAILED(g_upload[i]->Map(0, nullptr, (void**)&g_uploadPtr[i])) || !g_uploadPtr[i])
+            {
+                g_upload[i]->Release();
+                g_upload[i] = nullptr;
+                g_uploadPtr[i] = nullptr;
+                return;
+            }
         }
         double scale = std::min({ 1.0, double(kWidth) / tex->width, double(kHeight) / tex->height });
         outW = std::max<UINT>(1, UINT(tex->width * scale));
@@ -1030,6 +1037,12 @@ namespace
         }
         UINT pw = 0, ph = 0;
         if (draws.empty()) PreparePreview(i, preview, pw, ph);
+        else if (!g_forcePreview)
+        {
+            // Slot i's previous GPU work has finished (fence waited above): free any legacy preview buffer.
+            if (g_upload[i]) { g_upload[i]->Release(); g_upload[i] = nullptr; g_uploadPtr[i] = nullptr; }
+            if (!g_decoded.empty()) std::vector<uint32_t>().swap(g_decoded);
+        }
         if (pw && ph && (frame == 300 || frame == 600 || frame == 1200 || frame == 2400))
         {
             char path[64];

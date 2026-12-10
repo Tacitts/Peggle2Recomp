@@ -30,7 +30,7 @@ namespace
     constexpr uint32_t kSlotsPerDraw = 32;
     constexpr uint32_t kSrvPerFrame = 32768;
     constexpr uint32_t kSamplerHeapSize = 2048;
-    constexpr uint64_t kUploadPerFrame = 64ull << 20;
+    constexpr uint64_t kUploadPerFrame = 8ull << 20;
     constexpr uint32_t kRawCbSize = 4096 + 32 + 512;     // float4[256], uint4[2], int4[32]
     constexpr uint32_t kSharedCbSize = 20 * 16;
     constexpr float kGameWidth = 1280.0f, kGameHeight = 720.0f;   // the game's frame size
@@ -69,12 +69,19 @@ namespace
     };
     std::unordered_map<SamplerKey, uint32_t, SamplerKeyHash> g_samplerTables;   // packed 32-slot samplers -> heap offset
 
+    struct UploadChunk
+    {
+        ID3D12Resource* res = nullptr;
+        uint8_t* cpu = nullptr;
+        uint64_t gpu = 0, cap = 0, used = 0;
+    };
     struct FrameResources
     {
         ID3D12Resource* upload = nullptr;
         uint8_t* cpu = nullptr;
         uint64_t gpu = 0, used = 0;
         uint32_t srvUsed = 0;
+        std::vector<UploadChunk> overflow;               // transient burst chunks freed when slot returns
         std::vector<ID3D12Resource*> release;            // freed when this slot is reused
     };
     std::vector<FrameResources> g_frameRes;
@@ -85,8 +92,7 @@ namespace
     {
         ID3D12Resource* resource = nullptr;
         uint32_t cpuSrv = 0;
-        const TextureSnapshot* content = nullptr;      // snapshot this texture was decoded from
-        std::shared_ptr<const TextureSnapshot> keep;     // keeps `content` alive
+        uint64_t contentId = 0;                          // TextureSnapshot::id this texture was decoded from (0 = live hash)
         uint64_t contentHash = 0;                        // live-memory fallback: sampled hash
         uint64_t lastFrame = 0;
     };
@@ -175,6 +181,9 @@ namespace
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
     };
     std::unordered_map<uint32_t, ResolvedTexture> g_resolved;   // physical address -> texture
+    std::mutex g_reusedResolvedLock;
+    std::atomic<bool> g_reusedResolvedPending{ false };
+    std::vector<std::pair<uint32_t, uint32_t>> g_reusedResolved; // [physStart, physEnd) reused in PhysicalAllocator
 
     ID3D12PipelineState* g_blitPso = nullptr;
 
@@ -197,14 +206,37 @@ namespace
         return r;
     }
 
-    // Linear allocation from the frame's upload buffer. Returns the CPU pointer, sets gpuVa.
+    // Linear allocation from the frame's upload buffer (spilling to a transient overflow chunk on
+    // burst frames so draws are never dropped even with compact steady-state upload rings).
     uint8_t* Alloc(FrameResources& f, uint64_t size, uint64_t align, uint64_t& gpuVa)
     {
         uint64_t at = (f.used + align - 1) & ~(align - 1);
-        if (at + size > kUploadPerFrame) return nullptr;
-        f.used = at + size;
-        gpuVa = f.gpu + at;
-        return f.cpu + at;
+        if (at + size <= kUploadPerFrame)
+        {
+            f.used = at + size;
+            gpuVa = f.gpu + at;
+            return f.cpu + at;
+        }
+        if (!f.overflow.empty())
+        {
+            auto& c = f.overflow.back();
+            uint64_t oat = (c.used + align - 1) & ~(align - 1);
+            if (oat + size <= c.cap)
+            {
+                c.used = oat + size;
+                gpuVa = c.gpu + oat;
+                return c.cpu + oat;
+            }
+        }
+        uint64_t chunkCap = std::max<uint64_t>((size + align + 0xFFFFull) & ~0xFFFFull, 4ull << 20);
+        ID3D12Resource* res = CreateBuffer(chunkCap, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (!res) return nullptr;
+        uint8_t* cpu = nullptr;
+        if (FAILED(res->Map(0, nullptr, (void**)&cpu)) || !cpu) { res->Release(); return nullptr; }
+        UploadChunk c{ res, cpu, res->GetGPUVirtualAddress(), chunkCap, size };
+        f.overflow.push_back(c);
+        gpuVa = c.gpu;
+        return c.cpu;
     }
 
     bool CreateRootSignature()
@@ -302,10 +334,11 @@ namespace
 
     bool Stage(FrameResources& f, uint64_t size, Staging& s)
     {
-        uint64_t va;
-        if (uint8_t* p = Alloc(f, size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, va))
+        uint64_t at = (f.used + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) & ~uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        if (at + size <= kUploadPerFrame)
         {
-            s = { f.upload, va - f.gpu, p };
+            f.used = at + size;
+            s = { f.upload, at, f.cpu + at };
             return true;
         }
         ID3D12Resource* up = CreateBuffer(size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -511,10 +544,12 @@ namespace
         auto rit = g_resolved.find(t.address & 0x1FFFFFFFu);
         if (rit != g_resolved.end()) return ResolvedSrv(rit->second, swizzle);
         TextureKey key{ t.address, t.width, t.height, t.pitch, t.format, t.endian, t.tiled, swizzle };
-        // Decode from the snapshot taken at record time (falls back to live memory).
-        const TextureSnapshot* content = snap && snap->address == t.address ? snap.get() : nullptr;
+        // Decode from the snapshot taken at record time (falls back to live memory if a static
+        // snapshot's byte copy was already released into a 0-byte {address, id} cache token).
+        const bool hasSnap = snap && snap->address == t.address && snap->id != 0;
+        const uint64_t snapId = hasSnap ? snap->id : 0;
         auto it = g_textures.find(key);
-        if (it != g_textures.end() && (content ? it->second.content == content : it->second.contentHash == SampleHash(t)))
+        if (it != g_textures.end() && (hasSnap ? it->second.contentId == snapId : (it->second.contentId == 0 && it->second.contentHash == SampleHash(t))))
         {
             it->second.lastFrame = g_frameCounter;
             return it->second.cpuSrv;
@@ -524,8 +559,8 @@ namespace
         // reads x = the byte, y = z = 0, w = 1, as ApplySwizzle's format-2 mapping does).
         ID3D12Resource* reuse = it != g_textures.end() ? it->second.resource : nullptr;
         bool reused = false, native = false;
-        const uint8_t* snapData = content ? content->data.data() : nullptr;
-        size_t snapSize = content ? content->data.size() : 0;
+        const uint8_t* snapData = (hasSnap && !snap->data.empty()) ? snap->data.data() : nullptr;
+        size_t snapSize = (hasSnap && !snap->data.empty()) ? snap->data.size() : 0;
         ID3D12Resource* tex = UploadDxtTexture(list, fr, t, snapData, snapSize, reuse, reused);
         if (!tex) tex = UploadR8Texture(list, fr, t, snapData, snapSize, reuse, reused);
         if (tex) native = true;
@@ -540,6 +575,7 @@ namespace
             }
             ApplySwizzle(px, t.format, swizzle);
             tex = UploadTexture(list, fr, px, t.width, t.height, reuse, reused);
+            if (px.capacity() > (1u << 20)) std::vector<uint32_t>().swap(px);
         }
         if (!tex) return 0;
         CachedTexture& c = g_textures[key];
@@ -556,9 +592,8 @@ namespace
         }
         else if (!reused) fr.release.push_back(c.resource);
         c.resource = tex;
-        c.content = content;
-        c.keep = content ? snap : nullptr;
-        c.contentHash = content ? 0 : SampleHash(t);
+        c.contentId = snapId;
+        c.contentHash = hasSnap ? 0 : SampleHash(t);
         c.lastFrame = g_frameCounter;
         if (native)
         {
@@ -1371,11 +1406,42 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
     FrameResources& fr = g_frameRes[frameSlot];
     for (auto* r : fr.release) r->Release();
     fr.release.clear();
+    for (auto& c : fr.overflow) c.res->Release();
+    fr.overflow.clear();
     fr.used = 0;
     fr.srvUsed = 0;
     g_prevDraw = nullptr;
     g_prevVsRaw = g_prevPsRaw = 0;
     ++g_frameCounter;
+
+    // Evict any EDRAM resolve target whose physical backing address was reused by PhysicalAllocator,
+    // so a newly allocated regular texture at that address is never shadowed by a stale resolve.
+    if (g_reusedResolvedPending.load(std::memory_order_acquire))
+    {
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        {
+            std::lock_guard<std::mutex> g(g_reusedResolvedLock);
+            ranges.swap(g_reusedResolved);
+            g_reusedResolvedPending.store(false, std::memory_order_release);
+        }
+        if (!ranges.empty() && !g_resolved.empty())
+        {
+            for (auto it = g_resolved.begin(); it != g_resolved.end();)
+            {
+                uint32_t dest = it->first;
+                bool hit = false;
+                for (auto [r0, r1] : ranges)
+                    if (dest >= r0 && dest < r1) { hit = true; break; }
+                if (hit)
+                {
+                    if (it->second.res) fr.release.push_back(it->second.res);
+                    for (auto& [sw, idx] : it->second.srvBySwizzle) g_cpuSrvFree.push_back(idx);
+                    it = g_resolved.erase(it);
+                }
+                else ++it;
+            }
+        }
+    }
 
     static bool dummyReady = false;
     if (!dummyReady)
@@ -1480,4 +1546,15 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
         }
     }
     return executed;
+}
+
+void DrawNotifyPhysicalReused(uint32_t physBase, uint32_t size)
+{
+    if (!size) return;
+    uint32_t lo = physBase & 0x1FFFFFFFu;
+    uint64_t hi64 = uint64_t(lo) + size;
+    uint32_t hi = hi64 > 0x20000000ull ? 0x20000000u : uint32_t(hi64);
+    std::lock_guard<std::mutex> g(g_reusedResolvedLock);
+    g_reusedResolved.emplace_back(lo, hi);
+    g_reusedResolvedPending.store(true, std::memory_order_release);
 }

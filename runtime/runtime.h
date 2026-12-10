@@ -39,7 +39,7 @@ std::string LoadCString(uint32_t addr, size_t max = 4096);
 // Commit host pages backing [addr, addr+size). Idempotent.
 bool CommitGuest(uint32_t addr, uint32_t size);
 
-// Bump allocators over guest regions (frees are currently ignored).
+// Allocators over guest regions:
 //   virtual:  0x40000000 - 0x7BFFFFFF  (NtAllocateVirtualMemory, XamAlloc, stacks)
 //   runtime:  0x7C000000 - 0x7EFFFFFF  (kernel structures owned by this runtime)
 //   MMIO:     0x7FC00000 - 0x7FFFFFFF  (hardware registers; plain memory for now, see main.cpp)
@@ -49,7 +49,8 @@ constexpr uint32_t kMmioBase = 0x7FC00000;
 constexpr uint32_t kMmioSize = 0x00400000;
 constexpr uint32_t kGpuRegisterBase = 0x7FC80000;
 constexpr uint32_t kXmaRegisterBase = 0x7FEA0000;
-uint32_t AllocVirtual(uint32_t size, uint32_t align = 0x10000);
+uint32_t AllocVirtual(uint32_t size, uint32_t align = 0x10000, bool commit = true);
+void FreeVirtual(uint32_t addr, uint32_t size);
 uint32_t AllocPhysical(uint32_t size, uint32_t align = 0x1000);
 void FreePhysical(uint32_t addr);
 // Small zeroed runtime-owned allocation (kernel structures, strings).
