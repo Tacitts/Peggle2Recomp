@@ -345,7 +345,6 @@ static std::shared_ptr<const TranslatedShader> TranslateShaderNow(uint64_t hash,
 namespace { std::unordered_map<uint64_t, std::shared_future<std::shared_ptr<const TranslatedShader>>> g_inflight; }
 std::shared_ptr<const TranslatedShader> TranslateShader(uint64_t hash, bool pixel, const std::vector<uint32_t>& be)
 {
-    std::promise<std::shared_ptr<const TranslatedShader>> promise;
     {
         std::unique_lock<std::mutex> g(g_cacheLock);
         auto it = g_cache.find(hash);
@@ -361,6 +360,20 @@ std::shared_ptr<const TranslatedShader> TranslateShader(uint64_t hash, bool pixe
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             if (ms > 1) Log("[shader] %016llX: waited %.1f ms for the background compile", (unsigned long long)hash, ms);
             return r;
+        }
+    }
+    std::promise<std::shared_ptr<const TranslatedShader>> promise;
+    {
+        std::unique_lock<std::mutex> g(g_cacheLock);
+        auto it = g_cache.find(hash);
+        if (it != g_cache.end()) return it->second;
+        if (g_failed.count(hash)) return nullptr;
+        auto in = g_inflight.find(hash);
+        if (in != g_inflight.end())
+        {
+            auto f = in->second;
+            g.unlock();
+            return f.get();
         }
         g_inflight[hash] = promise.get_future().share();
     }

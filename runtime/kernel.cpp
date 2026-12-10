@@ -214,6 +214,7 @@ void InitImports(const uint8_t* xexFile, size_t xexSize)
     if (g_timeStampBundle)
     {
         std::thread([] {
+            NameHostThread("timestamp");
             auto start = std::chrono::steady_clock::now();
             for (;;)
             {

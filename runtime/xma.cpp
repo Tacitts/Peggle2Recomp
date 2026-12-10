@@ -119,6 +119,21 @@ namespace
         uint32_t rate = 0, channels = 0, inputPtr = 0;
         uint32_t expectedReadOffset = 0xFFFFFFFF;   // where we left off (to notice seeks)
         std::vector<uint8_t> pending;                // decoded PCM (16-bit BE, interleaved) not yet written
+        size_t pendingHead = 0;                      // read cursor into `pending` (avoids per-block memmove)
+        size_t PendingSize() const { return pending.size() - pendingHead; }
+        bool PendingEmpty() const { return pendingHead >= pending.size(); }
+        const uint8_t* PendingData() const { return pending.data() + pendingHead; }
+        void ClearPending() { pending.clear(); pendingHead = 0; }
+        void ConsumePending(size_t n)
+        {
+            pendingHead += n;
+            if (pendingHead >= pending.size()) ClearPending();
+            else if (pendingHead >= 4096)
+            {
+                pending.erase(pending.begin(), pending.begin() + pendingHead);
+                pendingHead = 0;
+            }
+        }
         std::vector<uint8_t> packetData;
         uint64_t packets = 0;
         float peak = 0;                              // decoded peak since the last log (debugging)
@@ -196,7 +211,7 @@ namespace
         if (!h.frame) h.frame = av_frame_alloc();
         h.rate = rate;
         h.channels = channels;
-        h.pending.clear();
+        h.ClearPending();
         return true;
     }
 
@@ -218,31 +233,41 @@ namespace
         while (avcodec_receive_frame(h.codec, h.frame) == 0)
         {
             int n = h.frame->nb_samples, ch = std::min<int>(h.frame->ch_layout.nb_channels, int(h.channels));
+            if (n <= 0) continue;
             bool planar = av_sample_fmt_is_planar(AVSampleFormat(h.frame->format));
             decoded += uint64_t(n);
-            for (int i = 0; i < n; i++)
+            static const bool testTone = getenv("PEGGLE2_XMA_TEST") != nullptr;   // debugging: square wave
+            if (h.skip >= uint64_t(n)) { h.skip -= uint64_t(n); continue; }
+            int startI = int(h.skip);
+            h.skip = 0;
+            h.sinceStart += uint64_t(n - startI);
+            size_t addBytes = size_t(n - startI) * size_t(h.channels) * 2;
+            size_t oldSize = h.pending.size();
+            h.pending.resize(oldSize + addBytes);
+            uint8_t* outP = h.pending.data() + oldSize;
+            for (int i = startI; i < n; i++)
             {
-                if (h.skip) { h.skip--; continue; }   // frames before the start position
-                h.sinceStart++;
                 for (int c = 0; c < int(h.channels); c++)
                 {
                     float v = 0;
                     if (c < ch)
                         v = planar ? ((const float*)h.frame->extended_data[c])[i] : ((const float*)h.frame->extended_data[0])[i * ch + c];
-                    static const bool testTone = getenv("PEGGLE2_XMA_TEST") != nullptr;   // debugging: square wave
                     if (testTone) v = ((i / 64) & 1) ? 0.5f : -0.5f;
-                    h.peak = std::max(h.peak, std::fabs(v));
-                    h.voicePeak = std::max(h.voicePeak, std::fabs(v));
+                    if (!std::isfinite(v)) v = 0.0f;
+                    float av = std::fabs(v);
+                    if (av > h.peak) h.peak = av;
+                    if (av > h.voicePeak) h.voicePeak = av;
                     // Smooth C1 soft-clip above 0.92 so lossy XMA2 overshoots (up to ~1.25) don't hard-clip to static.
                     float sv = v;
-                    if (float av = std::fabs(v); av > 0.92f)
+                    if (av > 0.92f)
                     {
                         float y = 0.92f + 0.08f * std::tanh((av - 0.92f) / 0.08f);
                         sv = v < 0.0f ? -y : y;
                     }
-                    int s = int(std::lround(std::clamp(sv, -1.0f, 1.0f) * 32767.0f));
-                    h.pending.push_back(uint8_t(uint16_t(s) >> 8));
-                    h.pending.push_back(uint8_t(s));
+                    float scaled = std::clamp(sv, -1.0f, 1.0f) * 32767.0f;
+                    int s = int(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+                    *outP++ = uint8_t(uint16_t(s) >> 8);
+                    *outP++ = uint8_t(s);
                 }
             }
         }
@@ -273,7 +298,7 @@ namespace
         static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
         if (dumpOn && (h.dump || h.lastLoop[0]))
             Log("[xmadump] t=%llu %08X at sample %llu (+%zu pending): %s %llu %llu", (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), h.dumpAddr,
-                (unsigned long long)h.dumped, h.pending.size() / (2 * std::max<uint32_t>(h.channels, 1)), what,
+                (unsigned long long)h.dumped, h.PendingSize() / (2 * std::max<uint32_t>(h.channels, 1)), what,
                 (unsigned long long)a, (unsigned long long)b);
     }
 
@@ -297,7 +322,7 @@ namespace
     {
         DumpEvent(h, "restart (pending output dropped)");
         avcodec_flush_buffers(h.codec);
-        h.pending.clear();
+        h.ClearPending();
         h.needBegin = true;
     }
 
@@ -363,7 +388,7 @@ namespace
                 __sync_bool_compare_and_swap(reinterpret_cast<uint32_t*>(GuestPtr(addr + 4)),
                     __builtin_bswap32(d[1]), __builtin_bswap32(SetBits(d[1], 31, 1, 0))))
             {
-                h.pending.clear();
+                h.ClearPending();
                 h.ended = true;
                 h.finished++;
                 h.badIdleRingSince = {};
@@ -398,7 +423,7 @@ namespace
             // Free blocks in the ring (write == read means empty).
             uint32_t used = (write + blocks - read) % blocks;
             uint32_t freeBlocks = blocks - 1 - used;
-            while (freeBlocks && h.pending.size() >= kBlockBytes)
+            while (freeBlocks && h.PendingSize() >= kBlockBytes)
             {
                 // The title may invalidate the output buffer (and free it) at any time from its
                 // own threads: re-check right before every write instead of trusting the snapshot.
@@ -410,7 +435,8 @@ namespace
                     changed = false;
                     break;
                 }
-                memcpy(GuestPtr(0xA0000000u | (outPtr + write * kBlockBytes)), h.pending.data(), kBlockBytes);
+                const uint8_t* pData = h.PendingData();
+                memcpy(GuestPtr(0xA0000000u | (outPtr + write * kBlockBytes)), pData, kBlockBytes);
                 static const bool dumpOn = getenv("PEGGLE2_XMA_DUMP") != nullptr;
                 if (dumpOn && !h.dump && h.lastLoop[0])
                 {
@@ -426,12 +452,12 @@ namespace
                 if (h.dump)
                 {
                     uint8_t le[kBlockBytes];
-                    for (uint32_t i = 0; i < kBlockBytes; i += 2) { le[i] = h.pending[i + 1]; le[i + 1] = h.pending[i]; }
+                    for (uint32_t i = 0; i < kBlockBytes; i += 2) { le[i] = pData[i + 1]; le[i + 1] = pData[i]; }
                     fwrite(le, 1, kBlockBytes, h.dump);
                     fflush(h.dump);
                     h.dumped += kBlockBytes / (2 * h.channels);
                 }
-                h.pending.erase(h.pending.begin(), h.pending.begin() + kBlockBytes);
+                h.ConsumePending(kBlockBytes);
                 write = (write + 1) % blocks;
                 freeBlocks--;
                 changed = true;
@@ -448,9 +474,9 @@ namespace
                 h.ended = true;   // starved or finished: the next valid input starts fresh
                 // Write the drained samples as well as any partial final block. The title waits
                 // for the ring to empty before recycling the voice (see finishIfDone below).
-                if (!h.pending.empty())
+                if (!h.PendingEmpty())
                 {
-                    if (h.pending.size() < kBlockBytes) h.pending.resize(kBlockBytes, 0);
+                    if (h.PendingSize() < kBlockBytes) h.pending.resize(h.pendingHead + kBlockBytes, 0);
                     continue;
                 }
                 break;
@@ -580,13 +606,16 @@ namespace
                 {
                     uint64_t excess = h.sinceStart - target;
                     size_t bytes = size_t(excess) * h.channels * 2;
-                    if (bytes <= h.pending.size())
+                    if (bytes <= h.PendingSize())
+                    {
                         h.pending.resize(h.pending.size() - bytes);
+                        if (h.PendingEmpty()) h.ClearPending();
+                    }
                     else
                     {
                         static int logged = 0;
                         if (logged++ < 5) Log("[xma] loop end overshoot already written (%llu samples)", (unsigned long long)excess);
-                        h.pending.clear();
+                        h.ClearPending();
                     }
                     if (loops != 255) d[0] = SetBits(d[0], 12, 8, loops - 1);
                     DumpEvent(h, "loop jump: pass samples / excess trimmed", target, excess);
@@ -615,7 +644,7 @@ namespace
         // new sound effects stopped playing while the music went on. Checked against live memory,
         // so a context the title has just refilled is left alone.
         auto finishIfDone = [&] {
-            if (!h.ended || !h.pending.empty()) return;
+            if (!h.ended || !h.PendingEmpty()) return;
             uint32_t c0 = Load32(addr), c1 = Load32(addr + 4), c9 = Load32(addr + 36);
             if (!Bits(c1, 31, 1) || Bits(c0, 20, 1) || Bits(c0, 21, 1)) return;   // already stopped, or refilled
             if (Bits(c0, 27, 5) != Bits(c9, 0, 5)) return;                          // the title is still reading
@@ -712,11 +741,11 @@ void XmaTick()
             bool drained = Bits(d0, 27, 5) == Bits(d9, 0, 5);
             if (!drained) idleNotDrained++;
             if (it != g_host.end() && !it->second->ended) idleNotEnded++;
-            if (it != g_host.end() && !it->second->pending.empty()) idlePending++;
+            if (it != g_host.end() && !it->second->PendingEmpty()) idlePending++;
             if (contexts.size() > 80 && shown++ < 3)   // only when voices pile up again
                 Log("[xma] idle-but-valid ctx %08X: %08X %08X %08X %08X %08X in0 %08X in1 %08X out %08X d8 %08X d9 %08X (host: %s, %zu pending bytes, %llu packets)",
                     c, d0, d1, Load32(c + 8), Load32(c + 12), Load32(c + 16), Load32(c + 20), Load32(c + 24), Load32(c + 28), Load32(c + 32), d9,
-                    it == g_host.end() ? "none" : it->second->ended ? "ended" : "not ended", it == g_host.end() ? size_t(0) : it->second->pending.size(),
+                    it == g_host.end() ? "none" : it->second->ended ? "ended" : "not ended", it == g_host.end() ? size_t(0) : it->second->PendingSize(),
                     it == g_host.end() ? 0ull : (unsigned long long)it->second->packets);
         }
         Log("[xma] voices: %zu live, %u output off, %u with input, %u idle with output on (%u not drained, %u decoder not ended, %u with pending output)",

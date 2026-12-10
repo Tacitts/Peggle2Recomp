@@ -42,7 +42,21 @@ thread_local uint32_t t_kthread = 0;
 thread_local std::atomic<uint32_t> t_waitingOn{ 0 };
 
 static std::mutex g_dispatchLock;
-static std::condition_variable g_dispatchCv;
+struct DispatchWaiter
+{
+    std::condition_variable cv;
+    bool woken = false;
+};
+struct DispatchWaitNode
+{
+    DispatchWaiter* waiter = nullptr;
+    DispatchWaitNode* prev = nullptr;
+    DispatchWaitNode* next = nullptr;
+    uint32_t obj = 0;
+};
+// Intrusive waiter lists per guest dispatcher address (zero heap allocation on wait/wake).
+static std::unordered_map<uint32_t, DispatchWaitNode*> g_waiterHeads;
+static std::condition_variable g_timerCv;
 
 // ---- Handle-table objects ------------------------------------------------------------------
 struct DispatcherObject : KernelObject
@@ -141,16 +155,27 @@ static bool Deadline(uint32_t timeoutPtr, Clock::time_point& deadline)
     return true;
 }
 
+static void NotifyObject(uint32_t obj)
+{
+    auto it = g_waiterHeads.find(obj);
+    if (it == g_waiterHeads.end()) return;
+    for (DispatchWaitNode* n = it->second; n; n = n->next)
+    {
+        n->waiter->woken = true;
+        n->waiter->cv.notify_one();
+    }
+}
+
 // Returns STATUS_WAIT_0 + index (wait any), STATUS_SUCCESS (wait all) or kStatusTimeout.
 static uint32_t WaitObjects(const uint32_t* objs, uint32_t count, bool waitAll, uint32_t timeoutPtr)
 {
+    count = std::min<uint32_t>(count, 64);
     Clock::time_point deadline;
     bool hasDeadline = Deadline(timeoutPtr, deadline);
     struct WaitMark { ~WaitMark() { t_waitingOn = 0; } } mark;
     t_waitingOn = count ? objs[0] : 0;
     std::unique_lock<std::mutex> lock(g_dispatchLock);
-    for (;;)
-    {
+    auto trySatisfy = [&]() -> uint32_t {
         if (waitAll)
         {
             bool all = true;
@@ -172,15 +197,69 @@ static uint32_t WaitObjects(const uint32_t* objs, uint32_t count, bool waitAll, 
                 }
             }
         }
-        if (hasDeadline && Clock::now() >= deadline) return kStatusTimeout;
-        // Bounded sleep: also catches state the game changed without going through the kernel.
-        auto wakeAt = Clock::now() + std::chrono::milliseconds(5);
+        return UINT32_MAX;
+    };
+    if (uint32_t r = trySatisfy(); r != UINT32_MAX) return r;
+    if (hasDeadline && Clock::now() >= deadline) return kStatusTimeout;
+
+    DispatchWaiter waiter;
+    DispatchWaitNode nodes[64];
+    uint32_t regCount = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        uint32_t o = objs[i];
+        if (!o) continue;
+        bool dup = false;
+        for (uint32_t j = 0; j < regCount; j++) if (nodes[j].obj == o) { dup = true; break; }
+        if (!dup)
+        {
+            DispatchWaitNode& node = nodes[regCount++];
+            node.waiter = &waiter;
+            node.obj = o;
+            DispatchWaitNode*& head = g_waiterHeads[o];
+            node.prev = nullptr;
+            node.next = head;
+            if (head) head->prev = &node;
+            head = &node;
+        }
+    }
+    struct UnregGuard
+    {
+        DispatchWaitNode* nodes;
+        uint32_t count;
+        ~UnregGuard()
+        {
+            for (uint32_t i = 0; i < count; i++)
+            {
+                DispatchWaitNode& node = nodes[i];
+                if (node.prev) node.prev->next = node.next;
+                else
+                {
+                    auto it = g_waiterHeads.find(node.obj);
+                    if (it != g_waiterHeads.end())
+                    {
+                        if (node.next) it->second = node.next;
+                        else if (g_waiterHeads.size() > 512) g_waiterHeads.erase(it);
+                        else it->second = nullptr;
+                    }
+                }
+                if (node.next) node.next->prev = node.prev;
+            }
+        }
+    } unreg{ nodes, regCount };
+
+    for (;;)
+    {
+        waiter.woken = false;
+        // Bounded safety sleep: catches any state changed outside kernel imports without waking
+        // unrelated threads on every signal or polling at 200 Hz.
+        auto wakeAt = Clock::now() + std::chrono::milliseconds(50);
         if (hasDeadline && deadline < wakeAt) wakeAt = deadline;
-        g_dispatchCv.wait_until(lock, wakeAt);
+        waiter.cv.wait_until(lock, wakeAt, [&] { return waiter.woken; });
+        if (uint32_t r = trySatisfy(); r != UINT32_MAX) return r;
+        if (hasDeadline && Clock::now() >= deadline) return kStatusTimeout;
     }
 }
-
-static void NotifyAll() { g_dispatchCv.notify_all(); }
 
 // ---- Events --------------------------------------------------------------------------------
 static int32_t SetEventState(uint32_t obj, int32_t state);
@@ -218,7 +297,7 @@ static int32_t SetEventState(uint32_t obj, int32_t state)
     std::lock_guard<std::mutex> g(g_dispatchLock);
     int32_t prev = SignalState(obj);
     SetSignalState(obj, state);
-    NotifyAll();
+    if (state > 0) NotifyObject(obj);
     return prev;
 }
 
@@ -264,7 +343,7 @@ IMPORT(NtReleaseSemaphore)
     if (prev + add > limit) { ctx.r3.u64 = kStatusSemaphoreLimitExceeded; return; }
     SetSignalState(obj, prev + add);
     if (ctx.r5.u32) Store32(ctx.r5.u32, uint32_t(prev));
-    NotifyAll();
+    if (add > 0) NotifyObject(obj);
     ctx.r3.u64 = STATUS_SUCCESS;
 }
 
@@ -292,7 +371,7 @@ IMPORT(NtReleaseMutant)
     SetSignalState(obj, prev + 1);
     if (prev + 1 > 0) Store32(obj + 0x18, 0);
     if (ctx.r4.u32) Store32(ctx.r4.u32, uint32_t(prev));
-    NotifyAll();
+    if (prev + 1 > 0) NotifyObject(obj);
     ctx.r3.u64 = STATUS_SUCCESS;
 }
 
@@ -308,23 +387,35 @@ static std::once_flag g_timerThreadOnce;
 
 static void TimerThread()
 {
+    NameHostThread("timers");
+    std::unique_lock<std::mutex> lock(g_dispatchLock);
     for (;;)
     {
+        auto now = Clock::now();
+        bool hasNext = false;
+        Clock::time_point nextDue{};
+        for (auto& [obj, t] : g_timers)
         {
-            std::lock_guard<std::mutex> g(g_dispatchLock);
-            auto now = Clock::now();
-            bool fired = false;
-            for (auto& [obj, t] : g_timers)
+            if (!t.armed) continue;
+            if (now >= t.due)
             {
-                if (!t.armed || now < t.due) continue;
                 SetSignalState(obj, 1);
-                fired = true;
-                if (t.periodMs) t.due += std::chrono::milliseconds(t.periodMs);
+                NotifyObject(obj);
+                if (t.periodMs)
+                {
+                    t.due += std::chrono::milliseconds(t.periodMs);
+                    if (t.due <= now) t.due = now + std::chrono::milliseconds(t.periodMs);
+                }
                 else t.armed = false;
             }
-            if (fired) NotifyAll();
+            if (t.armed && (!hasNext || t.due < nextDue))
+            {
+                hasNext = true;
+                nextDue = t.due;
+            }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (hasNext) g_timerCv.wait_until(lock, nextDue);
+        else g_timerCv.wait(lock);
     }
 }
 
@@ -355,6 +446,7 @@ IMPORT(NtSetTimerEx)
     t.due = due;
     t.periodMs = ctx.r9.u32;
     t.armed = true;
+    g_timerCv.notify_one();
     ctx.r3.u64 = STATUS_SUCCESS;
 }
 

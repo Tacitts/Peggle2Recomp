@@ -15,6 +15,7 @@
 #include "xenos.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <unordered_map>
@@ -43,11 +44,30 @@ namespace
     ID3D12DescriptorHeap* g_samplerHeap = nullptr;
     ID3D12DescriptorHeap* g_cpuSrvHeap = nullptr;        // non-visible: one SRV per cached texture
     uint32_t g_srvSize = 0, g_samplerSize = 0;
-    uint32_t g_cpuSrvNext = 1;                           // slot 0: the dummy texture
+    uint32_t g_cpuSrvNext = kSlotsPerDraw;               // slots 0..31: contiguous dummy texture SRVs
     constexpr uint32_t kCpuSrvCount = 4096;
     std::vector<uint32_t> g_cpuSrvFree;
     uint32_t g_samplerNext = 0;
-    std::unordered_map<std::string, uint32_t> g_samplerTables;   // 32 descs (as bytes) -> heap offset
+
+    struct SamplerKey
+    {
+        uint32_t slots[kSlotsPerDraw]{};
+        bool operator==(const SamplerKey& o) const { return memcmp(slots, o.slots, sizeof(slots)) == 0; }
+    };
+    struct SamplerKeyHash
+    {
+        size_t operator()(const SamplerKey& k) const noexcept
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < kSlotsPerDraw; i += 2)
+            {
+                uint64_t v = uint64_t(k.slots[i]) | (uint64_t(k.slots[i + 1]) << 32);
+                h = (h ^ v) * 0x100000001B3ull;
+            }
+            return size_t(h ^ (h >> 32));
+        }
+    };
+    std::unordered_map<SamplerKey, uint32_t, SamplerKeyHash> g_samplerTables;   // packed 32-slot samplers -> heap offset
 
     struct FrameResources
     {
@@ -70,11 +90,60 @@ namespace
         uint64_t contentHash = 0;                        // live-memory fallback: sampled hash
         uint64_t lastFrame = 0;
     };
-    std::unordered_map<std::string, CachedTexture> g_textures;
+    struct TextureKey
+    {
+        uint32_t address, width, height, pitch, format, endian, tiled, swizzle;
+        bool operator==(const TextureKey& o) const = default;
+    };
+    struct TextureKeyHash
+    {
+        size_t operator()(const TextureKey& k) const noexcept
+        {
+            uint64_t h = uint64_t(k.address) | (uint64_t(k.swizzle) << 32);
+            h ^= (uint64_t(k.width) | (uint64_t(k.height) << 16) | (uint64_t(k.pitch) << 32) | (uint64_t(k.format) << 48)) * 0x9E3779B97F4A7C15ull;
+            h ^= uint64_t(k.endian | (k.tiled << 2)) * 0xBF58476D1CE4E5B9ull;
+            h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 27;
+            return size_t(h);
+        }
+    };
+    std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> g_textures;
     uint64_t g_frameCounter = 0;
 
-    std::unordered_map<std::string, ID3D12PipelineState*> g_psos;
+    struct PsoElemKey
+    {
+        uint8_t format = 0, slot = 0;
+        uint16_t offset = 0;
+        bool operator==(const PsoElemKey&) const = default;
+    };
+    struct PsoKey
+    {
+        uint64_t vsHash = 0, psHash = 0;
+        uint32_t blend = 0;
+        uint8_t mask = 0, topo = 0, elemCount = 0, pad = 0;
+        PsoElemKey elems[16]{};
+        bool operator==(const PsoKey& o) const = default;
+    };
+    struct PsoKeyHash
+    {
+        size_t operator()(const PsoKey& k) const noexcept
+        {
+            uint64_t h = k.vsHash ^ (k.psHash * 0x9E3779B97F4A7C15ull);
+            h ^= (uint64_t(k.blend) | (uint64_t(k.mask) << 32) | (uint64_t(k.topo) << 40) | (uint64_t(k.elemCount) << 48)) * 0xBF58476D1CE4E5B9ull;
+            for (uint8_t i = 0; i < k.elemCount; i++)
+            {
+                uint32_t e = uint32_t(k.elems[i].format) | (uint32_t(k.elems[i].slot) << 8) | (uint32_t(k.elems[i].offset) << 16);
+                h = (h ^ e) * 0x100000001B3ull;
+            }
+            return size_t(h ^ (h >> 32));
+        }
+    };
+    std::unordered_map<PsoKey, ID3D12PipelineState*, PsoKeyHash> g_psos;
+    std::unordered_map<uint64_t, std::shared_ptr<const TranslatedShader>> g_localShaders;   // render-thread cache
     std::unordered_map<uint64_t, bool> g_loggedSkip;
+
+    // Per-frame consecutive raw-CB deduplication (render thread only).
+    const DrawRecord* g_prevDraw = nullptr;
+    uint64_t g_prevVsRaw = 0, g_prevPsRaw = 0;
 
     // ---- EDRAM model ---------------------------------------------------------------------------
     // Xenos draws into on-chip EDRAM and "resolves" (copies) it to textures in memory. Here each
@@ -441,8 +510,7 @@ namespace
         uint32_t swizzle = (f[3] >> 1) & 0xFFF;
         auto rit = g_resolved.find(t.address & 0x1FFFFFFFu);
         if (rit != g_resolved.end()) return ResolvedSrv(rit->second, swizzle);
-        char key[96];
-        snprintf(key, sizeof(key), "%08X %ux%u p%u f%u e%u t%u s%03X", t.address, t.width, t.height, t.pitch, t.format, t.endian, t.tiled, swizzle);
+        TextureKey key{ t.address, t.width, t.height, t.pitch, t.format, t.endian, t.tiled, swizzle };
         // Decode from the snapshot taken at record time (falls back to live memory).
         const TextureSnapshot* content = snap && snap->address == t.address ? snap.get() : nullptr;
         auto it = g_textures.find(key);
@@ -511,7 +579,20 @@ namespace
         return c.cpuSrv;
     }
 
-    D3D12_SAMPLER_DESC SamplerFor(const uint32_t* f)
+    // Compact 32-bit key for one sampler slot: [0..1] mag/min linear, [2..4] U, [5..7] V, [8..10] W, [11..15] aniso.
+    constexpr uint32_t kDefaultPointSampler = (2u << 2) | (2u << 5) | (2u << 8) | (1u << 11);   // clamp/clamp/clamp, point, aniso 1
+    constexpr uint32_t kDefaultLinearSampler = 3u | (2u << 2) | (2u << 5) | (2u << 8) | (1u << 11);
+
+    uint32_t PackSampler(const uint32_t* f, int anisoSetting)
+    {
+        uint32_t linearMag = (((f[3] >> 19) & 3) == 1) ? 1u : 0u;
+        uint32_t linearMin = (((f[3] >> 21) & 3) == 1) ? 1u : 0u;
+        uint32_t u = (f[0] >> 10) & 7, v = (f[0] >> 13) & 7, w = (f[0] >> 16) & 7;
+        uint32_t aniso = (anisoSetting > 1 && linearMin && linearMag) ? uint32_t(std::min(anisoSetting, 16)) : 1u;
+        return linearMag | (linearMin << 1) | (u << 2) | (v << 5) | (w << 8) | (aniso << 11);
+    }
+
+    D3D12_SAMPLER_DESC UnpackSampler(uint32_t p)
     {
         auto mode = [](uint32_t m) {
             switch (m)
@@ -524,29 +605,30 @@ namespace
             }
         };
         D3D12_SAMPLER_DESC s{};
-        bool linearMag = ((f[3] >> 19) & 3) == 1, linearMin = ((f[3] >> 21) & 3) == 1;
-        s.Filter = linearMin ? (linearMag ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT)
-                             : (linearMag ? D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT);
-        s.AddressU = mode((f[0] >> 10) & 7);
-        s.AddressV = mode((f[0] >> 13) & 7);
-        s.AddressW = mode((f[0] >> 16) & 7);
-        s.MaxAnisotropy = 1;
-        // Launcher: anisotropic filtering for textures the game filters linearly (point-sampled
-        // pixel art and lookup textures stay as they are).
-        if (int aniso = GetSettings().anisotropy; aniso > 1 && linearMin && linearMag)
+        bool linearMag = (p & 1) != 0, linearMin = (p & 2) != 0;
+        uint32_t aniso = (p >> 11) & 0x1F;
+        if (aniso > 1 && linearMin && linearMag)
         {
             s.Filter = D3D12_FILTER_ANISOTROPIC;
-            s.MaxAnisotropy = UINT(std::min(aniso, 16));
+            s.MaxAnisotropy = aniso;
         }
+        else
+        {
+            s.Filter = linearMin ? (linearMag ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT)
+                                 : (linearMag ? D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT : D3D12_FILTER_MIN_MAG_MIP_POINT);
+            s.MaxAnisotropy = 1;
+        }
+        s.AddressU = mode((p >> 2) & 7);
+        s.AddressV = mode((p >> 5) & 7);
+        s.AddressW = mode((p >> 8) & 7);
         s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         s.MaxLOD = D3D12_FLOAT32_MAX;
         return s;
     }
 
     // Offset of a 32-entry sampler table in the sampler heap (deduplicated, persistent).
-    uint32_t SamplerTable(const D3D12_SAMPLER_DESC (&descs)[kSlotsPerDraw])
+    uint32_t SamplerTable(const SamplerKey& key)
     {
-        std::string key((const char*)descs, sizeof(descs));
         auto it = g_samplerTables.find(key);
         if (it != g_samplerTables.end()) return it->second;
         if (g_samplerNext + kSlotsPerDraw > kSamplerHeapSize) { g_samplerTables.clear(); g_samplerNext = 0; }
@@ -555,9 +637,10 @@ namespace
         D3D12_CPU_DESCRIPTOR_HANDLE h = g_samplerHeap->GetCPUDescriptorHandleForHeapStart();
         for (uint32_t i = 0; i < kSlotsPerDraw; i++)
         {
+            D3D12_SAMPLER_DESC desc = UnpackSampler(key.slots[i]);
             D3D12_CPU_DESCRIPTOR_HANDLE hi = h;
             hi.ptr += SIZE_T(at + i) * g_samplerSize;
-            g_dev->CreateSampler(&descs[i], hi);
+            g_dev->CreateSampler(&desc, hi);
         }
         g_samplerTables[key] = at;
         return at;
@@ -663,15 +746,18 @@ namespace
     }
 
     ID3D12PipelineState* PipelineFor(const DrawRecord& d, const TranslatedShader& vs, const TranslatedShader& ps,
-                                     const std::vector<D3D12_INPUT_ELEMENT_DESC>& layout, D3D12_PRIMITIVE_TOPOLOGY_TYPE topo)
+                                     const D3D12_INPUT_ELEMENT_DESC* layout, size_t layoutCount, D3D12_PRIMITIVE_TOPOLOGY_TYPE topo)
     {
         uint32_t blend = d.Reg(xreg::RB_BLENDCONTROL0), mask = d.Reg(xreg::RB_COLOR_MASK) & 0xF;
-        std::string key;
-        key.resize(32);
-        snprintf(key.data(), key.size(), "%016llX%08X", (unsigned long long)(d.vsHash ^ (d.psHash * 31)), blend);
-        key += char('0' + mask);
-        key += char('0' + topo);
-        for (auto& e : layout) { key += char(e.Format); key += char(e.InputSlot); key += std::to_string(e.AlignedByteOffset); }
+        PsoKey key{};
+        key.vsHash = d.vsHash;
+        key.psHash = d.psHash;
+        key.blend = blend;
+        key.mask = uint8_t(mask);
+        key.topo = uint8_t(topo);
+        key.elemCount = uint8_t(std::min<size_t>(layoutCount, 16));
+        for (uint8_t i = 0; i < key.elemCount; i++)
+            key.elems[i] = { uint8_t(layout[i].Format), uint8_t(layout[i].InputSlot), uint16_t(layout[i].AlignedByteOffset) };
         auto it = g_psos.find(key);
         if (it != g_psos.end()) return it->second;
 
@@ -695,7 +781,7 @@ namespace
         pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         pd.RasterizerState.DepthClipEnable = FALSE;
         pd.DepthStencilState.DepthEnable = FALSE;
-        pd.InputLayout = { layout.data(), UINT(layout.size()) };
+        pd.InputLayout = { layout, UINT(layoutCount) };
         pd.PrimitiveTopologyType = topo;
         pd.NumRenderTargets = 1;
         pd.RTVFormats[0] = kRtFormat;
@@ -706,9 +792,18 @@ namespace
             Log("[draw] PSO for vs %016llX ps %016llX failed (0x%08X)", (unsigned long long)d.vsHash, (unsigned long long)d.psHash, uint32_t(hr));
         else
             Log("[draw] PSO #%zu: vs %016llX ps %016llX blend 0x%08X mask 0x%X topology %d, %zu inputs", g_psos.size() + 1,
-                (unsigned long long)d.vsHash, (unsigned long long)d.psHash, blend, mask, int(topo), layout.size());
+                (unsigned long long)d.vsHash, (unsigned long long)d.psHash, blend, mask, int(topo), layoutCount);
         g_psos[key] = pso;   // null on failure: don't retry every frame
         return pso;
+    }
+
+    const TranslatedShader* CachedShader(uint64_t hash, bool pixel, const std::vector<uint32_t>& code)
+    {
+        auto it = g_localShaders.find(hash);
+        if (it != g_localShaders.end()) return it->second.get();
+        auto sh = TranslateShader(hash, pixel, code);
+        g_localShaders[hash] = sh;
+        return sh.get();
     }
 
     void SkipOnce(uint64_t key, const char* why, const DrawRecord& d)
@@ -730,15 +825,16 @@ namespace
         if (alphaTest && alphaFunc == 0) return false;           // alpha test "never"
         if ((d.Reg(xreg::RB_COLOR_MASK) & 0xF) == 0) return false; // no colour writes (depth-only)
 
-        auto vs = TranslateShader(d.vsHash, false, *d.vsCode);
-        auto ps = TranslateShader(d.psHash, true, *d.psCode);
+        const TranslatedShader* vs = CachedShader(d.vsHash, false, *d.vsCode);
+        const TranslatedShader* ps = CachedShader(d.psHash, true, *d.psCode);
         if (!vs || !ps) { SkipOnce(d.vsHash ^ d.psHash, "shader translation failed", d); return false; }
 
         // Primitive type -> topology (+ generated indices / expanded vertices).
         D3D12_PRIMITIVE_TOPOLOGY topo;
         D3D12_PRIMITIVE_TOPOLOGY_TYPE topoType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         uint32_t n = d.numIndices;
-        std::vector<uint16_t> indices;
+        static std::vector<uint16_t> indices;   // render thread only: reused across draws
+        indices.clear();
         bool rectList = false;
         switch (d.prim)
         {
@@ -757,12 +853,12 @@ namespace
         default: SkipOnce(d.prim * 0x9E3779B97F4A7C15ull, "unsupported primitive type", d); return false;
         }
 
-        // Input layout: one input slot per vertex fetch constant used.
+        // Input layout: one input slot per vertex fetch constant used (stack arrays, max 16 elements).
         const auto& elements = vs->info.vertexElements;
-        std::vector<D3D12_INPUT_ELEMENT_DESC> layout;
-        std::vector<uint32_t> slotOf(elements.size()), elementBytes(elements.size());
-        std::vector<uint32_t> streamIndex;   // input slot -> index in d.streams
-        std::vector<uint32_t> strides;
+        if (elements.size() > 16) return false;
+        D3D12_INPUT_ELEMENT_DESC layout[16];
+        uint32_t slotOf[16], elementBytes[16], streamIndex[16], strides[16];
+        size_t layoutCount = 0, streamCount = 0;
         for (size_t i = 0; i < elements.size(); i++)
         {
             const auto& e = elements[i];
@@ -772,18 +868,19 @@ namespace
             uint32_t s = 0;
             for (; s < d.streams.size(); s++) if (d.streams[s].fetchSlot == e.fetchSlot) break;
             if (s == d.streams.size()) return false;
-            uint32_t slot = uint32_t(std::find(streamIndex.begin(), streamIndex.end(), s) - streamIndex.begin());
-            if (slot == streamIndex.size()) { streamIndex.push_back(s); strides.push_back(e.strideDwords * 4); }
+            uint32_t slot = 0;
+            for (; slot < streamCount; slot++) if (streamIndex[slot] == s) break;
+            if (slot == streamCount) { streamIndex[streamCount] = s; strides[streamCount] = e.strideDwords * 4; ++streamCount; }
             slotOf[i] = slot;
             elementBytes[i] = bytes;
             static const char* kTexcoord = "TEXCOORD";
-            layout.push_back({ kTexcoord, e.semanticIndex, fmt, slot, e.offsetDwords * 4, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 });
+            layout[layoutCount++] = { kTexcoord, e.semanticIndex, fmt, slot, e.offsetDwords * 4, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 };
         }
 
         // Vertex buffers (rect lists: 3 vertices -> 6, adding the 4th corner).
         uint32_t drawVertices = rectList ? (n / 3) * 6 : n;
-        std::vector<D3D12_VERTEX_BUFFER_VIEW> views(streamIndex.size());
-        for (size_t slot = 0; slot < streamIndex.size(); slot++)
+        D3D12_VERTEX_BUFFER_VIEW views[16];
+        for (size_t slot = 0; slot < streamCount; slot++)
         {
             const auto& src = d.streams[streamIndex[slot]].data;
             uint32_t stride = std::max<uint32_t>(strides[slot], 4);
@@ -862,7 +959,15 @@ namespace
             }
             return va;
         };
-        uint64_t vsRaw = rawCb(d.vsConsts), psRaw = rawCb(d.psConsts);
+        bool sameBoolsLoops = g_prevDraw && memcmp(d.bools, g_prevDraw->bools, sizeof(d.bools)) == 0 &&
+                              memcmp(d.loops, g_prevDraw->loops, sizeof(d.loops)) == 0;
+        uint64_t vsRaw = (sameBoolsLoops && g_prevVsRaw && memcmp(d.vsConsts, g_prevDraw->vsConsts, sizeof(d.vsConsts)) == 0)
+            ? g_prevVsRaw : rawCb(d.vsConsts);
+        uint64_t psRaw = (sameBoolsLoops && g_prevPsRaw && memcmp(d.psConsts, g_prevDraw->psConsts, sizeof(d.psConsts)) == 0)
+            ? g_prevPsRaw : rawCb(d.psConsts);
+        g_prevDraw = &d;
+        g_prevVsRaw = vsRaw;
+        g_prevPsRaw = psRaw;
         uint64_t sharedVa;
         uint8_t* shared = Alloc(fr, 512, 256, sharedVa);
         if (!vsRaw || !psRaw || !shared) return false;
@@ -894,25 +999,34 @@ namespace
         c19[2] = -1.0f;
         c19[3] = 1.0f;
 
-        // Descriptor tables: textures and samplers for all 32 fetch slots.
+        // Descriptor tables: fill all 32 slots with contiguous dummy SRVs in one copy, then
+        // overwrite only the slots actually sampled by the VS/PS.
         if (fr.srvUsed + kSlotsPerDraw > kSrvPerFrame) return false;
         uint32_t srvBase = uint32_t(&fr - g_frameRes.data()) * kSrvPerFrame + fr.srvUsed;
         fr.srvUsed += kSlotsPerDraw;
-        D3D12_SAMPLER_DESC samplers[kSlotsPerDraw];
+        D3D12_CPU_DESCRIPTOR_HANDLE srvDstBase = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
+        srvDstBase.ptr += SIZE_T(srvBase) * g_srvSize;
+        g_dev->CopyDescriptorsSimple(kSlotsPerDraw, srvDstBase, CpuSrv(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        SamplerKey smpKey;
+        for (uint32_t s = 0; s < kSlotsPerDraw; s++) smpKey.slots[s] = kDefaultPointSampler;
         uint32_t used = ps->info.textureSlotMask | vs->info.textureSlotMask;
-        for (uint32_t s = 0; s < kSlotsPerDraw; s++)
+        int anisoSetting = GetSettings().anisotropy;
+        for (uint32_t m = used; m; m &= m - 1)
         {
+            uint32_t s = uint32_t(std::countr_zero(m));
             const uint32_t* f = d.fetch + s * 6;
-            uint32_t cpu = (used & (1u << s)) ? TextureFor(list, fr, f, d.textures[s]) : 0;
-            D3D12_CPU_DESCRIPTOR_HANDLE dst = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
-            dst.ptr += SIZE_T(srvBase + s) * g_srvSize;
-            g_dev->CopyDescriptorsSimple(1, dst, CpuSrv(cpu), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            samplers[s] = (used & (1u << s)) ? SamplerFor(f) : SamplerFor(d.fetch);
-            if (!(used & (1u << s))) { samplers[s] = {}; samplers[s].Filter = D3D12_FILTER_MIN_MAG_MIP_POINT; samplers[s].AddressU = samplers[s].AddressV = samplers[s].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP; samplers[s].MaxAnisotropy = 1; samplers[s].MaxLOD = D3D12_FLOAT32_MAX; }
+            uint32_t cpu = TextureFor(list, fr, f, d.textures[s]);
+            if (cpu != 0)
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE dst = srvDstBase;
+                dst.ptr += SIZE_T(s) * g_srvSize;
+                g_dev->CopyDescriptorsSimple(1, dst, CpuSrv(cpu), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            smpKey.slots[s] = PackSampler(f, anisoSetting);
         }
-        uint32_t samplerBase = SamplerTable(samplers);
+        uint32_t samplerBase = SamplerTable(smpKey);
 
-        ID3D12PipelineState* pso = PipelineFor(d, *vs, *ps, layout, topoType);
+        ID3D12PipelineState* pso = PipelineFor(d, *vs, *ps, layout, layoutCount, topoType);
         if (!pso) return false;
 
         // Scissor: PA_SC_WINDOW_SCISSOR_TL/BR (x bits 0-14, y bits 16-30).
@@ -943,7 +1057,7 @@ namespace
         list->OMSetBlendFactor(blendFactor);
         list->RSSetScissorRects(1, &sc);
         list->IASetPrimitiveTopology(topo);
-        if (!views.empty()) list->IASetVertexBuffers(0, UINT(views.size()), views.data());
+        if (streamCount > 0) list->IASetVertexBuffers(0, UINT(streamCount), views);
         if (!indices.empty())
         {
             uint64_t iva;
@@ -1155,15 +1269,9 @@ namespace
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
         g_dev->CreateShaderResourceView(tex, &sd, dst);
-        D3D12_SAMPLER_DESC samplers[kSlotsPerDraw]{};
-        for (auto& sm : samplers)
-        {
-            sm.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-            sm.AddressU = sm.AddressV = sm.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            sm.MaxAnisotropy = 1;
-            sm.MaxLOD = D3D12_FLOAT32_MAX;
-        }
-        uint32_t smpBase = SamplerTable(samplers);
+        SamplerKey smpKey;
+        for (uint32_t s = 0; s < kSlotsPerDraw; s++) smpKey.slots[s] = kDefaultLinearSampler;
+        uint32_t smpBase = SamplerTable(smpKey);
         uint64_t cbVa;
         float* cb = (float*)Alloc(fr, 256, 256, cbVa);
         if (!cb) return;
@@ -1244,7 +1352,8 @@ bool DrawInit(ID3D12Device* device, uint32_t framesInFlight)
         D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
         D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1, D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
     sd.Texture2D.MipLevels = 1;
-    g_dev->CreateShaderResourceView(g_dummyTexture, &sd, CpuSrv(0));
+    for (uint32_t i = 0; i < kSlotsPerDraw; i++)
+        g_dev->CreateShaderResourceView(g_dummyTexture, &sd, CpuSrv(i));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     hd.NumDescriptors = kTargetRtvCount;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
@@ -1264,6 +1373,8 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
     fr.release.clear();
     fr.used = 0;
     fr.srvUsed = 0;
+    g_prevDraw = nullptr;
+    g_prevVsRaw = g_prevPsRaw = 0;
     ++g_frameCounter;
 
     static bool dummyReady = false;
@@ -1332,6 +1443,8 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
         if (t != bound || t->state != D3D12_RESOURCE_STATE_RENDER_TARGET) { Bind(list, *t); bound = t; }
         if (ExecuteDraw(list, fr, d, *t)) executed++;
     }
+    g_prevDraw = nullptr;
+    g_prevVsRaw = g_prevPsRaw = 0;
 
     // Present the texture VdSwap displays (else the widest surface), scaled into the game area.
     auto front = frontBuffer ? g_resolved.find(frontBuffer) : g_resolved.end();

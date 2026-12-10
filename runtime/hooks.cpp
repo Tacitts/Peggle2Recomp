@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <intrin.h>
 #include "xenos.h"
 #include "mouse_aim.h"
 #include <algorithm>
@@ -139,6 +140,38 @@ PPC_FUNC(sub_8288B1C8)
 {
     GpuDrainRing();
     __imp__sub_8288B1C8(ctx, base);
+}
+
+// D3D GPU wait helpers (called by BlockOnFence, flip queue limit, ring space wait, and query waits):
+// the title's spin-wait step (sub_8261D378) originally relied on Xenon db16cyc instructions that
+// recompile to no-ops, causing the main thread to busy-spin at ~80-100% of a CPU core waiting for
+// vblank/fences. Sleep on GPU progress notifications after a couple of quick checks.
+static thread_local uint64_t t_d3dWaitSeq = 0;
+static thread_local uint32_t t_d3dWaitSpins = 0;
+PPC_FUNC_IMPL(__imp__sub_8261D280);
+PPC_FUNC(sub_8261D280)
+{
+    t_d3dWaitSeq = GpuProgressSeq();
+    t_d3dWaitSpins = 0;
+    __imp__sub_8261D280(ctx, base);
+}
+PPC_FUNC_IMPL(__imp__sub_8261D378);
+PPC_FUNC(sub_8261D378)
+{
+    __imp__sub_8261D378(ctx, base);
+    if (ctx.r3.u32 != 0)
+    {
+        if (t_d3dWaitSpins < 2)
+        {
+            if (t_d3dWaitSpins == 0) t_d3dWaitSeq = GpuProgressSeq();
+            ++t_d3dWaitSpins;
+            _mm_pause();
+        }
+        else
+        {
+            GpuWaitForProgress(t_d3dWaitSeq);
+        }
+    }
 }
 
 // ---- Optional 60 fps: PEGGLE2_60FPS=1 -----------------------------------------------------------
