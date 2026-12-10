@@ -18,6 +18,7 @@ bool IntroSkipHidingScreen();   // skip_intro.cpp
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <map>
 #include <thread>
@@ -177,6 +178,8 @@ namespace
     uint64_t g_gpuFrame = 0;           // swap markers seen
     constexpr uint64_t kDynamicFrames = 300;
     std::unordered_map<uint64_t, SnapshotEntry> g_snapshots;   // (address, size) -> latest copy
+    struct BinkCleanPlane { std::shared_ptr<const TextureSnapshot> snap; uint64_t frame = 0; };
+    std::unordered_map<uint32_t, BinkCleanPlane> g_binkCleanPlanes;   // guest addr -> latest clean Bink plane
 
     std::shared_ptr<const TextureSnapshot> SnapshotTexture(const uint32_t* f, bool cache = true)
     {
@@ -200,6 +203,15 @@ namespace
             plane->address = t.address;
             plane->data.assign(p, p + bytes);
             return plane;
+        }
+        // If a non-Bink draw still has an active Bink movie plane left bound in a fetch slot
+        // (e.g. a pre-pass before BinkMovie::Draw rebinds slot 0), reuse the last clean Bink
+        // snapshot instead of racing BinkAsy3 or spinning on the GPU thread.
+        if (auto bit = g_binkCleanPlanes.find(t.address); bit != g_binkCleanPlanes.end())
+        {
+            if (g_gpuFrame - bit->second.frame <= 2 && bit->second.snap && bit->second.snap->data.size() == bytes)
+                return bit->second.snap;
+            if (g_gpuFrame - bit->second.frame > 2) g_binkCleanPlanes.erase(bit);
         }
         auto& e = g_snapshots[(uint64_t(t.address) << 32) | bytes];
         if (e.hashFrame == g_gpuFrame && e.snap) return e.snap;   // already checked this frame
@@ -295,42 +307,63 @@ namespace
         memcpy(rec->state, g_regs + xreg::STATE_BASE, sizeof(rec->state));
         const ShaderInfo& vsInfo = InfoFor(g_curShader[0], false);
         uint32_t texSlots = vsInfo.textureSlotMask | InfoFor(g_curShader[1], true).textureSlotMask;
-        if (rec->psHash == 0x8256A2242FBF7F5Full && texSlots == 0xF)
+        unsigned moviePlanes = 0;
+        if (rec->psHash == 0x03879B18D4D97D74ull && texSlots == 0x7) moviePlanes = 3;
+        else if (rec->psHash == 0x8256A2242FBF7F5Full && texSlots == 0xF) moviePlanes = 4;
+        if (moviePlanes)
         {
-            // Capture the four Bink planes together. Independent retries can stall
-            // the GPU thread and then leave the draw with mismatched planes.
+            // Capture all Bink YUV(A) planes together so planes can never come from different
+            // movie frames or tear mid-decode.
             static std::shared_ptr<const DrawRecord> lastMovieFrame;
             static uint64_t lastMovieDraw = 0;
-            if (g_gpuFrame - lastMovieDraw > 1) lastMovieFrame.reset();
+            static uint64_t movieFallbacks = 0;
+            if (g_gpuFrame - lastMovieDraw > 1 || (lastMovieFrame && lastMovieFrame->psHash != rec->psHash))
+                lastMovieFrame.reset();
             lastMovieDraw = g_gpuFrame;
-            bool stable = true;
-            for (unsigned slot = 0; slot < 4; ++slot)
-                rec->textures[slot] = SnapshotTexture(rec->fetch + slot * 6, false);
-            for (unsigned slot = 0; slot < 4 && stable; ++slot)
+            bool stable = false;
+            for (int attempt = 0; attempt < 4 && !stable; ++attempt)
             {
-                const auto& plane = rec->textures[slot];
-                stable = plane && memcmp(plane->data.data(), GuestPtr(plane->address), plane->data.size()) == 0;
+                stable = true;
+                for (unsigned slot = 0; slot < moviePlanes; ++slot)
+                    rec->textures[slot] = SnapshotTexture(rec->fetch + slot * 6, false);
+                for (unsigned slot = 0; slot < moviePlanes && stable; ++slot)
+                {
+                    const auto& plane = rec->textures[slot];
+                    stable = plane && memcmp(plane->data.data(), GuestPtr(plane->address), plane->data.size()) == 0;
+                }
+                if (!stable && attempt < 3)
+                {
+                    for (auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(250);
+                         std::chrono::steady_clock::now() < until;)
+                        std::this_thread::yield();
+                }
             }
             if (stable)
             {
                 if (lastMovieFrame)
                 {
-                    for (unsigned slot = 0; slot < 4; ++slot)
+                    for (unsigned slot = 0; slot < moviePlanes; ++slot)
                     {
                         const auto& previous = lastMovieFrame->textures[slot];
                         const auto& current = rec->textures[slot];
-                        if (previous->address == current->address && previous->data == current->data)
+                        if (previous && current && previous->address == current->address && previous->data == current->data)
                             rec->textures[slot] = previous;
                     }
                 }
+                for (unsigned slot = 0; slot < moviePlanes; ++slot)
+                    if (rec->textures[slot])
+                        g_binkCleanPlanes[rec->textures[slot]->address] = { rec->textures[slot], g_gpuFrame };
                 lastMovieFrame = rec;
             }
             else
             {
+                if (++movieFallbacks <= 5 || (movieFallbacks % 100) == 0)
+                    Log("[gpu] Bink %u-plane frame was being written while copied: kept previous frame (%llu times)",
+                        moviePlanes, (unsigned long long)movieFallbacks);
                 if (!lastMovieFrame) return;
-                for (unsigned slot = 0; slot < 4; ++slot)
+                for (unsigned slot = 0; slot < moviePlanes; ++slot)
                     rec->textures[slot] = lastMovieFrame->textures[slot];
-                memcpy(rec->fetch, lastMovieFrame->fetch, 4 * 6 * sizeof(uint32_t));
+                memcpy(rec->fetch, lastMovieFrame->fetch, moviePlanes * 6 * sizeof(uint32_t));
             }
         }
         else
@@ -397,7 +430,12 @@ namespace
     std::atomic<uint64_t> g_hostVblanks{ 0 };
     std::atomic<bool> g_hostVblankMode{ false };
     uint64_t g_hostVblanksSeen = 0;
-    HANDLE g_gpuWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // host vblank arrived
+    HANDLE g_gpuWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // host vblank or kickoff arrived
+    std::mutex g_drainLock;
+    std::condition_variable g_drainCv;
+    std::atomic<uint32_t> g_readPtrAtomic{ 0 };
+    std::atomic<bool> g_ringBusy{ false };
+    thread_local bool t_onGpuThread = false;
 
     uint32_t PhysToGuest(uint32_t phys) { return 0xA0000000u | (phys & 0x1FFFFFFFu); }
 
@@ -817,6 +855,7 @@ namespace
 
     void GpuThread()
     {
+        t_onGpuThread = true;
         NameHostThread("gpu");
         PublishDisplayRegisters();
         InitGuestThread(g_gpuCtx, 0x10000, 0x6B0);   // runtime-owned "GPU" thread
@@ -828,15 +867,24 @@ namespace
             uint32_t wptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % (g_ringDwords ? g_ringDwords : 1);
             if (g_ringDwords && wptr != g_readPtr)
             {
+                g_ringBusy.store(true, std::memory_order_release);
                 Reader rb{ g_ringPhys, g_ringDwords, g_readPtr, true };
                 ExecuteBuffer(rb, wptr, 0);
                 g_readPtr = rb.pos;
                 g_regs[REG_CP_RB_RPTR] = g_readPtr;
                 Store32(kGpuRegisterBase + REG_CP_RB_RPTR * 4, g_readPtr);
                 if (g_rptrWriteBackPhys) Store32(PhysToGuest(g_rptrWriteBackPhys), g_readPtr);
+                {
+                    std::lock_guard<std::mutex> lk(g_drainLock);
+                    g_readPtrAtomic.store(g_readPtr, std::memory_order_release);
+                    g_ringBusy.store(false, std::memory_order_release);
+                }
+                g_drainCv.notify_all();
             }
             TickVblank();
-            // Idle: wake at once for a host vblank, otherwise poll the ring every ~1 ms
+            uint32_t wptrAfter = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % (g_ringDwords ? g_ringDwords : 1);
+            if (g_ringDwords && wptrAfter != g_readPtr) continue;
+            // Idle: wake at once for a host vblank or ring kickoff, otherwise poll every ~1 ms
             // (timeBeginPeriod(1) is set at startup).
             WaitForSingleObject(g_gpuWake, 1);
         }
@@ -855,6 +903,20 @@ void GpuHostVblank()
     SetEvent(g_gpuWake);
 }
 void GpuHostVblankLost() { g_hostVblankMode.store(false, std::memory_order_relaxed); }
+void GpuWake() { SetEvent(g_gpuWake); }
+void GpuDrainRing()
+{
+    if (t_onGpuThread || !g_ringDwords) return;
+    uint32_t wptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
+    if (g_readPtrAtomic.load(std::memory_order_acquire) == wptr && !g_ringBusy.load(std::memory_order_acquire))
+        return;
+    SetEvent(g_gpuWake);
+    std::unique_lock<std::mutex> lk(g_drainLock);
+    g_drainCv.wait_for(lk, std::chrono::milliseconds(25), [] {
+        uint32_t curWptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
+        return g_readPtrAtomic.load(std::memory_order_acquire) == curWptr && !g_ringBusy.load(std::memory_order_acquire);
+    });
+}
 
 // ---- Display queries ---------------------------------------------------------------------------
 // X_VIDEO_MODE: width, height, interlaced, widescreen, hi-def, f32 refresh, standard,

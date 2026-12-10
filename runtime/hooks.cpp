@@ -123,6 +123,24 @@ PPC_FUNC(sub_8261EF88)
     NoteFlips();
 }
 
+// D3D ring-buffer kickoff (writes CP_RB_WPTR after VdSwap and command flushes): wake the GPU
+// thread immediately instead of waiting for its 1 ms poll.
+PPC_FUNC_IMPL(__imp__sub_82624250);
+PPC_FUNC(sub_82624250)
+{
+    __imp__sub_82624250(ctx, base);
+    GpuWake();
+}
+
+// BinkDoFrameAsync: drain kicked-off GPU ring packets before BinkAsy3 overwrites the double-
+// buffered YUV(A) movie planes that the previous frame's draw still references.
+PPC_FUNC_IMPL(__imp__sub_8288B1C8);
+PPC_FUNC(sub_8288B1C8)
+{
+    GpuDrainRing();
+    __imp__sub_8288B1C8(ctx, base);
+}
+
 // ---- Optional 60 fps: PEGGLE2_60FPS=1 -----------------------------------------------------------
 // The title runs its logic at a fixed 60 updates per second and draws every second update: the
 // frame step (0x8242F8A8, loop mode byte 0x828CE748 = 1) calls the update (0x8242F2C8) and the
