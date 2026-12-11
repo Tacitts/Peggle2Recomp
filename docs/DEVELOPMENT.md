@@ -50,6 +50,44 @@ Useful analysis scripts used during bring-up live in `tools/analysis/` (call gra
 finders, `.pdata` lookups, shader-container scanning); they take the decrypted image
 written by `xexdump --dump-image`.
 
+### Load profiling and CPU builds
+
+To check the playfield background, set `PEGGLE2_SCREENSHOT_FRAME=2850,3100` and
+`PEGGLE2_DUMP_FRAME=2850` for a 55-second fresh-save run. In the aiming tutorial,
+the landscape should reach the inside of the right rail. The texture fetch specifies
+810×720 even though the copy scissor spans 816 pixels and the row pitch is 832.
+Check for an 810×720 resolve in the log and 1280×720 front buffers.
+
+Use `-Background` with the load benchmark to keep the game hidden, send silent samples to
+the audio endpoint, and ignore physical controllers. This still runs the renderer and mixer.
+Add `-Aim` to sweep the left stick after 38 seconds for the tutorial. Set
+`PEGGLE2_CACHE_STATS=1` to log skipped DXT atlas hashes.
+Hidden windows can have different presentation timing, so compare game swaps under the
+same conditions. Use a separate build directory for testing to keep its saves isolated.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench_load.ps1 -Background -Spikes -Runs 1 -Seconds 70 -BuildDir build\test -GameDir build\runtime\game
+```
+
+The default CPU target is Sandy Bridge. For an AVX2/FMA machine, add
+`"-DPEGGLE2_CPU=haswell"` to both build commands below. Keep the two builds on
+the same revision, compiler, CPU target and optional dependencies. In a cmd.exe prompt
+at the repository root, with your extracted game in build\runtime\game, run
+
+```bat
+tools\build.cmd runtime build\train "-DPEGGLE2_PGO_GENERATE=ON"
+set "LLVM_PROFILE_FILE=%CD%\build\train\gameplay.profraw"
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench_load.ps1 -Background -Aim -Runs 1 -Seconds 130 -BuildDir build\train -GameDir build\runtime\game
+"C:\Program Files\LLVM\bin\llvm-profdata.exe" merge -o build\gameplay.profdata build\train\gameplay.profraw
+tools\build.cmd runtime build\optimized "-DPEGGLE2_PGO_USE=%CD%\build\gameplay.profdata"
+set "LLVM_PROFILE_FILE="
+```
+
+The instrumented build writes counters once after 120 seconds of runtime because the game
+and benchmark can exit without running CRT cleanup. Check for a zero result in the
+`[pgo]` log line. Use the optimized build for timing. Training builds collect counters
+on both guest and runtime code and have additional overhead.
+
 ## Start screen and settings
 
 `Peggle2.exe` opens its own window on a start screen: the settings, drawn in the game window with
@@ -288,7 +326,7 @@ Environment switches (set before starting `Peggle2.exe`):
 | `PEGGLE2_60FPS=1` / `0` | Force the 60 fps mode on / off (overrides the setting) |
 | `PEGGLE2_PROFILE=spikes` | Per-thread breakdown (leaf and inclusive) of every game frame over 40 ms |
 | `PEGGLE2_PROFILE=<start>,<seconds>` | Whole-run profile of every thread |
-| `PEGGLE2_LATE_LOG=1` | Log each late game swap and late shown frame after swap 900 |
+| `PEGGLE2_LATE_LOG=1` | Log the first 80 game swaps and 80 presentation gaps over 40 ms, including startup |
 | `PEGGLE2_FLIP_LOG=1` | Log each of the title's flip requests (target vblank, lateness) |
 | `PEGGLE2_IO_LOG=1` | Log slow guest file writes and flushes |
 | `PEGGLE2_PRESENT=submit` | Present frames as soon as their draws arrive instead of on the title's flips |

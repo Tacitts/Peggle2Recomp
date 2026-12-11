@@ -193,12 +193,14 @@ namespace
     struct SnapshotEntry
     {
         uint64_t sample = 0;
+        std::unique_ptr<uint8_t[]> atlasSamples; // 64 x 16 bytes for large DXT textures
         std::shared_ptr<const TextureSnapshot> snap;   // full copy, held only briefly after creation/change
         std::shared_ptr<const TextureSnapshot> token;  // 0-byte {address, id} token for steady-state cache hits
         uint64_t dynamicUntil = 0;     // GPU frame until which the texture counts as dynamic
         uint64_t copiedFrame = ~0ull;  // GPU frame of the last copy
-        uint64_t hashFrame = ~0ull;    // GPU frame of the last full hash
+        uint64_t hashFrame = ~0ull;    // GPU frame of the last content check
     };
+    uint64_t g_atlasHits = 0;
     uint64_t g_gpuFrame = 0;           // swap markers seen
     uint64_t g_nextSnapshotId = 1;     // monotonic content generation id (GPU thread only)
     constexpr uint64_t kDynamicFrames = 300;
@@ -328,6 +330,28 @@ namespace
         if (e.hashFrame == g_gpuFrame && (e.snap || e.token))
             return e.snap ? e.snap : e.token;   // already checked this frame
         e.hashFrame = g_gpuFrame;
+        // Allocation invalidations above discard stale tokens. Guest suballocations
+        // can still change in place, so compare the same 64 spots as the hash
+        // directly against the uploaded DXT data, without a serial FNV chain.
+        uint32_t blockBytes;
+        const bool atlas = bytes > (256u << 10) && GuestDxtUploadable(t, blockBytes);
+        bool atlasChanged = false;
+        if (atlas && e.atlasSamples && e.token && !e.dynamicUntil)
+        {
+            bool same = true;
+            for (size_t i = 0; i < 64; ++i)
+                if (memcmp(e.atlasSamples.get() + 16 * i, p + (bytes - 16ull) * i / 63, 16))
+                {
+                    same = false;
+                    break;
+                }
+            if (same)
+            {
+                ++g_atlasHits;
+                return e.snap ? e.snap : e.token;
+            }
+            atlasChanged = true;
+        }
         // Change detection: small textures (<= 256 KB) are hashed in full (once per frame);
         // larger ones (atlases, movie planes) by 64 sampled 16-byte spots to avoid hashing
         // tens of megabytes per frame at 60 fps.
@@ -353,7 +377,7 @@ namespace
             }
         }
         bool hasEntry = e.snap || e.token;
-        bool changed = hasEntry && e.sample != h;
+        bool changed = hasEntry && (atlasChanged || e.sample != h);
         if (changed) e.dynamicUntil = g_gpuFrame + kDynamicFrames;
         bool dynamicRefresh = g_gpuFrame <= e.dynamicUntil && e.copiedFrame != g_gpuFrame;
         if (!hasEntry || changed || dynamicRefresh)
@@ -391,6 +415,13 @@ namespace
                 e.copiedFrame = ~0ull;   // copy again next frame
                 return e.snap ? e.snap : e.token;
             }
+            if (atlas && !e.dynamicUntil)
+            {
+                e.atlasSamples = std::make_unique<uint8_t[]>(64 * 16);
+                for (size_t i = 0; i < 64; ++i)
+                    memcpy(e.atlasSamples.get() + 16 * i, snap->data.data() + (bytes - 16ull) * i / 63, 16);
+            }
+            else e.atlasSamples.reset();
             snap->id = g_nextSnapshotId++;
             auto tok = std::make_shared<TextureSnapshot>();
             tok->address = t.address;
@@ -430,6 +461,7 @@ namespace
         memcpy(rec->state, g_regs + xreg::STATE_BASE, sizeof(rec->state));
         const ShaderInfo& vsInfo = InfoFor(g_curShader[0], false);
         uint32_t texSlots = vsInfo.textureSlotMask | InfoFor(g_curShader[1], true).textureSlotMask;
+        rec->textureSlotMask = texSlots;
         unsigned moviePlanes = 0;
         if (rec->psHash == 0x03879B18D4D97D74ull && texSlots == 0x7) moviePlanes = 3;
         else if (rec->psHash == 0x8256A2242FBF7F5Full && texSlots == 0xF) moviePlanes = 4;
@@ -987,6 +1019,8 @@ namespace
             if (count >= 2 && r.Read() == kSwapMarker)
             {
                 g_gpuFrame++;
+                if (g_gpuFrame % 600 == 0 && getenv("PEGGLE2_CACHE_STATS"))
+                    Log("[gpu] %llu DXT atlas hashes skipped in total", (unsigned long long)g_atlasHits);
                 uint32_t frontBuffer = r.Read();   // physical address VdSwap displays
                 RendererSubmitDraws(std::move(g_frameDrawList), frontBuffer);
                 g_frameDrawList = {};
@@ -1362,7 +1396,7 @@ IMPORT(VdSwap)
             g_swapHist.Add(ms);
             static int lateLogged = 0;
             static const bool lateLog = getenv("PEGGLE2_LATE_LOG") != nullptr;
-            if (lateLog && ms > 40 && g_swaps > 900 && lateLogged++ < 40)
+            if (lateLog && ms > 40 && lateLogged++ < 80)
                 Log("[late] game swap #%u came %.1f ms after the previous (vblanks %llu)", g_swaps.load() + 1, ms, (unsigned long long)g_vblanks.load());
         }
         last = now;

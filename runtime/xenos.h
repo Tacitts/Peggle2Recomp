@@ -86,6 +86,7 @@ struct DrawRecord
     uint32_t fetch[32 * 6];
     uint32_t state[xreg::STATE_COUNT];
     std::vector<VertexStream> streams;
+    uint32_t textureSlotMask = 0;
     std::shared_ptr<const TextureSnapshot> textures[32];   // per texture fetch slot used by the shaders
     uint32_t Reg(uint32_t index) const { return state[index - xreg::STATE_BASE]; }
 };

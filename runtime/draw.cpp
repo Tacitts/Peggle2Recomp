@@ -1176,17 +1176,42 @@ namespace
         list->RSSetViewports(1, &vp);
     }
 
+    // Pitch includes row padding and the copy scissor can also be rounded up.
+    // Normalized UVs must span the sampled width (e.g. 810, not 816 or 832).
+    uint32_t SampledWidth(const DrawList& draws, size_t start, uint32_t dest, uint32_t pitch, uint32_t height)
+    {
+        for (size_t i = start; i < draws.size(); ++i)
+        {
+            const DrawRecord& next = *draws[i];
+            uint32_t mode = next.Reg(0x2208) & 7;
+            if (mode == 6 && (next.Reg(0x2319) & 0x1FFFF000u) == dest) break;
+            if (mode != 4) continue;
+            for (uint32_t m = next.textureSlotMask; m; m &= m - 1)
+            {
+                const uint32_t* f = next.fetch + std::countr_zero(m) * 6;
+                if ((f[1] & 0x1FFFF000u) != dest) continue;
+                GuestTextureInfo t{};
+                if (DescribeTexture(f, t) && t.pitch == pitch && t.height == height &&
+                    ((t.width + 31u) & ~31u) == pitch)
+                    return t.width;
+            }
+        }
+        return pitch;
+    }
+
     // Resolve (RB_MODECONTROL copy): copy the scissor rectangle of the current surface into the
     // texture at RB_COPY_DEST_BASE. RB_COPY_CONTROL: source select bits 0-2 (4 = depth);
     // RB_COPY_DEST_PITCH: pitch bits 0-13, height 16-29; RB_COPY_DEST_INFO: dest_swap bit 24.
-    bool Resolve(ID3D12GraphicsCommandList* list, FrameResources& fr, const DrawRecord& d)
+    bool Resolve(ID3D12GraphicsCommandList* list, FrameResources& fr, const DrawList& draws, size_t index, uint32_t frontBuffer)
     {
+        const DrawRecord& d = *draws[index];
         uint32_t control = d.Reg(0x2318);
         if ((control & 7) >= 4) return false;   // depth resolves: not modelled
         uint32_t dest = d.Reg(0x2319) & 0x1FFFF000u;
         uint32_t pitchReg = d.Reg(0x231A), info = d.Reg(0x231B);
         uint32_t dw = pitchReg & 0x3FFF, dh = (pitchReg >> 16) & 0x3FFF;
         if (!dest || !dw || !dh) return false;
+        if (dest != frontBuffer) dw = SampledWidth(draws, index + 1, dest, dw, dh);
         HostTarget* src = TargetFor(list, d);
         if (!src) return false;
         uint32_t tl = d.Reg(xreg::PA_SC_WINDOW_SCISSOR_TL), br = d.Reg(xreg::PA_SC_WINDOW_SCISSOR_BR);
@@ -1493,13 +1518,13 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
     // RB_MODECONTROL edram mode: 4 colour+depth, 5 depth only, 6 copy (resolve).
     uint32_t executed = 0;
     HostTarget* bound = nullptr;
-    for (const auto& dp : draws)
+    for (size_t i = 0; i < draws.size(); ++i)
     {
-        const DrawRecord& d = *dp;
+        const DrawRecord& d = *draws[i];
         uint32_t mode = d.Reg(0x2208) & 7;
         if (mode == 6)
         {
-            if (Resolve(list, fr, d)) executed++;
+            if (Resolve(list, fr, draws, i, frontBuffer)) executed++;
             bound = TargetFor(list, d);   // Resolve re-binds its source surface
             continue;
         }

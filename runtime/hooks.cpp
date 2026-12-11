@@ -239,6 +239,34 @@ PPC_FUNC(sub_8243CE30)
     __imp__sub_8243CE30(ctx, base);
 }
 
+// The resource parser compares names byte by byte. Its comparator normalizes
+// the result to -1/0/1, unlike the host memcmp.
+PPC_FUNC(sub_821443E8)
+{
+    const uint32_t length = ctx.r5.u32;
+    const int result = length ? memcmp(GuestPtr(ctx.r3.u32), GuestPtr(ctx.r4.u32), length) : 0;
+    ctx.r3.s64 = (result > 0) - (result < 0);
+}
+
+// PopAnim's signed frame-index lookup. Follow the guest tree directly and
+// return its sentinel for a miss. Equal keys must return the leftmost match.
+PPC_FUNC(sub_823F91A0)
+{
+    const uint32_t head = Load32(ctx.r4.u32 + 4);
+    uint32_t node = Load32(head + 4), match = head;
+    if (!Load8(node + 73))
+    {
+        const int32_t key = int32_t(Load32(ctx.r5.u32));
+        do
+        {
+            const int32_t value = int32_t(Load32(node + 12));
+            if (value == key) match = node;
+            node = Load32(node + (value < key ? 8 : 0));
+        } while (!Load8(node + 73));
+    }
+    Store32(ctx.r3.u32, match);
+}
+
 // ---- Native memcpy ----------------------------------------------------------------------------
 // 0x825F0AE0 is the title's memcpy (r3 dest, r4 src, r5 length; returns dest): 290 PowerPC
 // instructions with 8/32-byte paths and dcbt hints, called from 1,083 places, and the hottest
