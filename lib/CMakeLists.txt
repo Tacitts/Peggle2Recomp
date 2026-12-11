@@ -12,11 +12,30 @@ set(SIMDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp/thirdparty/
 
 file(GLOB PPC_SOURCES ${PPC_DIR}/ppc_recomp.*.cpp ${PPC_DIR}/ppc_func_mapping.cpp)
 
+set(PEGGLE2_CPU "sandybridge" CACHE STRING "CPU target for guest and runtime")
+set_property(CACHE PEGGLE2_CPU PROPERTY STRINGS sandybridge haswell)
+option(PEGGLE2_PGO_GENERATE "Collect LLVM profile counters" OFF)
+set(PEGGLE2_PGO_USE "" CACHE FILEPATH "Merged LLVM .profdata for optimization")
+if(PEGGLE2_PGO_GENERATE AND PEGGLE2_PGO_USE)
+    message(FATAL_ERROR "Use separate profile generation and use builds")
+endif()
+
+function(peggle2_optimize target)
+    target_compile_options(${target} PRIVATE /clang:-march=${PEGGLE2_CPU})
+    if(PEGGLE2_PGO_GENERATE)
+        target_compile_options(${target} PRIVATE /clang:-fprofile-instr-generate)
+    elseif(PEGGLE2_PGO_USE)
+        target_compile_options(${target} PRIVATE "/clang:-fprofile-instr-use=${PEGGLE2_PGO_USE}")
+        get_target_property(sources ${target} SOURCES)
+        set_property(SOURCE ${sources} APPEND PROPERTY OBJECT_DEPENDS "${PEGGLE2_PGO_USE}")
+    endif()
+endfunction()
+
 add_library(Peggle2Recomp STATIC ${PPC_SOURCES})
+peggle2_optimize(Peggle2Recomp)
 target_include_directories(Peggle2Recomp PUBLIC ${PPC_DIR} ${SIMDE_DIR})
 target_compile_options(Peggle2Recomp PRIVATE
     $<$<CONFIG:Release>:/O2>
-    /clang:-march=sandybridge
     /clang:-fno-strict-aliasing
     -Wno-unused-label
     -Wno-unused-variable

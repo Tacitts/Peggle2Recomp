@@ -56,6 +56,8 @@ namespace
     XINPUT_GAMEPAD ReadHostPad()
     {
         XINPUT_GAMEPAD pad{};
+        static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
+        if (hiddenTest) return pad; // never poll or vibrate a controller during background runs
         const Settings& set = GetSettings();
         int slot = g_slot.load();
         static ULONGLONG nextScan = 0;
@@ -111,13 +113,22 @@ namespace
     // Debug aid for shader capture: with PEGGLE2_AUTOPRESS set, pulse A and Start alternately
     // (pressed 150 ms out of every 1.5 s) so the game advances past the intro and through menus
     // without a controller. Returns the buttons held right now.
-    uint16_t AutoPressButtons()
+    uint16_t AutoPressButtons(XINPUT_GAMEPAD& pad)
     {
         static const bool enabled = getenv("PEGGLE2_AUTOPRESS") != nullptr;
         if (!enabled)
             return 0;
         static const auto start = std::chrono::steady_clock::now();
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        // Fresh profiles require stick motion to finish the aiming tutorial.
+        // Sweep so the game sees motion every tick.
+        static const bool aim = getenv("PEGGLE2_TEST_AIM") != nullptr;
+        if (aim && ms >= 38000)
+        {
+            const double angle = 0.95 * std::sin(ms * 0.003);
+            pad.sThumbLX = SHORT(32000 * std::sin(angle));
+            pad.sThumbLY = SHORT(-32000 * std::cos(angle));
+        }
         if (ms % 1500 >= 150)
             return 0;
         static const bool onlyA = getenv("PEGGLE2_AUTOPRESS")[0] == 'a' || getenv("PEGGLE2_AUTOPRESS")[0] == 'A';
@@ -129,7 +140,7 @@ namespace
     void ReadPad(uint32_t pad)
     {
         XINPUT_GAMEPAD p = ReadHostPad();
-        p.wButtons |= AutoPressButtons();
+        p.wButtons |= AutoPressButtons(p);
         if (IntroSkipPressingA()) p.wButtons |= 0x1000;   // skip_intro (skip_intro.cpp)
 
         // Mouse: left click fires (A) while aiming (in menus it clicks, mouse_aim.cpp), right

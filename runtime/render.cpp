@@ -392,6 +392,7 @@ namespace
     // exits. Not a frame number: presents only show the newest frame, so numbers can be skipped
     // (an exact-number check then never fired and the launcher waited forever), and they count
     // present requests, not game time. The art comes from the player's own copy.
+    const bool g_hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
     const char* g_captureTitle = getenv("PEGGLE2_CAPTURE_TITLE");
     const auto g_captureStart = std::chrono::steady_clock::now();
     constexpr auto kTitleAfter = std::chrono::seconds(60);   // fallback; normally 3 s into the title screen
@@ -1267,7 +1268,7 @@ namespace
         if (!CreateWindowAndDevice()) return;
         if (!g_captureTitle) OverlayInit(g_hwnd, g_device, g_queue, int(kBuffers));   // F1 settings overlay
         g_ready = true;
-        if (GetSettings().fullscreen && !g_captureTitle) ToggleFullscreen(g_hwnd);
+        if (GetSettings().fullscreen && !g_hiddenTest && !g_captureTitle) ToggleFullscreen(g_hwnd);
         std::thread(VblankThread).detach();
         auto lastTitle = std::chrono::steady_clock::now();
         uint64_t lastFrames = 0;
@@ -1315,7 +1316,7 @@ namespace
             UpdatePointer(g_hwnd);
             auto workStart = std::chrono::steady_clock::now();
             PresentFrame(frame, hasPreview ? &preview : nullptr);
-            if (!windowShown && !g_captureTitle && (!IntroSkipHidingScreen() || OverlayBootMenu() || OverlayStartingGame()))
+            if (!windowShown && !g_hiddenTest && !g_captureTitle && (!IntroSkipHidingScreen() || OverlayBootMenu() || OverlayStartingGame()))
             {
                 ShowWindow(g_hwnd, SW_SHOW);
                 windowShown = true;
@@ -1338,7 +1339,7 @@ namespace
                     double gap = lastNew.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - lastNew).count() : 0;
                     if (gap) g_newFrameHist.Add(gap);
                     static int lateLogged = 0;
-                    if (gap > 40 && frame > 900 && lateLogged < 40 && getenv("PEGGLE2_LATE_LOG"))
+                    if (gap > 40 && lateLogged < 80 && getenv("PEGGLE2_LATE_LOG"))
                     {
                         lateLogged++;
                         Log("[late] frame %llu shown %.1f ms after the previous; this present's render work %.1f ms (draw list %llu)",

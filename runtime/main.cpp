@@ -32,6 +32,9 @@ bool ReserveGuestSpace();
 thread_local const char* g_lastImport = "(none)";
 
 static FILE* g_logFile = nullptr;
+#ifdef PEGGLE2_PGO_GENERATE
+extern "C" int __llvm_profile_write_file();
+#endif
 static std::mutex g_logLock;
 
 void Log(const char* fmt, ...)
@@ -845,6 +848,14 @@ static int RunMain(int argc, char** argv)
         if (!FuncSlot(uint32_t(a))) { FuncSlot(uint32_t(a)) = MissingFunctionTrap; traps++; }
     Log("[boot] %zu recompiled functions registered (%zu other code addresses trap)", mapped, traps);
     BuildHostToGuest();
+#ifdef PEGGLE2_PGO_GENERATE
+    // Automated benchmarks and the game both terminate without running CRT exit handlers.
+    std::thread([] {
+        Sleep(120000);
+        Log("[pgo] profile write result %d", __llvm_profile_write_file());
+        LogFlush();
+    }).detach();
+#endif
     if (const char* p = getenv("PEGGLE2_PROFILE"); p && strcmp(p, "spikes") == 0)
         std::thread(SpikeProfilerThread).detach();
     else if (p)   // "start,seconds": sample all threads
