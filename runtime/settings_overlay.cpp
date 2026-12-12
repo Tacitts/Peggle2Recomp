@@ -1283,7 +1283,7 @@ bool OverlayWantsFrame(const HudInfo& hud)
     if (!g_ready) return false;
     PollBackground();
     std::string title, detail;
-    return g_open.load() || g_starting.load() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
+    return g_open.load() || g_starting.load() || MouseHelpBackHovered() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
@@ -1295,7 +1295,8 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     uint32_t popupId = 0xFFFFFFFF;
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
-    if (!settings && !starting && !hud.fps && !hud.perf && !popup) return;
+    bool helpBack = !settings && !starting && MouseHelpBackHovered();
+    if (!settings && !starting && !hud.fps && !hud.perf && !popup && !helpBack) return;
     // The font follows the window's height (rebuilt once the GPU is done with the old one).
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
     if (std::fabs(scale - g_fontScale) > 0.05f)
@@ -1312,6 +1313,18 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    // How to Play draws Back outside its pointer tree. Outline it in the
+    // same viewport as the game so the hover follows letterboxing and stretch.
+    if (helpBack)
+    {
+        float sx = width / 1280.0f, sy = height / 720.0f;
+        if (!GetSettings().stretch) sx = sy = std::min(sx, sy);
+        float left = (width - 1280 * sx) * 0.5f, top = (height - 720 * sy) * 0.5f;
+        ImVec2 lo(left + 45 * sx, top + 654 * sy), hi(left + 266 * sx, top + 707 * sy);
+        auto* draw = ImGui::GetForegroundDrawList();
+        draw->AddRect(lo, hi, IM_COL32(255, 191, 43, 90), 17 * sy, 0, 8 * sy);
+        draw->AddRect(lo, hi, IM_COL32(255, 241, 165, 255), 17 * sy, 0, 3 * sy);
+    }
     if (starting) DrawLoading();
     if (hud.fps || hud.perf) DrawHud(hud);
     if (popup) DrawPopup(title, detail, popupId);

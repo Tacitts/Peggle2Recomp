@@ -45,7 +45,7 @@ namespace
 
     std::atomic<float> g_x{ 640.0f }, g_y{ 360.0f };      // pointer in the 1280x720 frame
     std::atomic<ULONGLONG> g_mouseTime{ 0 }, g_padTime{ 0 };
-    std::atomic<bool> g_button{ false };
+    std::atomic<bool> g_helpBackHovered{ false };
     std::atomic<bool> g_rightButton{ false }, g_rightTapped{ false };
     std::atomic<int> g_wheelDelta{ 0 };                   // accumulated WM_MOUSEWHEEL delta (120 = 1 notch)
     std::atomic<bool> g_wheelMode{ false };               // true while scroll-wheel fine-aim owns the angle
@@ -53,12 +53,12 @@ namespace
     double g_wheelAngle = 0.0;                            // game thread only: current fine-aimed angle (rad)
     constexpr double kWheelStepRad = 0.0015;              // ~0.086 deg per notch (fine-aim)
     std::atomic<uint64_t> g_moves{ 0 }, g_leftPresses{ 0 }, g_leftReleases{ 0 };
-    std::atomic<bool> g_clickAsA{ false }, g_clickTap{ false }, g_sawA{ false };
+    std::atomic<bool> g_clickAsA{ false }, g_clickTap{ false };
     std::atomic<ULONGLONG> g_aimQueryTime{ 0 };
     std::atomic<uint32_t> g_mainWidget{ 0 };
     std::atomic<ULONGLONG> g_launcherTime{ 0 };
-    std::atomic<ULONGLONG> g_settingsMenuTime{ 0 };
-    std::atomic<ULONGLONG> g_howToPlayTime{ 0 };
+    // Set by the handlers that actually received the current pointer move.
+    thread_local bool t_settingsMenu = false, t_howToPlay = false;
     std::atomic<bool> g_menuTargets{ false };   // the last pointer move found buttons (a menu is up)
 
     float LoadF(uint32_t a) { uint32_t u = Load32(a); float f; memcpy(&f, &u, 4); return f; }
@@ -145,7 +145,6 @@ void MouseAimButton(int button, bool down)
         if (down) g_rightTapped = true;
         return;
     }
-    g_button = down;
     if (down) { g_leftPresses++; g_mouseTime = GetTickCount64(); }
     else g_leftReleases++;
 }
@@ -156,8 +155,6 @@ void MouseAimPadUsed()
     g_wheelDelta.store(0, std::memory_order_relaxed);
     g_padTime = GetTickCount64();
 }
-
-void MouseAimSawA() { g_sawA = true; }
 
 bool MouseAimOwnsAim()
 {
@@ -184,6 +181,11 @@ bool MouseAimSpeedUpDown()
     return g_rightButton.load() && MouseGameplayActive() && !g_menuTargets.load();
 }
 
+bool MouseHelpBackHovered()
+{
+    return GetSettings().mouseAim && g_helpBackHovered.load();
+}
+
 bool MouseAimBackDown()
 {
     if (!GetSettings().mouseAim) return false;
@@ -208,17 +210,13 @@ bool MouseAimBackDown()
 //
 // Hover is tracked by the spatial tree (0x8225C9D0, r3 = tree; tree+24 = hovered node; node:
 // +0 parent, +4 first child, +8 next sibling, +12 handler, handler+4 = its hit region). Pointer
-// presses go to the hovered handler, so a click is sent as a press when a button is hovered, and
-// as A otherwise. The very first presses of a session are A too: a pointer press on the title
-// screen's Play has no controller behind it and the title refuses ("Please sign-in to proceed").
+// presses go to the hovered handler. The title screen's Play uses A because the pointer press
+// has no controller behind it and the title refuses ("Please sign-in to proceed").
 PPC_EXTERN_FUNC(sub_8226C4A8);
 PPC_EXTERN_FUNC(sub_8226C348);
 PPC_EXTERN_FUNC(sub_8226C3F8);
 PPC_FUNC_IMPL(__imp__sub_8223FB80);   // UISliderState::SetValue(state, val)
 PPC_FUNC_IMPL(__imp__sub_821E7C08);   // HowToPlayWidget::SelectTopic(widget, index)
-
-static bool SettingsMenuOpen() { return GetTickCount64() - g_settingsMenuTime.load(std::memory_order_relaxed) < 150; }
-static bool HowToPlayOpen() { return GetTickCount64() - g_howToPlayTime.load(std::memory_order_relaxed) < 150; }
 
 // SettingsMenu::HandleEvent (0x8225EEF8): PopAnim-drawn controls aren't registered in the spatial
 // hover tree, so handle all 5 controls directly in 1280x720 coordinates: Colorblind Mode (+36),
@@ -231,9 +229,10 @@ PPC_FUNC(sub_8225EEF8)
 {
     uint32_t settings = ctx.r3.u32;
     uint32_t ev = ctx.r4.u32;
-    if (settings) g_settingsMenuTime.store(GetTickCount64(), std::memory_order_relaxed);
+
     if (GetSettings().mouseAim && settings && ev && Load32(ev + 4) == 20)
     {
+        t_settingsMenu = true;
         float mx = LoadF(ev + 16), my = LoadF(ev + 20);
         uint32_t evVt = Load32(ev);
         PPCContext c = ctx;
@@ -377,13 +376,18 @@ PPC_FUNC(sub_8225EEF8)
 // HowToPlay::HandleEvent (0x8225F798): left sidebar has 12 topics (y=125..510, 30px per row,
 // last item wraps to 2 lines) and bottom-left has the (B) Back button (x=45..265, y=650..708).
 // Also supports mouse-wheel stepping through topics.
+static bool InBackButton(float x, float y)
+{
+    return x >= 45 && x <= 266 && y >= 654 && y <= 707;
+}
+
 static thread_local bool t_howToPlayBackDown = false;
 PPC_FUNC_IMPL(__imp__sub_8225F798);
 PPC_FUNC(sub_8225F798)
 {
     uint32_t self = ctx.r3.u32;
     uint32_t ev = ctx.r4.u32;
-    if (self) g_howToPlayTime.store(GetTickCount64(), std::memory_order_relaxed);
+
     if (GetSettings().mouseAim && self && ev)
     {
         uint32_t widget = Load32(self + 20);
@@ -409,6 +413,7 @@ PPC_FUNC(sub_8225F798)
 
         if (Load32(ev + 4) == 20)
         {
+            t_howToPlay = true;
             float mx = LoadF(ev + 16), my = LoadF(ev + 20);
             uint32_t evVt = Load32(ev);
             PPCContext c = ctx;
@@ -417,7 +422,7 @@ PPC_FUNC(sub_8225F798)
             CallGuest(c, Load32(evVt + 4));   // 1=Move, 3=Down, 4=Up
             int32_t sub = c.r3.s32;
 
-            bool inBack = mx >= 45.0f && mx <= 265.0f && my >= 650.0f && my <= 708.0f;
+            bool inBack = InBackButton(mx, my);
             int topicHit = -1;
             if (mx >= 70.0f && mx <= 335.0f && my >= 125.0f && my <= 510.0f && count > 0)
             {
@@ -486,8 +491,7 @@ static bool GuestReadable(uint32_t a)
         return false;
     return h + 4 <= uintptr_t(m.BaseAddress) + m.RegionSize;
 }
-// A sibling can be visited once per button. Remember checked values only for
-// one read-only traversal, never across guest calls (which can free UI nodes).
+// Remember checked values within a read-only tree traversal. Guest calls can free UI nodes.
 struct TargetReads
 {
     struct Entry { uint32_t address, value; };
@@ -516,13 +520,13 @@ constexpr uint32_t kSpatialTreeVtable = 0x820DE540;
 // 0x82236960), placed at the component's anchor plus the art's integer offset (+24..+36: x, y,
 // w, h, e.g. -215, -44, 428, 127) in the art's own units. The art is 1080p-sized and drawn at
 // 2/3 around the anchor, but the region keeps the full size: on screen the regions are 1.5x too
-// big and off-centre (the pause menu's buttons are 78 px apart, their regions 115 px tall, offset
-// down-right). For those (see OverlapsSibling) Contains is answered with the drawn rectangle:
-// anchor + 2/3 * offset.
-// Checked against the drawn buttons: pause menu and Help & Options to within a few pixels.
+// big and off-centre on some menus. Only apply the scale when overlapping sibling
+// rectangles indicate that the layout uses those larger art dimensions.
 namespace
 {
     constexpr uint32_t kRectSpatialVtable = 0x820D7B70;
+    constexpr uint32_t kSpatialButtonVtable = 0x820DACE4;
+    constexpr uint32_t kSpatialRegionVtable = 0x820DC8A8;
     constexpr float kArtScale = 2.0f / 3.0f;
     struct Bounds { float x0, x1, y0, y1; };
 
@@ -542,17 +546,20 @@ namespace
     }
 }
 
-// The hover tree's node for a region (see TargetHovered): +0 parent, +4 first child, +8 next
-// sibling, +12 handler whose +4 is the region.
+// The title's Play rectangle is authored separately from the component art.
+static bool IsTitlePlayRegion(uint32_t r)
+{
+    return SLoadF(r + 4) == 484 && SLoadF(r + 8) == 588 && SLoadF(r + 12) == 314 && SLoadF(r + 16) == 91;
+}
+
 static uint32_t RegionOfNode(uint32_t node)
 {
     uint32_t handler = node ? SLoad32(node + 12) : 0;
     return handler ? SLoad32(handler + 4) : 0;
 }
 
-// Only regions that overlap a sibling's are the oversized art-sized ones (pause menu, Help &
-// Options, the main menu's icons). Others were drawn up by hand for the pointer (the results
-// screen's Quit/Retry: 140 x 62 around the button) and are used as they are.
+// Closely stacked buttons (such as pause or Help & Options) can have overlapping
+// authored rectangles because their art dimensions are in 1080p units.
 static bool OverlapsSibling(uint32_t node, uint32_t r)
 {
     uint32_t parent = node ? SLoad32(node) : 0;
@@ -569,14 +576,71 @@ static bool OverlapsSibling(uint32_t node, uint32_t r)
     return false;
 }
 
-// A target's region as hit-tested: corrected when it overlaps a sibling's, else as authored.
-static bool EffectiveBounds(uint32_t node, Bounds& b)
+// The main menu mixes authoring scales and has several offset regions. The
+// authored rectangle identifies each control; hit coordinates follow the art
+// in the 1280x720 frame, including the badges on the large buttons.
+static bool MainMenuButtonBounds(float x, float y, float w, float h, Bounds& b)
 {
-    uint32_t r = RegionOfNode(node);
-    if (!r || SLoad32(r) != kRectSpatialVtable) return false;
-    if (OverlapsSibling(node, r) && DrawnBounds(r, b)) return true;
-    b = { SLoadF(r + 20), SLoadF(r + 24), SLoadF(r + 28), SLoadF(r + 32) };
-    return true;
+    static constexpr struct { float x, y, w, h; Bounds hit; } buttons[] = {
+        { 488, 100, 464, 131, { 490, 946, 108, 218 } },    // Single Player
+        { 529, 233, 474, 152, { 565, 982, 230, 363 } },    // Multiplayer
+        { 344, 448,  68,  46, { 345, 494, 449, 547 } },    // Leaderboards
+        { 493, 429, 178, 149, { 512, 662, 447, 548 } },    // Trophies
+        { 671, 448, 170, 148, { 682, 831, 450, 548 } },    // Coming Soon
+        { 828, 422, 184, 146, { 838, 1002, 438, 547 } },   // Help & Options
+        { 1010, 448, 184, 148, { 1010, 1159, 449, 547 } }, // Exit
+    };
+    for (const auto& button : buttons)
+    {
+        if (w == button.w && h == button.h && x == button.x && y == button.y)
+        {
+            b = button.hit;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ButtonBounds(uint32_t node, uint32_t r, Bounds& b)
+{
+    uint32_t handlerVtable = Load32(Load32(node + 12));
+    if (handlerVtable != kSpatialButtonVtable && handlerVtable != kSpatialRegionVtable) return false;
+    if (IsTitlePlayRegion(r))
+    {
+        b = { 512, 772, 602, 664 };
+        return true;
+    }
+
+    float x = LoadF(r + 4), y = LoadF(r + 8), w = LoadF(r + 12), h = LoadF(r + 16);
+    if (x == 25 && y == 635 && w == 265 && h == 85)
+    {
+        b = { 45, 266, 654, 707 };
+        return true;
+    }
+    if (handlerVtable == kSpatialButtonVtable && MainMenuButtonBounds(x, y, w, h, b)) return true;
+
+    // Level thumbnails already use screen pixels. Adjacent rows overlap by a
+    // few pixels, which otherwise triggers the 1080p correction on some tiles.
+    if (w == 109 && h == 90 && SLoad32(r - 112) == 0x820D8D90) return false;
+
+    // Victory's Retry and Next regions are offset from the visible buttons.
+    // Use the same screen-space bounds for entry and retention, even after the
+    // board stops updating. The glow expands beyond the resting button art.
+    if (w == 140 && h == 62 && y == 617 && (x == 493 || x == 899))
+    {
+        b = x == 493 ? Bounds{ 445, 665, 627, 679 } : Bounds{ 809, 1028, 627, 679 };
+        return true;
+    }
+
+    // The in-level results pills are about 190x42, with a standalone 140x62
+    // region at the center. Recover the visible ends and trim the vertical padding.
+    if (w == 140 && h == 62 && MouseGameplayActive())
+    {
+        float cx = x + w * 0.5f, cy = y + h * 0.5f;
+        b = { cx - 95, cx + 95, cy - 21, cy + 21 };
+        return true;
+    }
+    return DrawnBounds(r, b) && OverlapsSibling(node, r);
 }
 
 PPC_FUNC_IMPL(__imp__sub_8225C560);
@@ -587,8 +651,8 @@ PPC_FUNC(sub_8225C560)
     // The tree's two tests: a child of the hovered node (r27) or the hovered node itself (r26).
     uint32_t node = ctx.lr == 0x8225CA28 ? ctx.r27.u32 : ctx.lr == 0x8225CA68 ? ctx.r26.u32 : 0;
     Bounds b;
-    if (GetSettings().mouseAim && SLoad32(r) == kRectSpatialVtable && RegionOfNode(node) == r && OverlapsSibling(node, r) &&
-        DrawnBounds(r, b))
+    if (node && GetSettings().mouseAim && Load32(r) == kRectSpatialVtable &&
+        ButtonBounds(node, r, b))
     {
         ctx.r3.u64 = (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) ? 1 : 0;
         return;
@@ -603,11 +667,13 @@ static bool IsTarget(uint32_t node)
 {
     uint32_t handler = node ? SLoad32(node + 12) : 0;
     uint32_t vt = handler ? SLoad32(handler) : 0;
-    if (vt != 0x820DACE4 /* SpatialButtonDeviceAdapter */ && vt != 0x820DE714 /* SpatialSliderDeviceAdapter */ &&
-        vt != 0x820DC8A8 /* SpatialRegionAdapter */)
+    if (vt != kSpatialButtonVtable && vt != 0x820DE714 /* SpatialSliderDeviceAdapter */ &&
+        vt != kSpatialRegionVtable)
         return false;
     uint32_t r = SLoad32(handler + 4);
-    return r && SLoadF(r + 12) * SLoadF(r + 16) < 0.4f * 1280.0f * 720.0f;
+    if (!r || SLoad32(r) != kRectSpatialVtable) return false;
+    float w = SLoadF(r + 12), h = SLoadF(r + 16);
+    return w > 0 && h > 0 && w * h < 0.4f * 1280.0f * 720.0f;
 }
 
 // Is a target under the pointer, per the live spatial trees?
@@ -618,10 +684,8 @@ static bool TargetHovered()
     return false;
 }
 
-static bool EffectiveBounds(uint32_t node, Bounds& b);   // below
-
-// The pointer targets of the live trees with non-empty regions: cb(node, bounds as hit-tested).
-template <class F> static void ForEachTarget(F&& cb)
+// Does any live tree hold a button, including when the pointer is over empty menu space?
+static bool AnyTargets()
 {
     TargetReads reads;
     for (int i = 0; i < g_treeCount; i++)
@@ -635,11 +699,11 @@ template <class F> static void ForEachTarget(F&& cb)
         while (sp && visited++ < 1024)
         {
             uint32_t n = stack[--sp];
-            Bounds b;
-            if (IsTarget(n) && EffectiveBounds(n, b) && b.x1 > b.x0 && b.y1 > b.y0) cb(n, b);
+            if (IsTarget(n)) return true;
             for (uint32_t c = SLoad32(n + 4); c && sp < 64; c = SLoad32(c + 8)) stack[sp++] = c;
         }
     }
+    return false;
 }
 
 static bool TitlePlayHovered()
@@ -649,58 +713,9 @@ static bool TitlePlayHovered()
         if (SLoad32(g_trees[i]) != kSpatialTreeVtable) continue;
         uint32_t node = SLoad32(g_trees[i] + 24);
         if (!IsTarget(node)) continue;
-        uint32_t r = RegionOfNode(node);
-        if (SLoadF(r + 4) == 484 && SLoadF(r + 8) == 588 && SLoadF(r + 12) == 314 && SLoadF(r + 16) == 91) return true;
+        if (IsTitlePlayRegion(RegionOfNode(node))) return true;
     }
     return false;
-}
-
-// Does any live tree hold a target (a menu the pointer can click)?
-static bool AnyTargets()
-{
-    bool any = false;
-    ForEachTarget([&](uint32_t, const Bounds&) { any = true; });
-    return any;
-}
-
-// The pointer snaps to the nearest target within kSnap px (1280x720 units) when it isn't inside
-// one: the regions were drawn up for the Xbox One's Kinect cursor and don't always cover the art
-// (the results screen's Next: region from 41% into the button to past its right end).
-constexpr float kSnap = 96.0f;
-// In-level overlays (Try Again / Results): the authored 140x62 regions already cover the button's
-// full height (~42 px) and only fall ~30 px short on the left/right edges of the ~190 px pill art.
-constexpr float kOverlaySnapX = 32.0f;
-constexpr float kOverlaySnapY = 0.0f;
-// Answer presence, containment and snap distance from the same tree walk.
-// A point inside any button always wins over a nearby button.
-struct PointerProbe { bool any, snap; float x, y; };
-static PointerProbe ProbeTargets(float x, float y)
-{
-    bool overlay = MouseGameplayActive();
-    float maxDx = overlay ? kOverlaySnapX : kSnap;
-    float maxDy = overlay ? kOverlaySnapY : kSnap;
-    float best = kSnap * kSnap;
-    bool inside = false;
-    PointerProbe result{ false, false, x, y };
-    ForEachTarget([&](uint32_t, const Bounds& b) {
-        result.any = true;
-        if (inside) return;
-        if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1)
-        {
-            inside = true;
-            result = { true, false, x, y };
-            return;
-        }
-        float dx = x < b.x0 ? b.x0 - x : x > b.x1 ? x - b.x1 : 0, dy = y < b.y0 ? b.y0 - y : y > b.y1 ? y - b.y1 : 0;
-        if (dx > maxDx || dy > maxDy) return;
-        float d = dx * dx + dy * dy;
-        if (d <= best)
-        {
-            best = d;
-            result = { true, true, (b.x0 + b.x1) * 0.5f, (b.y0 + b.y1) * 0.5f };
-        }
-    });
-    return result;
 }
 
 static void CallWidget(PPCContext& ctx, uint8_t* base, PPCFunc* fn, uint32_t widget, int x, int y, int clicks)
@@ -718,99 +733,106 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
 {
     if (!GetSettings().mouseAim) return;
     uint32_t widget = g_mainWidget.load();
-    float px = g_x.load(), py = g_y.load();
-
     static uint64_t sentMove = 0, sentPresses = 0, sentReleases = 0;
     static bool pointerClick = false;   // the click in progress went to the menu as a pointer press
-    static int sentX = -1, sentY = -1;  // where the game last saw the pointer (snapped)
-    static bool movedThisUpdate = false;
+    static int sentX = -1, sentY = -1;  // where the game last saw the pointer
     static bool wasAiming = false;
-    static ULONGLONG lastProbeTime = 0;
+    static ULONGLONG lastProbeTime = 0, transitionUntil = 0;
+    static uint64_t waitingPress = 0;
+    static float waitingX = 0, waitingY = 0;
     uint64_t moves = g_moves.load(), presses = g_leftPresses.load(), releases = g_leftReleases.load();
+    float px = g_x.load(), py = g_y.load();
     ULONGLONG now = GetTickCount64();
     bool aiming = Aiming();
-    bool settingsOpen = !aiming && SettingsMenuOpen();
-    bool howToPlayOpen = !aiming && HowToPlayOpen();
-    bool customMenuOpen = settingsOpen || howToPlayOpen;
-    movedThisUpdate = false;
-    if (aiming) g_menuTargets = false;
+    bool pressPending = presses != sentPresses;
+    if (aiming || !widget || now >= transitionUntil) transitionUntil = 0;
+    // A queued menu click must never turn into a shot or a generic A press.
+    if (waitingPress && waitingPress == presses && !transitionUntil)
+    {
+        sentPresses = presses;
+        pressPending = false;
+        waitingPress = 0;
+    }
+    if (waitingPress && waitingPress == presses)
+    {
+        px = waitingX;
+        py = waitingY;
+    }
+    else waitingPress = 0;
+    if (aiming || !widget)
+    {
+        g_helpBackHovered = false;
+        g_menuTargets = false;
+    }
     else if (!MouseGameplayActive() || g_menuTargets.load())
     {
-        if (!howToPlayOpen) g_wheelDelta.store(0, std::memory_order_relaxed);
+        if (!t_howToPlay) g_wheelDelta.store(0, std::memory_order_relaxed);
         g_wheelMode.store(false, std::memory_order_relaxed);
     }
 
-    bool mouseMoved = moves != sentMove;
-    bool needProbe = !aiming && widget && (mouseMoved || wasAiming || (now - lastProbeTime >= 100) ||
-                                           (presses != sentPresses && now - lastProbeTime >= 16));
-    if (mouseMoved) sentMove = moves;
+    // Recheck when the pointer is still so a newly opened or animated menu can
+    // highlight the button underneath it. A pending click always refreshes hover first.
+    constexpr ULONGLONG kHoverRefreshMs = 32;
+    bool needProbe = !aiming && widget && (moves != sentMove || wasAiming || pressPending || transitionUntil ||
+                                           now - lastProbeTime >= kHoverRefreshMs);
+    sentMove = moves;
     wasAiming = aiming;
     if (needProbe)
     {
-        // Snap to the nearest button when the pointer is near one, except on custom PopAnim
-        // menus (SettingsMenu / HowToPlay) where snapping would hit buttons behind them.
-        const auto before = customMenuOpen ? PointerProbe{ true, false, px, py } : ProbeTargets(px, py);
-        int nextX = int(std::lround(before.x));
-        int nextY = int(std::lround(before.y));
-        bool prevTargets = g_menuTargets.load();
-        bool posChanged = nextX != sentX || nextY != sentY;
-        sentX = nextX;
-        sentY = nextY;
+        sentX = int(std::lround(px));
+        sentY = int(std::lround(py));
+        t_settingsMenu = t_howToPlay = false;
         g_treeCount = 0;   // collected again by this move
         CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
-        // Re-snap once if new targets just appeared on this probe (e.g. Try Again / Results screen).
-        const auto after = customMenuOpen ? before : ProbeTargets(px, py);
-        bool nowTargets = after.any;
-        if (after.snap)
-        {
-            int snapX = int(std::lround(after.x)), snapY = int(std::lround(after.y));
-            if (snapX != sentX || snapY != sentY)
-            {
-                sentX = snapX;
-                sentY = snapY;
-                g_treeCount = 0;
-                CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
-                posChanged = true;
-            }
-        }
-        g_menuTargets = nowTargets;
+        g_helpBackHovered = t_howToPlay && InBackButton(sentX, sentY);
+        g_menuTargets = t_settingsMenu || t_howToPlay || TargetHovered() || AnyTargets();
         lastProbeTime = now;
-        if (mouseMoved || posChanged || (!prevTargets && nowTargets))
-            movedThisUpdate = true;
     }
-    if (presses != sentPresses)
+    if (pressPending)
     {
-        if (movedThisUpdate) return;   // let the hover reach the button first; press next update
+        // During a menu slide there can be no live tree. Hold a quick follow-up
+        // click at its original position until the new screen accepts input.
+        if (transitionUntil && !g_menuTargets.load())
+        {
+            waitingPress = presses;
+            waitingX = px;
+            waitingY = py;
+            return;
+        }
+        if (waitingPress) lastProbeTime = 0;
+        waitingPress = 0;
+        transitionUntil = 0;
         sentPresses = presses;
-        if (customMenuOpen && widget)
+        if (!aiming && widget && (t_settingsMenu || t_howToPlay))
         {
             pointerClick = true;
-            sentX = int(std::lround(px));
-            sentY = int(std::lround(py));
             CallWidget(ctx, base, sub_8226C348, widget, sentX, sentY, 1);
             return;
         }
-        // Aiming, the title screen (before any A) and screens without pointer targets: A.
-        // A target under the (snapped) pointer: press it. Away from a menu's targets: nothing (A
-        // would activate whatever the controller focus is on, usually the default item).
-        bool menu = !aiming && widget && g_sawA.load();
+        // Aiming and screens without pointer targets use A. Menu clicks activate the
+        // hovered button or are ignored if the pointer is over empty space.
+        bool menu = !aiming && widget;
         // The title screen's Play (region 484, 588, 314 x 91) takes A: a pointer press there has
         // no controller behind it and the title asks to sign in.
         bool titlePlay = menu && TitlePlayHovered();
         pointerClick = menu && !titlePlay && TargetHovered();
-        bool swallow = menu && !titlePlay && !pointerClick && AnyTargets();
-        Log("[mouse] click at %.0f,%.0f (as %d,%d): %s", px, py, sentX, sentY,
+        bool swallow = menu && !titlePlay && !pointerClick && g_menuTargets.load();
+        Log("[mouse] click at %.0f,%.0f: %s", px, py,
             pointerClick ? "pointer press" : swallow ? "ignored (no button there)" : "A");
         if (pointerClick) CallWidget(ctx, base, sub_8226C348, widget, sentX, sentY, 1);
         else if (!swallow) { g_clickAsA = true; g_clickTap = true; }
     }
-    if (releases != sentReleases && presses == sentPresses)
+    // A quick tap can queue both edges before the same guest update. Give the
+    // menu one update to process its pressed state before delivering MouseUp.
+    if (releases != sentReleases && !(pressPending && pointerClick))
     {
         sentReleases = releases;
         if (pointerClick && widget)
         {
             CallWidget(ctx, base, sub_8226C3F8, widget, sentX, sentY, 1);
             g_treeCount = 0;   // the activated button may have destroyed/unloaded the current screen
+            lastProbeTime = 0;
+            transitionUntil = now + 900;   // upper bound for a menu slide
         }
         pointerClick = false;
         g_clickAsA = false;
