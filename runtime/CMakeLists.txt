@@ -89,8 +89,13 @@ target_compile_options(Peggle2 PRIVATE $<$<CONFIG:Release>:/O2> -Wno-unused-para
 peggle2_optimize(Peggle2)
 if(PEGGLE2_PGO_GENERATE)
     execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
+                    RESULT_VARIABLE clang_res_rc
                     OUTPUT_VARIABLE clang_resources OUTPUT_STRIP_TRAILING_WHITESPACE)
-    target_link_libraries(Peggle2 PRIVATE "${clang_resources}/lib/windows/clang_rt.profile-x86_64.lib")
+    set(clang_profile_lib "${clang_resources}/lib/windows/clang_rt.profile-x86_64.lib")
+    if(NOT clang_res_rc EQUAL 0 OR NOT EXISTS "${clang_profile_lib}")
+        message(FATAL_ERROR "Could not locate Clang profile runtime library: ${clang_profile_lib}")
+    endif()
+    target_link_libraries(Peggle2 PRIVATE "${clang_profile_lib}")
     target_compile_definitions(Peggle2 PRIVATE PEGGLE2_PGO_GENERATE)
 endif()
 target_compile_options(XenonUtils PRIVATE $<$<CONFIG:Release>:/O2>)

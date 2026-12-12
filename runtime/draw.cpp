@@ -1196,6 +1196,9 @@ namespace
                     return t.width;
             }
         }
+        if (auto it = g_resolved.find(dest); it != g_resolved.end() &&
+            it->second.gameH == height && ((it->second.gameW + 31u) & ~31u) == pitch)
+            return it->second.gameW;
         return pitch;
     }
 
