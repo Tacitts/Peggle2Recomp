@@ -1,11 +1,27 @@
-# Peggle 2 Recompiled
+<p align="center"><img src="docs/images/logo.png" width="180" alt="Peggle 2 Recompiled logo"></p>
+
+<h1 align="center">Peggle 2 Recompiled</h1>
+
+<p align="center">
+  <b>Peggle 2 (Xbox 360 XBLA) recompiled to run natively on Windows.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Tacitts/Peggle2Recomp/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87_Download-latest_for_Windows-0078d6?style=for-the-badge&labelColor=1b2740" alt="Download the latest release for Windows"></a>
+</p>
+
+<p align="center">
+  <b><a href="https://github.com/Tacitts/Peggle2Recomp/releases">Releases</a></b> ·
+  <a href="docs/DEVELOPMENT.md">Development</a> ·
+  <a href="docs/OPTIMIZATION_IDEAS.md">Optimization Ideas</a> ·
+  <a href="https://github.com/Tacitts/Peggle2Recomp/issues">Issues</a> ·
+  <a href="LICENSE">License</a>
+</p>
 
 An unofficial native Windows port of the Xbox 360 (XBLA) version of Peggle 2. The game's
 code was statically recompiled to run as a native Windows program, with no emulator.
 
 **You need your own copy of the game.** No game files are included.
-
-**[Download the latest release](https://github.com/Tacitts/Peggle2Recomp/releases/latest)**
 
 ## Features
 
@@ -34,13 +50,6 @@ code was statically recompiled to run as a native Windows program, with no emula
 
 **While playing:** F11 or Alt+Enter toggles fullscreen, F2 shows the frame counter and F3 shows
 the performance overlay.
-
-## Known issues
-
-- Short hitches while a level loads
-- Some gradient banding above 720p
-- Xbox Live features (leaderboards, online play) don't work
-- A full playthrough hasn't been confirmed yet, so later levels may have problems
 
 ## Reporting problems
 
