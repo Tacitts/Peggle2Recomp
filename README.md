@@ -7,11 +7,11 @@
 </p>
 
 <p align="center">
-  <b><a href="https://github.com/Tacitts/Peggle2Recomp/releases/latest">Download latest release (Windows x64)</a></b>
+  <a href="https://github.com/Tacitts/Peggle2Recomp/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87_Download-latest_for_Windows-0078d6?style=for-the-badge&labelColor=1b2740" alt="Download the latest release for Windows"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Tacitts/Peggle2Recomp/releases">Releases</a> ·
+  <b><a href="https://github.com/Tacitts/Peggle2Recomp/releases">Releases</a></b> ·
   <a href="docs/DEVELOPMENT.md">Development</a> ·
   <a href="docs/OPTIMIZATION_IDEAS.md">Optimization Ideas</a> ·
   <a href="https://github.com/Tacitts/Peggle2Recomp/issues">Issues</a> ·
