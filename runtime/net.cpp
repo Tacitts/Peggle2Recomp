@@ -1,13 +1,15 @@
 // Network (NetDll_*) imports.
 //
-// No Xbox Live / no network address, but a real socket layer on top of host Winsock: the
-// game's RakNet peer (RakPeer::Startup) must be able to create and bind a UDP socket, or the
-// game fails startup ("Startup failed. Reason=5", SOCKET_PORT_ALREADY_IN_USE).
+// The offline title still requires RakPeer::Startup to create and bind a VDP
+// socket. Keep its address and handle in memory. No host port or packets are
+// needed for single-player, and refusing the bind breaks game initialization.
 //
 // Every NetDll_ function takes a leading `caller` argument (r3); the BSD arguments follow.
 // Guest sockaddr_in = host layout except sin_family, which is big-endian on the guest.
 #include "runtime.h"
 
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <unordered_map>
 
@@ -22,61 +24,31 @@ constexpr uint32_t kSocketError = 0xFFFFFFFF;
 namespace
 {
     constexpr int kVdpProtocol = 254;
-    constexpr uint16_t kRakNetStartupPort = 1000;
 
     struct GuestSocket
     {
-        SOCKET host = INVALID_SOCKET;
-        bool isIpv4Vdp = false;
+        sockaddr_in address{};
+        bool bound = false;
     };
 
     std::mutex g_lock;
+    std::condition_variable g_closed;
     std::unordered_map<uint32_t, GuestSocket> g_sockets;
     uint32_t g_nextSocket = 0x100;
-    thread_local int t_lastError = 0;
 
-    GuestSocket LookupSocket(uint32_t s)
+    bool IsOpen(uint32_t id)
     {
-        std::lock_guard<std::mutex> g(g_lock);
-        auto it = g_sockets.find(s);
-        return it == g_sockets.end() ? GuestSocket{} : it->second;
-    }
-
-    SOCKET HostSocket(uint32_t s) { return LookupSocket(s).host; }
-
-    void ToHost(uint32_t guest, sockaddr_in& out)
-    {
-        memset(&out, 0, sizeof(out));
-        memcpy(&out, GuestPtr(guest), sizeof(out));
-        out.sin_family = Load16(guest);   // big-endian on the guest
-    }
-
-    void ToGuest(const sockaddr_in& in, uint32_t guest)
-    {
-        memcpy(GuestPtr(guest), &in, sizeof(in));
-        Store16(guest, in.sin_family);
-    }
-
-    uint32_t Fail()
-    {
-        t_lastError = WSAGetLastError();
-        return kSocketError;
-    }
-
-    void EnsureWinsock()
-    {
-        static std::once_flag once;
-        std::call_once(once, [] { WSADATA d; WSAStartup(MAKEWORD(2, 2), &d); });
+        std::lock_guard<std::mutex> guard(g_lock);
+        return g_sockets.contains(id);
     }
 }
 
-IMPORT(NetDll_XNetStartup) { EnsureWinsock(); ctx.r3.u64 = 0; }
+IMPORT(NetDll_XNetStartup) { ctx.r3.u64 = 0; }
 IMPORT(NetDll_XNetCleanup) { ctx.r3.u64 = 0; }
 
 // int WSAStartup(caller, u16 version, WSADATA*)
 IMPORT(NetDll_WSAStartup)
 {
-    EnsureWinsock();
     if (uint32_t data = ctx.r5.u32)
     {
         memset(GuestPtr(data), 0, 0x190);
@@ -106,169 +78,99 @@ IMPORT(NetDll_XNetGetTitleXnAddr)
 IMPORT(NetDll_XNetGetEthernetLinkStatus) { ctx.r3.u64 = 0; }
 
 // ---- Sockets ------------------------------------------------------------------------------
-// SOCKET socket(caller, af, type, protocol)
-// IPPROTO_VDP (254), the Xbox "voice and data protocol", is UDP-based; hosts don't know it,
-// so it is mapped to UDP.
 IMPORT(NetDll_socket)
 {
-    EnsureWinsock();
-    int af = int(ctx.r4.u32), type = int(ctx.r5.u32), proto = int(ctx.r6.u32);
-    int hostProto = proto == kVdpProtocol ? IPPROTO_UDP : proto;
-    SOCKET h = ::socket(af, type, hostProto);
-    if (h == INVALID_SOCKET)
+    const uint32_t protocol = ctx.r6.u32;
+    if (ctx.r4.u32 != AF_INET || ctx.r5.u32 != SOCK_DGRAM ||
+        (protocol != kVdpProtocol && protocol != IPPROTO_UDP && protocol != 0))
     {
-        ctx.r3.u64 = Fail();
-        Log("[net] socket(af %d, type %d, proto %d) failed: host error %d", af, type, proto, t_lastError);
+        ctx.r3.u64 = kSocketError;
         return;
     }
-    std::lock_guard<std::mutex> g(g_lock);
-    uint32_t id = g_nextSocket;
+    std::lock_guard<std::mutex> guard(g_lock);
+    const uint32_t id = g_nextSocket;
     g_nextSocket += 4;
-    g_sockets.emplace(id, GuestSocket{h, af == AF_INET && type == SOCK_DGRAM && proto == kVdpProtocol});
-    Log("[net] socket(af %u, type %u, proto %u) -> 0x%X", ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, id);
+    g_sockets.emplace(id, GuestSocket{});
     ctx.r3.u64 = id;
 }
 
-// int closesocket(caller, s)
 IMPORT(NetDll_closesocket)
 {
-    SOCKET h;
-    {
-        std::lock_guard<std::mutex> g(g_lock);
-        auto it = g_sockets.find(ctx.r4.u32);
-        if (it == g_sockets.end()) { ctx.r3.u64 = kSocketError; return; }
-        h = it->second.host;
-        g_sockets.erase(it);
-    }
-    ctx.r3.u64 = ::closesocket(h) == 0 ? 0 : Fail();
+    std::lock_guard<std::mutex> guard(g_lock);
+    ctx.r3.u64 = g_sockets.erase(ctx.r4.u32) ? 0 : kSocketError;
+    g_closed.notify_all();
 }
 
-// int bind(caller, s, sockaddr*, namelen)
 IMPORT(NetDll_bind)
 {
-    const uint32_t id = ctx.r4.u32;
-    const GuestSocket guest = LookupSocket(id);
-    sockaddr_in a;
-    ToHost(ctx.r5.u32, a);
-    const unsigned port = ntohs(a.sin_port);
-    if (::bind(guest.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
+    const uint32_t id = ctx.r4.u32, addr = ctx.r5.u32;
+    std::lock_guard<std::mutex> guard(g_lock);
+    auto it = g_sockets.find(id);
+    if (it == g_sockets.end() || it->second.bound || !addr ||
+        ctx.r6.u32 < sizeof(sockaddr_in) || Load16(addr) != AF_INET)
     {
-        Log("[net] bind(0x%X, port %u) -> ok", id, port);
-        ctx.r3.u64 = 0;
+        ctx.r3.u64 = kSocketError;
         return;
     }
+    auto& socket = it->second;
+    memcpy(&socket.address, GuestPtr(addr), sizeof(socket.address));
+    socket.address.sin_family = AF_INET;
+    socket.bound = true;
+    Log("[net] offline socket 0x%X, guest port %u (no host socket)", id, unsigned(ntohs(socket.address.sin_port)));
+    ctx.r3.u64 = 0;
+}
 
-    int error = WSAGetLastError();
-    Log("[net] bind(0x%X, port %u) failed: host error %d", id, port, error);
-
-    // Offline RakNet can use any local port. A refused fixed port makes the title tear down
-    // its app object during startup and then use the freed object.
-    if (guest.isIpv4Vdp && a.sin_family == AF_INET && port == kRakNetStartupPort &&
-        (error == WSAEADDRINUSE || error == WSAEACCES))
+IMPORT(NetDll_getsockname)
+{
+    const uint32_t addr = ctx.r5.u32, len = ctx.r6.u32;
+    std::lock_guard<std::mutex> guard(g_lock);
+    auto it = g_sockets.find(ctx.r4.u32);
+    if (it == g_sockets.end() || !it->second.bound || !addr || (len && Load32(len) < sizeof(sockaddr_in)))
     {
-        a.sin_port = 0;
-        if (::bind(guest.host, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0)
-        {
-            Log("[net] bind(0x%X) -> using a dynamically assigned port", id);
-            ctx.r3.u64 = 0;
-            return;
-        }
-        error = WSAGetLastError();
-        Log("[net] bind(0x%X, dynamic port) failed: host error %d", id, error);
+        ctx.r3.u64 = kSocketError;
+        return;
     }
-    t_lastError = error;
+    memcpy(GuestPtr(addr), &it->second.address, sizeof(sockaddr_in));
+    Store16(addr, AF_INET);
+    if (len) Store32(len, sizeof(sockaddr_in));
+    ctx.r3.u64 = 0;
+}
+
+// No remote peers exist, so there are never any bytes waiting.
+IMPORT(NetDll_setsockopt) { ctx.r3.u64 = IsOpen(ctx.r4.u32) ? 0 : kSocketError; }
+
+IMPORT(NetDll_ioctlsocket)
+{
+    if (!IsOpen(ctx.r4.u32)) { ctx.r3.u64 = kSocketError; return; }
+    if (ctx.r5.u32 == FIONREAD && ctx.r6.u32) Store32(ctx.r6.u32, 0);
+    ctx.r3.u64 = 0;
+}
+
+// Accept RakNet's startup probe locally. Nothing is sent to the host network.
+IMPORT(NetDll_sendto) { ctx.r3.u64 = IsOpen(ctx.r4.u32) ? ctx.r6.u32 : kSocketError; }
+IMPORT(NetDll_recvfrom)
+{
+    // The only caller is RakNet's dedicated receive loop (822FC4EC). Returning
+    // immediately spins that worker. Wake on close or periodically so it can
+    // observe the title's stop flag even when shutdown precedes closesocket.
+    const uint32_t id = ctx.r4.u32;
+    std::unique_lock<std::mutex> guard(g_lock);
+    g_closed.wait_for(guard, std::chrono::milliseconds(16), [id] { return !g_sockets.contains(id); });
     ctx.r3.u64 = kSocketError;
 }
 
-// int getsockname(caller, s, sockaddr* out, int* namelen)
-IMPORT(NetDll_getsockname)
-{
-    SOCKET h = HostSocket(ctx.r4.u32);
-    sockaddr_in a{};
-    int len = sizeof(a);
-    if (::getsockname(h, (sockaddr*)&a, &len) != 0) { ctx.r3.u64 = Fail(); return; }
-    ToGuest(a, ctx.r5.u32);
-    if (ctx.r6.u32) Store32(ctx.r6.u32, sizeof(a));
-    ctx.r3.u64 = 0;
-}
-
-// int setsockopt(caller, s, level, optname, const char* optval, optlen)
-// Integer options are big-endian on the guest. Xbox-only options are accepted and ignored.
-IMPORT(NetDll_setsockopt)
-{
-    SOCKET h = HostSocket(ctx.r4.u32);
-    int level = int(ctx.r5.u32), name = int(ctx.r6.u32);
-    uint32_t val = ctx.r7.u32, len = ctx.r8.u32;
-    int r;
-    if (len == 4)
-    {
-        int v = int(Load32(val));
-        r = ::setsockopt(h, level, name, (const char*)&v, 4);
-    }
-    else if (len == 1)
-    {
-        char v = char(Load8(val));
-        r = ::setsockopt(h, level, name, &v, 1);
-    }
-    else
-    {
-        r = ::setsockopt(h, level, name, (const char*)GuestPtr(val), int(len));
-    }
-    if (r != 0) Log("[net] setsockopt(level 0x%X, opt 0x%X) not supported on host; ignored", level, name);
-    ctx.r3.u64 = 0;
-}
-
-// int ioctlsocket(caller, s, cmd, u32* argp)
-IMPORT(NetDll_ioctlsocket)
-{
-    SOCKET h = HostSocket(ctx.r4.u32);
-    u_long arg = ctx.r6.u32 ? Load32(ctx.r6.u32) : 0;
-    int r = ::ioctlsocket(h, long(ctx.r5.u32), &arg);
-    if (r == 0 && ctx.r6.u32) Store32(ctx.r6.u32, uint32_t(arg));
-    ctx.r3.u64 = r == 0 ? 0 : Fail();
-}
-
-// int sendto(caller, s, buf, len, flags, sockaddr* to, tolen)
-IMPORT(NetDll_sendto)
-{
-    SOCKET h = HostSocket(ctx.r4.u32);
-    sockaddr_in to;
-    ToHost(ctx.r8.u32, to);
-    int r = ::sendto(h, (const char*)GuestPtr(ctx.r5.u32), int(ctx.r6.u32), int(ctx.r7.u32), (sockaddr*)&to, sizeof(to));
-    ctx.r3.u64 = r >= 0 ? uint32_t(r) : Fail();
-}
-
-// int recvfrom(caller, s, buf, len, flags, sockaddr* from, int* fromlen)
-IMPORT(NetDll_recvfrom)
-{
-    SOCKET h = HostSocket(ctx.r4.u32);
-    sockaddr_in from{};
-    int fromLen = sizeof(from);
-    int r = ::recvfrom(h, (char*)GuestPtr(ctx.r5.u32), int(ctx.r6.u32), int(ctx.r7.u32), (sockaddr*)&from, &fromLen);
-    if (r < 0) { ctx.r3.u64 = Fail(); return; }
-    if (ctx.r8.u32) ToGuest(from, ctx.r8.u32);
-    if (ctx.r9.u32) Store32(ctx.r9.u32, sizeof(from));
-    ctx.r3.u64 = uint32_t(r);
-}
-
-// int WSASendTo(caller, s, WSABUF* bufs, count, u32* sent, flags, sockaddr* to, tolen,
-//               overlapped, completion)   WSABUF = { u32 len; u32 buf; }
 IMPORT(NetDll_WSASendTo)
 {
-    SOCKET h = HostSocket(ctx.r4.u32);
-    uint32_t bufs = ctx.r5.u32, count = std::min<uint32_t>(ctx.r6.u32, 16);
-    WSABUF hb[16];
-    for (uint32_t i = 0; i < count; i++)
+    const uint32_t bufs = ctx.r5.u32, count = ctx.r6.u32;
+    if (!IsOpen(ctx.r4.u32) || count > 16 || (count && !bufs))
     {
-        hb[i].len = Load32(bufs + i * 8);
-        hb[i].buf = (char*)GuestPtr(Load32(bufs + i * 8 + 4));
+        ctx.r3.u64 = kSocketError;
+        return;
     }
-    sockaddr_in to;
-    ToHost(ctx.r9.u32, to);
-    DWORD sent = 0;
-    int r = ::WSASendTo(h, hb, count, &sent, ctx.r8.u32, (sockaddr*)&to, sizeof(to), nullptr, nullptr);
+    uint32_t sent = 0;
+    for (uint32_t i = 0; i < count; ++i) sent += Load32(bufs + i * 8);
     if (ctx.r7.u32) Store32(ctx.r7.u32, sent);
-    ctx.r3.u64 = r == 0 ? 0 : Fail();
+    ctx.r3.u64 = 0;
 }
 
 // The following take NO leading `caller` argument.

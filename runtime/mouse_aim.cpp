@@ -486,7 +486,26 @@ static bool GuestReadable(uint32_t a)
         return false;
     return h + 4 <= uintptr_t(m.BaseAddress) + m.RegionSize;
 }
-static uint32_t SLoad32(uint32_t a) { return (a & 3) == 0 && a >= 0x10000 && GuestReadable(a) ? Load32(a) : 0; }
+// A sibling can be visited once per button. Remember checked values only for
+// one read-only traversal, never across guest calls (which can free UI nodes).
+struct TargetReads
+{
+    struct Entry { uint32_t address, value; };
+    Entry entries[2048]{};
+    static inline thread_local TargetReads* active = nullptr;
+    TargetReads* previous = active;
+    TargetReads() { active = this; }
+    ~TargetReads() { active = previous; }
+};
+
+static uint32_t SLoad32(uint32_t a)
+{
+    if ((a & 3) || a < 0x10000) return 0;
+    if (!TargetReads::active) return GuestReadable(a) ? Load32(a) : 0;
+    auto& entry = TargetReads::active->entries[((a >> 2) ^ (a >> 13)) & 2047];
+    if (entry.address != a) entry = { a, GuestReadable(a) ? Load32(a) : 0 };
+    return entry.value;
+}
 static float SLoadF(uint32_t a) { uint32_t u = SLoad32(a); float f; memcpy(&f, &u, 4); return f; }
 constexpr uint32_t kSpatialTreeVtable = 0x820DE540;
 
@@ -604,6 +623,7 @@ static bool EffectiveBounds(uint32_t node, Bounds& b);   // below
 // The pointer targets of the live trees with non-empty regions: cb(node, bounds as hit-tested).
 template <class F> static void ForEachTarget(F&& cb)
 {
+    TargetReads reads;
     for (int i = 0; i < g_treeCount; i++)
     {
         if (SLoad32(g_trees[i]) != kSpatialTreeVtable) continue;   // freed since the last move
@@ -651,26 +671,36 @@ constexpr float kSnap = 96.0f;
 // full height (~42 px) and only fall ~30 px short on the left/right edges of the ~190 px pill art.
 constexpr float kOverlaySnapX = 32.0f;
 constexpr float kOverlaySnapY = 0.0f;
-static bool InsideTarget(float x, float y)
-{
-    bool in = false;
-    ForEachTarget([&](uint32_t, const Bounds& b) { if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) in = true; });
-    return in;
-}
-static bool NearestTarget(float x, float y, float& cx, float& cy)
+// Answer presence, containment and snap distance from the same tree walk.
+// A point inside any button always wins over a nearby button.
+struct PointerProbe { bool any, snap; float x, y; };
+static PointerProbe ProbeTargets(float x, float y)
 {
     bool overlay = MouseGameplayActive();
     float maxDx = overlay ? kOverlaySnapX : kSnap;
     float maxDy = overlay ? kOverlaySnapY : kSnap;
     float best = kSnap * kSnap;
-    bool found = false;
+    bool inside = false;
+    PointerProbe result{ false, false, x, y };
     ForEachTarget([&](uint32_t, const Bounds& b) {
+        result.any = true;
+        if (inside) return;
+        if (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1)
+        {
+            inside = true;
+            result = { true, false, x, y };
+            return;
+        }
         float dx = x < b.x0 ? b.x0 - x : x > b.x1 ? x - b.x1 : 0, dy = y < b.y0 ? b.y0 - y : y > b.y1 ? y - b.y1 : 0;
         if (dx > maxDx || dy > maxDy) return;
         float d = dx * dx + dy * dy;
-        if (d <= best) { best = d; found = true; cx = (b.x0 + b.x1) * 0.5f; cy = (b.y0 + b.y1) * 0.5f; }
+        if (d <= best)
+        {
+            best = d;
+            result = { true, true, (b.x0 + b.x1) * 0.5f, (b.y0 + b.y1) * 0.5f };
+        }
     });
-    return found;
+    return result;
 }
 
 static void CallWidget(PPCContext& ctx, uint8_t* base, PPCFunc* fn, uint32_t widget, int x, int y, int clicks)
@@ -719,10 +749,9 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     {
         // Snap to the nearest button when the pointer is near one, except on custom PopAnim
         // menus (SettingsMenu / HowToPlay) where snapping would hit buttons behind them.
-        float cx = px, cy = py;
-        if (!customMenuOpen && !InsideTarget(px, py)) NearestTarget(px, py, cx, cy);
-        int nextX = int(std::lround(cx));
-        int nextY = int(std::lround(cy));
+        const auto before = customMenuOpen ? PointerProbe{ true, false, px, py } : ProbeTargets(px, py);
+        int nextX = int(std::lround(before.x));
+        int nextY = int(std::lround(before.y));
         bool prevTargets = g_menuTargets.load();
         bool posChanged = nextX != sentX || nextY != sentY;
         sentX = nextX;
@@ -730,10 +759,11 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         g_treeCount = 0;   // collected again by this move
         CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
         // Re-snap once if new targets just appeared on this probe (e.g. Try Again / Results screen).
-        bool nowTargets = customMenuOpen || AnyTargets();
-        if (!customMenuOpen && nowTargets && !InsideTarget(px, py) && NearestTarget(px, py, cx, cy))
+        const auto after = customMenuOpen ? before : ProbeTargets(px, py);
+        bool nowTargets = after.any;
+        if (after.snap)
         {
-            int snapX = int(std::lround(cx)), snapY = int(std::lround(cy));
+            int snapX = int(std::lround(after.x)), snapY = int(std::lround(after.y));
             if (snapX != sentX || snapY != sentY)
             {
                 sentX = snapX;
