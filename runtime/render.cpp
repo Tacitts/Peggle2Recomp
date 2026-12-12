@@ -624,6 +624,28 @@ namespace
         return c.found ? c.found : c.primary;
     }
 
+    void UpdateMousePointer(HWND hwnd, LPARAM lp)
+    {
+        // Pointer in the game's 1280x720 frame: the same letterbox as PresentFrame (the
+        // swap chain is the client area, so this holds for any window size, fullscreen
+        // or a scaling compositor).
+        RECT cr;
+        GetClientRect(hwnd, &cr);
+        float w = float(cr.right - cr.left), h = float(cr.bottom - cr.top);
+        if (w > 0 && h > 0)
+        {
+            float sx, sy, ax, ay;
+            if (GetSettings().stretch) { sx = w / kWidth; sy = h / kHeight; ax = ay = 0; }
+            else
+            {
+                sx = sy = std::min(w / kWidth, h / kHeight);
+                ax = (w - kWidth * sx) * 0.5f;
+                ay = (h - kHeight * sy) * 0.5f;
+            }
+            MouseAimPointer((float(GET_X_LPARAM(lp)) - ax) / sx, (float(GET_Y_LPARAM(lp)) - ay) / sy);
+        }
+    }
+
     LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         // The F1 settings overlay takes the input while it is open.
@@ -633,36 +655,20 @@ namespace
         case WM_MOUSEMOVE:
             g_lastMouseMove = GetTickCount64();
             if (g_pointerHidden && !MouseCursorHiddenForGameplay()) { g_pointerHidden = false; SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
-            {
-                // Pointer in the game's 1280x720 frame: the same letterbox as PresentFrame (the
-                // swap chain is the client area, so this holds for any window size, fullscreen
-                // or a scaling compositor).
-                RECT cr;
-                GetClientRect(hwnd, &cr);
-                float w = float(cr.right - cr.left), h = float(cr.bottom - cr.top);
-                if (w > 0 && h > 0)
-                {
-                    float sx, sy, ax, ay;
-                    if (GetSettings().stretch) { sx = w / kWidth; sy = h / kHeight; ax = ay = 0; }
-                    else
-                    {
-                        sx = sy = std::min(w / kWidth, h / kHeight);
-                        ax = (w - kWidth * sx) * 0.5f;
-                        ay = (h - kHeight * sy) * 0.5f;
-                    }
-                    MouseAimPointer((float(GET_X_LPARAM(lp)) - ax) / sx, (float(GET_Y_LPARAM(lp)) - ay) / sy);
-                }
-            }
+            UpdateMousePointer(hwnd, lp);
             break;
         case WM_MOUSEACTIVATE:
             // The click that brings the window to the front doesn't fire.
             if (GetSettings().mouseAim && LOWORD(lp) == HTCLIENT && GetForegroundWindow() != hwnd) return MA_ACTIVATEANDEAT;
             break;
         case WM_LBUTTONDOWN:
+            // Windows can coalesce moves. Use the position from the click itself.
+            UpdateMousePointer(hwnd, lp);
             SetCapture(hwnd);
             MouseAimButton(0, true);
             return 0;
         case WM_LBUTTONUP:
+            UpdateMousePointer(hwnd, lp);
             ReleaseCapture();
             MouseAimButton(0, false);
             return 0;
