@@ -6,7 +6,7 @@
 param([int]$Runs = 3, [int]$Seconds = 45, [string]$Label = '', [switch]$Spikes, [switch]$Background, [switch]$Aim, [string]$BuildDir = 'build\runtime', [string]$GameDir = '')
 
 $root = Split-Path -Parent $PSScriptRoot
-$runDir = Join-Path $root $BuildDir
+$runDir = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $root $BuildDir }
 if (!$GameDir) {
     $GameDir = Join-Path $root 'game'
     if (!(Test-Path "$GameDir\Default.xex")) { $GameDir = Join-Path $runDir 'game' }
@@ -17,12 +17,12 @@ $rows = @()
 for ($i = 1; $i -le $Runs; $i++) {
     # Start-Process inherits this environment. Restore it even if launch fails so
     # an interactive PowerShell session cannot leave later games muted or hidden.
-    $settings = @{ PEGGLE2_AUTOPRESS = 'A'; PEGGLE2_PROFILE = $null }
-    if ($Spikes) { $settings.PEGGLE2_PROFILE = 'spikes' }
-    if ($Aim) { $settings.PEGGLE2_TEST_AIM = '1' }
-    if ($Background) {
-        $settings.PEGGLE2_TEST_HIDDEN = '1'
-        $settings.PEGGLE2_TEST_MUTE = '1'
+    $settings = @{
+        PEGGLE2_AUTOPRESS   = 'A'
+        PEGGLE2_PROFILE     = $(if ($Spikes) { 'spikes' } else { $null })
+        PEGGLE2_TEST_AIM    = $(if ($Aim) { '1' } else { $null })
+        PEGGLE2_TEST_HIDDEN = $(if ($Background) { '1' } else { $null })
+        PEGGLE2_TEST_MUTE   = $(if ($Background) { '1' } else { $null })
     }
     $saved = @{}
     try {

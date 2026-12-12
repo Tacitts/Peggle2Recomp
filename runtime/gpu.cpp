@@ -336,6 +336,13 @@ namespace
         uint32_t blockBytes;
         const bool atlas = bytes > (256u << 10) && GuestDxtUploadable(t, blockBytes);
         bool atlasChanged = false;
+        auto reuseEntry = [&]() -> std::shared_ptr<const TextureSnapshot> {
+            // Static texture already uploaded: release the multi-MB CPU copy after a few frames and
+            // pass the 0-byte {address, id} token instead so draw.cpp hits its cache with ~0 host RAM.
+            if (e.snap && e.copiedFrame != ~0ull && g_gpuFrame >= e.copiedFrame && g_gpuFrame - e.copiedFrame >= 4)
+                e.snap.reset();
+            return e.snap ? e.snap : e.token;
+        };
         if (atlas && e.atlasSamples && e.token && !e.dynamicUntil)
         {
             bool same = true;
@@ -348,7 +355,7 @@ namespace
             if (same)
             {
                 ++g_atlasHits;
-                return e.snap ? e.snap : e.token;
+                return reuseEntry();
             }
             atlasChanged = true;
         }
@@ -431,11 +438,7 @@ namespace
             e.sample = h;
             return e.snap;
         }
-        // Static texture already uploaded: release the multi-MB CPU copy after a few frames and
-        // pass the 0-byte {address, id} token instead so draw.cpp hits its cache with ~0 host RAM.
-        if (e.snap && e.copiedFrame != ~0ull && g_gpuFrame >= e.copiedFrame && g_gpuFrame - e.copiedFrame >= 4)
-            e.snap.reset();
-        return e.snap ? e.snap : e.token;
+        return reuseEntry();
     }
 
     void RecordDraw(uint32_t initiator)
