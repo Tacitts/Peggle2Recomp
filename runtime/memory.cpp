@@ -218,8 +218,8 @@ namespace
                     if (reused)
                     {
                         uint32_t physBase = uint32_t(a - kBase);
-                        GpuNotifyPhysicalReused(physBase, uint32_t(allocSize));
-                        DrawNotifyPhysicalReused(physBase, uint32_t(allocSize));
+                        GpuInvalidatePhysical(physBase, uint32_t(allocSize));
+                        DrawInvalidatePhysical(physBase, uint32_t(allocSize));
                     }
                     return uint32_t(a);
                 }
@@ -275,6 +275,10 @@ namespace
             liveAllocs.erase(it);
             liveBytes -= size;
 
+            // Invalidate on free as well as reuse: the quarantine can keep this
+            // address idle indefinitely. The render thread owns D3D resource lifetime.
+            GpuInvalidatePhysical(base - kBase, size);
+            DrawInvalidatePhysical(base - kBase, size);
             quarantine.push_back({ base, size });
             quarantineBytes += size;
             while (quarantineBytes > kQuarantineLimit && !quarantine.empty())

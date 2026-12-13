@@ -239,6 +239,22 @@ PPC_FUNC(sub_8243CE30)
     __imp__sub_8243CE30(ctx, base);
 }
 
+// The bank loader repeatedly acquires a reference by ID. Keep the guest table and
+// critical section authoritative: inserts and releases still run in guest code.
+PPC_EXTERN_FUNC(__imp__RtlEnterCriticalSection);
+PPC_EXTERN_FUNC(__imp__RtlLeaveCriticalSection);
+PPC_FUNC(sub_825441C0)
+{
+    const uint32_t table = ctx.r3.u32, id = ctx.r4.u32;
+    __imp__RtlEnterCriticalSection(ctx, base);
+    uint32_t node = Load32(table + 28 + 4 * (id % 193));
+    while (node && Load32(node + 8) != id) node = Load32(node + 4);
+    if (node) Store32(node + 12, Load32(node + 12) + 1);
+    ctx.r3.u64 = table;
+    __imp__RtlLeaveCriticalSection(ctx, base);
+    ctx.r3.u64 = node;
+}
+
 // The resource parser compares names byte by byte. Its comparator normalizes
 // the result to -1/0/1, unlike the host memcmp.
 PPC_FUNC(sub_821443E8)
@@ -395,6 +411,32 @@ PPC_FUNC(sub_825EED88)   // wcslen(s) (16-bit big-endian units; 0 is 0x0000 in e
 // 0x82427508 (ReadByte), 0x824275A0 (ReadBoolean), 0x824275D0 (ReadShort), 0x82427620 (ReadLong):
 // called millions of times while deserializing PopCap resource/animation data during level loads
 // (40-50% of 70-200 ms loading spikes). Layout: +4 data, +8 end, +24 readBitPos (int32).
+// PopAnim's frame parser (82404ED8) reads length-prefixed strings byte by
+// byte. Construct inline strings directly, leaving allocation, truncated input
+// and unaligned bit streams to the original reader.
+PPC_FUNC_IMPL(__imp__sub_82428428);
+PPC_FUNC(sub_82428428)
+{
+    const uint32_t out = ctx.r3.u32, self = ctx.r4.u32;
+    const uint32_t bits = Load32(self + 24), data = Load32(self + 4), end = Load32(self + 8);
+    const uint64_t pos = uint64_t(data) + bits / 8;
+    if (!(bits & 0x80000007u) && pos + 2 <= end)
+    {
+        const uint8_t* src = base + pos;
+        const uint32_t len = src[0] | (uint32_t(src[1]) << 8);
+        if (len < 16 && pos + 2 + len <= end)
+        {
+            memcpy(base + out, src + 2, len);
+            Store8(out + len, 0);
+            Store32(out + 16, len);
+            Store32(out + 20, 15);
+            Store32(self + 24, bits + (len + 2) * 8);
+            return; // r3 already points to the result
+        }
+    }
+    __imp__sub_82428428(ctx, base);
+}
+
 static inline uint8_t BufferReadByte(uint32_t self, uint8_t* base)
 {
     int32_t bitPos = int32_t(Load32(self + 24));

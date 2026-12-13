@@ -205,35 +205,47 @@ namespace
     uint64_t g_nextSnapshotId = 1;     // monotonic content generation id (GPU thread only)
     constexpr uint64_t kDynamicFrames = 300;
     std::unordered_map<uint64_t, SnapshotEntry> g_snapshots;   // (address, size) -> latest copy
-    std::mutex g_reusedPhysLock;
-    std::atomic<bool> g_reusedPhysPending{ false };
-    std::vector<std::pair<uint32_t, uint32_t>> g_reusedPhys;   // [guestStart, guestEnd) reused in PhysicalAllocator
+    std::mutex g_invalidPhysicalLock;
+    std::atomic<bool> g_invalidPhysicalPending{ false };
+    std::vector<std::pair<uint32_t, uint32_t>> g_invalidPhysical;   // [guestStart, guestEnd) freed or reused by PhysicalAllocator
 
-    void DrainReusedPhysical()
-    {
-        if (!g_reusedPhysPending.load(std::memory_order_acquire)) return;
-        std::vector<std::pair<uint32_t, uint32_t>> ranges;
-        {
-            std::lock_guard<std::mutex> g(g_reusedPhysLock);
-            ranges.swap(g_reusedPhys);
-            g_reusedPhysPending.store(false, std::memory_order_release);
-        }
-        if (ranges.empty() || g_snapshots.empty()) return;
-        for (auto it = g_snapshots.begin(); it != g_snapshots.end();)
-        {
-            uint64_t a0 = it->first >> 32;
-            uint64_t a1 = a0 + (it->first & 0xFFFFFFFFu);
-            bool hit = false;
-            for (auto [r0, r1] : ranges)
-                if (a0 < r1 && a1 > r0) { hit = true; break; }
-            if (hit) it = g_snapshots.erase(it);
-            else ++it;
-        }
-    }
     struct BinkCleanPlane { std::shared_ptr<const TextureSnapshot> snap; uint64_t frame = 0; };
     std::unordered_map<uint32_t, BinkCleanPlane> g_binkCleanPlanes;   // guest addr -> latest clean Bink plane
     std::shared_ptr<const DrawRecord> g_lastMovieFrame;
     uint64_t g_lastMovieDraw = 0;
+
+    void DrainInvalidPhysical()
+    {
+        if (!g_invalidPhysicalPending.load(std::memory_order_acquire)) return;
+        std::vector<std::pair<uint32_t, uint32_t>> ranges;
+        {
+            std::lock_guard<std::mutex> g(g_invalidPhysicalLock);
+            ranges.swap(g_invalidPhysical);
+            g_invalidPhysicalPending.store(false, std::memory_order_release);
+        }
+        auto overlaps = [&](uint32_t address, size_t bytes) {
+            for (auto [lo, hi] : ranges)
+                if (address < hi && uint64_t(address) + bytes > lo) return true;
+            return false;
+        };
+        std::erase_if(g_snapshots, [&](const auto& entry) {
+            return overlaps(uint32_t(entry.first >> 32), uint32_t(entry.first));
+        });
+        // A movie may be unloaded and its addresses reused before the two-frame
+        // clean-plane grace period expires, even when there are no regular textures.
+        std::erase_if(g_binkCleanPlanes, [&](const auto& entry) {
+            return overlaps(entry.first, entry.second.snap->data.size());
+        });
+        if (g_lastMovieFrame)
+        {
+            for (const auto& plane : g_lastMovieFrame->textures)
+                if (plane && overlaps(plane->address, plane->data.size()))
+                {
+                    g_lastMovieFrame.reset();
+                    break;
+                }
+        }
+    }
 
     // Recycle large uncached movie plane buffers instead of hitting VirtualAlloc/VirtualFree
     // 60+ times/sec during 720p Bink playback (Y plane is ~921 KB > 512 KB NT heap threshold).
@@ -325,7 +337,6 @@ namespace
                 return bit->second.snap;
             if (g_gpuFrame - bit->second.frame > 2) g_binkCleanPlanes.erase(bit);
         }
-        DrainReusedPhysical();
         auto& e = g_snapshots[(uint64_t(t.address) << 32) | bytes];
         if (e.hashFrame == g_gpuFrame && (e.snap || e.token))
             return e.snap ? e.snap : e.token;   // already checked this frame
@@ -468,6 +479,7 @@ namespace
         unsigned moviePlanes = 0;
         if (rec->psHash == 0x03879B18D4D97D74ull && texSlots == 0x7) moviePlanes = 3;
         else if (rec->psHash == 0x8256A2242FBF7F5Full && texSlots == 0xF) moviePlanes = 4;
+        if (texSlots) DrainInvalidPhysical();
         if (moviePlanes)
         {
             // Capture all Bink YUV(A) planes together so planes can never come from different
@@ -1024,6 +1036,7 @@ namespace
                 g_gpuFrame++;
                 if (g_gpuFrame % 600 == 0 && getenv("PEGGLE2_CACHE_STATS"))
                     Log("[gpu] %llu DXT atlas hashes skipped in total", (unsigned long long)g_atlasHits);
+                DrainInvalidPhysical();
                 uint32_t frontBuffer = r.Read();   // physical address VdSwap displays
                 RendererSubmitDraws(std::move(g_frameDrawList), frontBuffer);
                 g_frameDrawList = {};
@@ -1142,15 +1155,15 @@ namespace
     uint32_t* RegsPtr() { return g_regs; }
 }
 
-void GpuNotifyPhysicalReused(uint32_t physBase, uint32_t size)
+void GpuInvalidatePhysical(uint32_t physBase, uint32_t size)
 {
     if (!size) return;
     uint32_t lo = 0xA0000000u | (physBase & 0x1FFFFFFFu);
     uint64_t hi64 = uint64_t(lo) + size;
     uint32_t hi = hi64 > 0xC0000000ull ? 0xC0000000u : uint32_t(hi64);
-    std::lock_guard<std::mutex> g(g_reusedPhysLock);
-    g_reusedPhys.emplace_back(lo, hi);
-    g_reusedPhysPending.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> g(g_invalidPhysicalLock);
+    g_invalidPhysical.emplace_back(lo, hi);
+    g_invalidPhysicalPending.store(true, std::memory_order_release);
 }
 
 // Render thread's vblank thread: one call per host display vblank (60 Hz displays only).
