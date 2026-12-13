@@ -52,6 +52,8 @@ IMPORT(NtClose)
 }
 
 // ---- Files ------------------------------------------------------------------------------------
+constexpr uint32_t kIoDeviceError = 0xC0000185u; // STATUS_IO_DEVICE_ERROR
+
 struct FileObject : KernelObject
 {
     const char* TypeName() const override { return "File"; }
@@ -59,12 +61,114 @@ struct FileObject : KernelObject
     fs::path path;
     std::string guestPath;
     bool directory = false;
-    uint64_t position = 0;
+    std::atomic<uint64_t> position{ 0 };
     // Directory enumeration state for NtQueryDirectoryFile.
     std::vector<fs::directory_entry> entries;
     size_t nextEntry = 0;
     bool enumerated = false;
-    ~FileObject() override { if (host != INVALID_HANDLE_VALUE) ::CloseHandle(host); }
+    std::shared_ptr<const uint8_t> view;
+    uint64_t viewSize = 0;
+
+    void MapArchive()
+    {
+        // The title opens main.rsb on several handles. Share one view while
+        // any remain open, matching file identity even if the path was replaced.
+        static std::mutex lock;
+        static std::weak_ptr<const uint8_t> lastView;
+        static BY_HANDLE_FILE_INFORMATION last{};
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(host, &info)) return;
+        viewSize = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (!viewSize) return;
+        std::lock_guard<std::mutex> guard(lock);
+        if (info.dwVolumeSerialNumber == last.dwVolumeSerialNumber &&
+            info.nFileIndexHigh == last.nFileIndexHigh && info.nFileIndexLow == last.nFileIndexLow &&
+            info.nFileSizeHigh == last.nFileSizeHigh && info.nFileSizeLow == last.nFileSizeLow)
+        {
+            view = lastView.lock();
+            if (view) return;
+        }
+        HANDLE mapping = CreateFileMappingW(host, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mapping) return;
+        auto data = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, viewSize));
+        ::CloseHandle(mapping); // the view retains the section
+        if (!data) return;
+        view.reset(data, UnmapViewOfFile);
+        last = info;
+        lastView = view;
+    }
+
+    static bool CopyPages(void* dst, const uint8_t* src, size_t bytes)
+    {
+        // Retry through ReadFile if storage fails while paging in the mapping.
+        __try
+        {
+            memcpy(dst, src, bytes);
+            return true;
+        }
+        __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ?
+                  EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+        {
+            return false;
+        }
+    }
+
+    static bool CopyArchive(void* dst, const uint8_t* src, DWORD bytes)
+    {
+        // Split the frequent 2-8 MiB reads into smaller jobs. Keep larger
+        // chunks for bulk transfers to limit scheduling and page-fault overhead.
+        if (bytes < (2u << 20)) return CopyPages(dst, src, bytes);
+        const size_t chunkBytes = bytes < (8u << 20) ? (512u << 10) : (2u << 20);
+        struct Transfer
+        {
+            uint8_t* dst;
+            const uint8_t* src;
+            size_t size, chunk;
+            std::atomic<size_t> next{0};
+            std::atomic<bool> failed{false};
+            void Run()
+            {
+                for (;;)
+                {
+                    size_t pos = next.fetch_add(chunk, std::memory_order_relaxed);
+                    if (pos >= size) return;
+                    if (!CopyPages(dst + pos, src + pos, std::min(chunk, size - pos)))
+                    {
+                        failed = true;
+                        return;
+                    }
+                }
+            }
+        } transfer{ static_cast<uint8_t*>(dst), src, bytes, chunkBytes };
+        auto work = CreateThreadpoolWork([](PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+            static_cast<Transfer*>(context)->Run();
+        }, &transfer, nullptr);
+        if (!work) return CopyPages(dst, src, bytes);
+        for (unsigned i = 0; i < 3; ++i) SubmitThreadpoolWork(work);
+        transfer.Run();
+        WaitForThreadpoolWorkCallbacks(work, TRUE);
+        CloseThreadpoolWork(work);
+        return !transfer.failed;
+    }
+
+    BOOL ReadAt(uint64_t offset, void* dst, DWORD length, DWORD& got) const
+    {
+        if (view)
+        {
+            got = offset < viewSize ? DWORD(std::min<uint64_t>(length, viewSize - offset)) : 0;
+            if (!got || CopyArchive(dst, view.get() + offset, got)) return TRUE;
+            got = 0;
+        }
+        OVERLAPPED ov{};
+        ov.Offset = DWORD(offset);
+        ov.OffsetHigh = DWORD(offset >> 32);
+        return ReadFile(host, dst, length, &got, &ov);
+    }
+
+    ~FileObject() override
+    {
+        if (host != INVALID_HANDLE_VALUE) ::CloseHandle(host);
+    }
 };
 
 fs::path UserDataDir()
@@ -259,6 +363,10 @@ static uint32_t OpenFile(uint32_t handleOut, uint32_t access, uint32_t oa, uint3
             SetIosb(iosb, st, 0);
             return st;
         }
+        if (readOnly && _wcsicmp(host.filename().c_str(), L"main.rsb") == 0)
+        {
+            obj->MapArchive();
+        }
     }
     else if (!exists)
     {
@@ -328,19 +436,20 @@ IMPORT(NtReadFile)
         uint64_t o = Load64(offsetPtr);
         if (o != 0xFFFFFFFFFFFFFFFEull) offset = o; // FILE_USE_FILE_POINTER_POSITION
     }
-    OVERLAPPED ov{};
-    ov.Offset = DWORD(offset);
-    ov.OffsetHigh = DWORD(offset >> 32);
     DWORD got = 0;
-    BOOL ok = ReadFile(f->host, GuestPtr(buffer), length, &got, &ov);
-    if (!ok && GetLastError() != ERROR_HANDLE_EOF)
+    BOOL ok = f->ReadAt(offset, GuestPtr(buffer), length, got);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    uint32_t status = STATUS_SUCCESS;
+    if (!ok && error != ERROR_HANDLE_EOF)
     {
-        SetIosb(iosb, STATUS_END_OF_FILE, 0);
-        ctx.r3.u64 = STATUS_END_OF_FILE;
-        return;
+        status = kIoDeviceError;
+        got = 0;
     }
-    f->position = offset + got;
-    uint32_t status = (got == 0 && length != 0) ? STATUS_END_OF_FILE : STATUS_SUCCESS;
+    else
+    {
+        f->position = offset + got;
+        if (!got && length) status = STATUS_END_OF_FILE;
+    }
     SetIosb(iosb, status, got);
     CompleteIo(ctx.r4.u32, ctx.r5.u32, "NtReadFile");
     ctx.r3.u64 = status;
@@ -353,24 +462,27 @@ IMPORT(NtReadFileScatter)
     auto f = LookupHandleAs<FileObject>(ctx.r3.u32);
     uint32_t iosb = ctx.r7.u32, segs = ctx.r8.u32, length = ctx.r9.u32, offsetPtr = ctx.r10.u32;
     if (!f || f->host == INVALID_HANDLE_VALUE) { SetIosb(iosb, STATUS_INVALID_HANDLE, 0); ctx.r3.u64 = STATUS_INVALID_HANDLE; return; }
-    uint64_t offset = offsetPtr ? Load64(offsetPtr) : f->position;
+    uint64_t offset = offsetPtr ? Load64(offsetPtr) : f->position.load();
+    if (offset == 0xFFFFFFFFFFFFFFFEull) offset = f->position.load();
+    uint32_t status = STATUS_SUCCESS;
     uint32_t total = 0;
     for (uint32_t i = 0; total < length; i++)
     {
         uint32_t page = uint32_t(Load64(segs + i * 8));
         uint32_t chunk = std::min<uint32_t>(0x1000, length - total);
-        OVERLAPPED ov{};
-        ov.Offset = DWORD(offset + total);
-        ov.OffsetHigh = DWORD((offset + total) >> 32);
         DWORD got = 0;
-        ReadFile(f->host, GuestPtr(page), chunk, &got, &ov);
+        if (!f->ReadAt(offset + total, GuestPtr(page), chunk, got))
+        {
+            if (GetLastError() != ERROR_HANDLE_EOF) status = kIoDeviceError;
+            break;
+        }
         total += got;
         if (got < chunk) break;
     }
-    f->position = offset + total;
-    SetIosb(iosb, STATUS_SUCCESS, total);
+    if (total || status == STATUS_SUCCESS) f->position = offset + total;
+    SetIosb(iosb, status, total);
     CompleteIo(ctx.r4.u32, ctx.r5.u32, "NtReadFileScatter");
-    ctx.r3.u64 = STATUS_SUCCESS;
+    ctx.r3.u64 = status;
 }
 
 // NtWriteFile(handle, event, apcRoutine, apcContext, IO_STATUS_BLOCK*, buffer, length, u64* offset)

@@ -92,6 +92,7 @@ namespace
     {
         ID3D12Resource* resource = nullptr;
         uint32_t cpuSrv = 0;
+        uint32_t guestBytes = 0;
         uint64_t contentId = 0;                          // TextureSnapshot::id this texture was decoded from (0 = live hash)
         uint64_t contentHash = 0;                        // live-memory fallback: sampled hash
         uint64_t lastFrame = 0;
@@ -181,9 +182,9 @@ namespace
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COPY_DEST;
     };
     std::unordered_map<uint32_t, ResolvedTexture> g_resolved;   // physical address -> texture
-    std::mutex g_reusedResolvedLock;
-    std::atomic<bool> g_reusedResolvedPending{ false };
-    std::vector<std::pair<uint32_t, uint32_t>> g_reusedResolved; // [physStart, physEnd) reused in PhysicalAllocator
+    std::mutex g_invalidPhysicalLock;
+    std::atomic<bool> g_invalidPhysicalPending{ false };
+    std::vector<std::pair<uint32_t, uint32_t>> g_invalidPhysical; // [physStart, physEnd) freed or reused by PhysicalAllocator
 
     ID3D12PipelineState* g_blitPso = nullptr;
 
@@ -592,6 +593,7 @@ namespace
         }
         else if (!reused) fr.release.push_back(c.resource);
         c.resource = tex;
+        GuestTextureFootprint(t, c.guestBytes);
         c.contentId = snapId;
         c.contentHash = hasSnap ? 0 : SampleHash(t);
         c.lastFrame = g_frameCounter;
@@ -1442,17 +1444,29 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
     g_prevVsRaw = g_prevPsRaw = 0;
     ++g_frameCounter;
 
-    // Evict any EDRAM resolve target whose physical backing address was reused by PhysicalAllocator,
-    // so a newly allocated regular texture at that address is never shadowed by a stale resolve.
-    if (g_reusedResolvedPending.load(std::memory_order_acquire))
+    // Detach invalid textures before recording draws. Keep resources alive
+    // through the frame fence, just like the age-based evictions below.
+    if (g_invalidPhysicalPending.load(std::memory_order_acquire))
     {
         std::vector<std::pair<uint32_t, uint32_t>> ranges;
         {
-            std::lock_guard<std::mutex> g(g_reusedResolvedLock);
-            ranges.swap(g_reusedResolved);
-            g_reusedResolvedPending.store(false, std::memory_order_release);
+            std::lock_guard<std::mutex> g(g_invalidPhysicalLock);
+            ranges.swap(g_invalidPhysical);
+            g_invalidPhysicalPending.store(false, std::memory_order_release);
         }
-        if (!ranges.empty() && !g_resolved.empty())
+        for (auto it = g_textures.begin(); it != g_textures.end();)
+        {
+            const uint32_t start = it->first.address & 0x1FFFFFFFu;
+            const uint64_t end = uint64_t(start) + std::max(1u, it->second.guestBytes);
+            bool hit = false;
+            for (auto [lo, hi] : ranges)
+                if (start < hi && end > lo) { hit = true; break; }
+            if (!hit) { ++it; continue; }
+            fr.release.push_back(it->second.resource);
+            g_cpuSrvFree.push_back(it->second.cpuSrv);
+            it = g_textures.erase(it);
+        }
+        if (!g_resolved.empty())
         {
             for (auto it = g_resolved.begin(); it != g_resolved.end();)
             {
@@ -1576,13 +1590,13 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
     return executed;
 }
 
-void DrawNotifyPhysicalReused(uint32_t physBase, uint32_t size)
+void DrawInvalidatePhysical(uint32_t physBase, uint32_t size)
 {
     if (!size) return;
     uint32_t lo = physBase & 0x1FFFFFFFu;
     uint64_t hi64 = uint64_t(lo) + size;
     uint32_t hi = hi64 > 0x20000000ull ? 0x20000000u : uint32_t(hi64);
-    std::lock_guard<std::mutex> g(g_reusedResolvedLock);
-    g_reusedResolved.emplace_back(lo, hi);
-    g_reusedResolvedPending.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> g(g_invalidPhysicalLock);
+    g_invalidPhysical.emplace_back(lo, hi);
+    g_invalidPhysicalPending.store(true, std::memory_order_release);
 }
