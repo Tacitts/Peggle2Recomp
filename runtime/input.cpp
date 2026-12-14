@@ -152,6 +152,8 @@ namespace
         OverlayFilterPad(p);   // the F1 overlay has the input (settings_overlay.cpp)
         if (std::abs(int(p.sThumbLX)) > 8000 || std::abs(int(p.sThumbLY)) > 8000 || (p.wButtons & 0x000F))
             MouseAimPadUsed();
+        else if (int direction = MouseMenuDirection(); direction && !OverlayOpen())
+            p.wButtons |= direction < 0 ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT;
 
         // The packet number changes whenever the state does (titles use it to skip work).
         static std::mutex lock;

@@ -24,6 +24,7 @@
 #include "runtime.h"
 #include "settings.h"
 #include "mouse_aim.h"
+#include "settings_overlay.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -59,6 +60,8 @@ namespace
     std::atomic<ULONGLONG> g_launcherTime{ 0 };
     // Set by the handlers that actually received the current pointer move.
     thread_local bool t_settingsMenu = false, t_howToPlay = false;
+    thread_local bool t_adventure = false, t_dialogOK = false;
+    std::atomic<int> g_menuDirection{ 0 };
     std::atomic<bool> g_menuTargets{ false };   // the last pointer move found buttons (a menu is up)
 
     float LoadF(uint32_t a) { uint32_t u = Load32(a); float f; memcpy(&f, &u, 4); return f; }
@@ -128,6 +131,11 @@ void MouseAimPointer(float gx, float gy)
     }
     g_mouseTime = GetTickCount64();
     g_moves++;
+}
+
+int MouseMenuDirection()
+{
+    return g_menuDirection.load();
 }
 
 void MouseAimWheel(int delta)
@@ -612,6 +620,18 @@ static bool ButtonBounds(uint32_t node, uint32_t r, Bounds& b)
     }
 
     float x = LoadF(r + 4), y = LoadF(r + 8), w = LoadF(r + 12), h = LoadF(r + 16);
+    // Adventure's Levels and Trials tiles slide horizontally with each world.
+    if (handlerVtable == kSpatialButtonVtable && y == 335.5f && h == 250 && (w == 215 || w == 220))
+    {
+        t_adventure = true;
+        // The full-size Trials rectangle overlaps Levels. Use the drawn
+        // bounds for both entry and retention, even as siblings change.
+        return DrawnBounds(r, b);
+    }
+    // The locked-world message has its own OK button. The game continues
+    // hit-testing the Adventure tiles and footer behind this dialog.
+    if (x == 507 && y == 558 && w == 306 && h == 156)
+        t_dialogOK = true;
     if (x == 25 && y == 635 && w == 265 && h == 85)
     {
         b = { 45, 266, 654, 707 };
@@ -731,6 +751,7 @@ static void CallWidget(PPCContext& ctx, uint8_t* base, PPCFunc* fn, uint32_t wid
 
 void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
 {
+    bool releaseDirection = g_menuDirection.exchange(0) != 0;
     if (!GetSettings().mouseAim) return;
     uint32_t widget = g_mainWidget.load();
     static uint64_t sentMove = 0, sentPresses = 0, sentReleases = 0;
@@ -738,6 +759,8 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     static int sentX = -1, sentY = -1;  // where the game last saw the pointer
     static bool wasAiming = false;
     static ULONGLONG lastProbeTime = 0, transitionUntil = 0;
+    static ULONGLONG nextStep = 0, adventureUntil = 0;
+    static uint64_t stepMove = 0;
     static uint64_t waitingPress = 0;
     static float waitingX = 0, waitingY = 0;
     uint64_t moves = g_moves.load(), presses = g_leftPresses.load(), releases = g_leftReleases.load();
@@ -766,7 +789,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     }
     else if (!MouseGameplayActive() || g_menuTargets.load())
     {
-        if (!t_howToPlay) g_wheelDelta.store(0, std::memory_order_relaxed);
+        if (!t_howToPlay && !t_adventure) g_wheelDelta.store(0, std::memory_order_relaxed);
         g_wheelMode.store(false, std::memory_order_relaxed);
     }
 
@@ -781,15 +804,60 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     {
         sentX = int(std::lround(px));
         sentY = int(std::lround(py));
-        t_settingsMenu = t_howToPlay = false;
+        // A stationary mouse must not reselect tiles sliding underneath it
+        // or take focus back from a keyboard/controller on every refresh.
+        if (t_adventure && !pressPending && !pointerClick &&
+            ((now < nextStep && moves == stepMove) || !MouseAimOwnsAim()))
+        {
+            sentX = 640;
+            sentY = 180;
+        }
+        t_settingsMenu = t_howToPlay = t_adventure = t_dialogOK = false;
         g_treeCount = 0;   // collected again by this move
         CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
         g_helpBackHovered = t_howToPlay && InBackButton(sentX, sentY);
         g_menuTargets = t_settingsMenu || t_howToPlay || TargetHovered() || AnyTargets();
         lastProbeTime = now;
     }
+
+    static int scroll = 0;
+    bool adventure = !aiming && widget && t_adventure && !t_settingsMenu && !t_howToPlay;
+    // The guest removes the spatial tree for about 450 ms when changing
+    // worlds, but keeps it live when changing between Levels and Trials.
+    // Remember the screen across that gap, including controller-driven slides.
+    if (adventure) adventureUntil = now + 900;
+    else if (aiming || !widget || g_menuTargets.load()) adventureUntil = nextStep = 0;
+    if (adventure && !t_dialogOK && !OverlayOpen() && MouseAimOwnsAim() &&
+        !pointerClick && !g_rightButton && !pressPending)
+    {
+        int delta = g_wheelDelta.exchange(0);
+        if ((delta > 0 && scroll < 0) || (delta < 0 && scroll > 0)) scroll = 0;
+        scroll = std::clamp(scroll + delta, -WHEEL_DELTA, WHEEL_DELTA);
+        // Accumulate partial notches, but queue at most one step during a slide.
+        if (!releaseDirection && now >= nextStep && std::abs(scroll) >= WHEEL_DELTA)
+        {
+            g_menuDirection = scroll > 0 ? -1 : 1;
+            scroll = 0;
+            nextStep = now + 650;
+            stepMove = moves;
+        }
+    }
+    else
+    {
+        scroll = 0;
+        if (adventure) g_wheelDelta.exchange(0);
+    }
     if (pressPending)
     {
+        // A click on a moving world belongs to neither the old selection
+        // nor the next world. Never replay it or fall through to generic A.
+        if (!adventure && now < adventureUntil)
+        {
+            sentPresses = presses;
+            waitingPress = 0;
+            Log("[mouse] click at %.0f,%.0f: ignored during world slide", px, py);
+            return;
+        }
         // During a menu slide there can be no live tree. Hold a quick follow-up
         // click at its original position until the new screen accepts input.
         if (transitionUntil && !g_menuTargets.load())
@@ -803,6 +871,14 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         waitingPress = 0;
         transitionUntil = 0;
         sentPresses = presses;
+        if (adventure && t_dialogOK)
+        {
+            // Send only A to the modal. Never dispatch a pointer press to
+            // the second live tree beneath it, including the Back button.
+            if (InBackButton(px, py) || (px >= 535 && px <= 745 && py >= 592 && py <= 665))
+                g_clickTap = true;
+            return;
+        }
         if (!aiming && widget && (t_settingsMenu || t_howToPlay))
         {
             pointerClick = true;
@@ -816,7 +892,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         // no controller behind it and the title asks to sign in.
         bool titlePlay = menu && TitlePlayHovered();
         pointerClick = menu && !titlePlay && TargetHovered();
-        bool swallow = menu && !titlePlay && !pointerClick && g_menuTargets.load();
+        bool swallow = menu && !titlePlay && !pointerClick && (adventure || g_menuTargets.load());
         Log("[mouse] click at %.0f,%.0f: %s", px, py,
             pointerClick ? "pointer press" : swallow ? "ignored (no button there)" : "A");
         if (pointerClick) CallWidget(ctx, base, sub_8226C348, widget, sentX, sentY, 1);
