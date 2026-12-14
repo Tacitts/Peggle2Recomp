@@ -26,7 +26,7 @@ code was statically recompiled to run as a native Windows program, with no emula
 ## Features
 
 - The full game: intro, menus, levels, saves, profile and achievements
-- Mouse aiming and menu navigation
+- Mouse aiming and menu navigation. In Adventure, scroll up to move left or down to move right.
 - Runs at a steady 30 fps like the console, or an optional 60 fps at normal game speed
 - Any resolution, up to 4x supersampling, FXAA and anisotropic filtering
 - Windowed, borderless fullscreen, 16:9 with bars or stretched

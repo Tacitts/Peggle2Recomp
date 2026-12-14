@@ -5,7 +5,8 @@
 
 void MouseAimPointer(float gameX, float gameY);   // pointer moved, in the game's 1280x720 frame
 void MouseAimButton(int button, bool down);       // 0 = left (fire / click menus), 1 = right (B)
-void MouseAimWheel(int delta);                    // scroll wheel delta (120 per notch): fine-aim nudge
+void MouseAimWheel(int delta);                    // scroll wheel delta (120 per notch)
+int MouseMenuDirection();                         // Adventure navigation: -1 left, +1 right
 void MouseAimPadUsed();                           // the controller/keyboard aimed: it takes over
 bool MouseAimOwnsAim();                           // the pointer drives the aim right now
 bool MouseAimFireDown();                          // left button held (or tapped) while aiming: A
