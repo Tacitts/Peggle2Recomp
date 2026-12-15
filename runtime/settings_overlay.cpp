@@ -238,38 +238,40 @@ namespace
         ImGui::TextDisabled("(takes effect the next time the game starts)");
     }
 
-    void ControlsTab(Settings& s)
+    void MouseControls(Settings& s)
     {
-        ImGui::SeparatorText("Keyboard");
-        Hint(g_captureRow >= 0 ? "Press a key for the highlighted control. Esc cancels, Delete clears it."
-                               : "Click a key to change it.");
-        if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
-        {
-            ImGui::TableSetupColumn("Control");
-            ImGui::TableSetupColumn("Key 1");
-            ImGui::TableSetupColumn("Key 2");
-            ImGui::TableHeadersRow();
-            for (int i = 0; i < kKeyControlCount; i++)
-            {
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(kKeyControls[i].name);
-                for (int k = 0; k < 2; k++)
-                {
-                    ImGui::TableNextColumn();
-                    bool capturing = g_captureRow == i && g_captureSlot == k;
-                    std::string label = (capturing ? std::string("...") : KeyName(s.keys[i][k])) + "##k" + std::to_string(i) + "_" + std::to_string(k);
-                    if (capturing) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.1f, 1));
-                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) { g_captureRow = i; g_captureSlot = k; }
-                    if (capturing) ImGui::PopStyleColor();
-                }
-            }
-            ImGui::EndTable();
-        }
-        if (ImGui::Button("Default keys")) { Settings d; memcpy(s.keys, d.keys, sizeof(d.keys)); }
+        ImGui::SeparatorText("Aiming and clicking");
+        ImGui::Checkbox("Aim and click with the mouse", &s.mouseAim);
+        Hint("Left click fires or clicks menus. Right click speeds up pegs in-game, or goes back in menus.");
+        Hint("Scroll wheel fine-aims during play and scrolls left/right in Adventure.");
+        ImGui::BeginDisabled(!s.mouseAim);
+        ImGui::Checkbox("Ball path passes through the pointer", &s.mouseAimTrajectory);
+        Hint("When off, the cannon points straight at the pointer instead.");
+        ImGui::EndDisabled();
+        ImGui::SeparatorText("Pointer");
+        ImGui::Checkbox("Hide the pointer during gameplay", &s.hideCursorInGameplay);
+        Hint("It stays visible in menus and while the game is paused.");
+        ImGui::Checkbox("Keep the pointer inside the game window", &s.confineCursor);
+        Hint("Released while the game is in the background (Alt+Tab) or minimized.");
+    }
 
-        ImGui::SeparatorText("Controller");
+    void ControllerControls(Settings& s)
+    {
+        ImGui::SeparatorText("Stick and vibration");
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        Combo("Stick deadzone", &s.deadzone, { { "None (game decides)", 0 }, { "5%", 5 }, { "10%", 10 }, { "15%", 15 }, { "20%", 20 }, { "25%", 25 }, { "30%", 30 } });
+        Hint("Increase if the cannon drifts when the stick is centered.");
+        ImGui::Checkbox("Invert aim X", &s.invertLX);
+        ImGui::SameLine(ImGui::GetFontSize() * 10);
+        ImGui::Checkbox("Invert aim Y", &s.invertLY);
+        ImGui::Checkbox("Vibration", &s.vibration);
+        ImGui::SameLine(ImGui::GetFontSize() * 10);
+        ImGui::BeginDisabled(!s.vibration);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
+        Combo("Strength", &s.vibrationStrength, { { "25%", 25 }, { "50%", 50 }, { "75%", 75 }, { "100%", 100 } });
+        ImGui::EndDisabled();
+
+        ImGui::SeparatorText("Button mapping");
         Hint("Choose which of your controller's buttons acts as each game button.");
         if (ImGui::BeginTable("pad", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
         {
@@ -299,38 +301,78 @@ namespace
             ImGui::EndTable();
         }
         if (ImGui::Button("Default buttons")) for (int i = 0; i < 16; i++) s.buttonMap[i] = uint16_t(1u << i);
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
-        Combo("Stick deadzone", &s.deadzone, { { "None (game decides)", 0 }, { "5%", 5 }, { "10%", 10 }, { "15%", 15 }, { "20%", 20 }, { "25%", 25 }, { "30%", 30 } });
-        ImGui::Checkbox("Invert aim X", &s.invertLX);
-        ImGui::SameLine(ImGui::GetFontSize() * 10);
-        ImGui::Checkbox("Invert aim Y", &s.invertLY);
-        ImGui::Checkbox("Vibration", &s.vibration);
-        ImGui::SameLine(ImGui::GetFontSize() * 10);
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
-        Combo("Strength", &s.vibrationStrength, { { "25%", 25 }, { "50%", 50 }, { "75%", 75 }, { "100%", 100 } });
     }
 
-    void MouseTab(Settings& s)
+    void KeyboardControls(Settings& s)
     {
-        ImGui::SeparatorText("Aiming and clicking");
-        ImGui::Checkbox("Aim and click with the mouse", &s.mouseAim);
-        Hint("Left click is A: it fires, and presses the button under the pointer in menus. Right click is B: back.");
-        ImGui::BeginDisabled(!s.mouseAim);
-        ImGui::Checkbox("Ball path passes through the pointer", &s.mouseAimTrajectory);
-        Hint("When off, the cannon points straight at the pointer instead.");
-        ImGui::EndDisabled();
-        ImGui::SeparatorText("Pointer");
-        ImGui::Checkbox("Hide the pointer during gameplay", &s.hideCursorInGameplay);
-        Hint("It stays visible in menus and while the game is paused.");
-        ImGui::Checkbox("Keep the pointer inside the game window", &s.confineCursor);
-        Hint("Released while the game is in the background (Alt+Tab) or minimized.");
+        Hint(g_captureRow >= 0 ? "Press a key for the highlighted control. Esc cancels, Delete clears it."
+                               : "Click a key to change it.");
+        if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+        {
+            ImGui::TableSetupColumn("Control");
+            ImGui::TableSetupColumn("Key 1");
+            ImGui::TableSetupColumn("Key 2");
+            ImGui::TableHeadersRow();
+            for (int i = 0; i < kKeyControlCount; i++)
+            {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(kKeyControls[i].name);
+                for (int k = 0; k < 2; k++)
+                {
+                    ImGui::TableNextColumn();
+                    bool capturing = g_captureRow == i && g_captureSlot == k;
+                    std::string label = (capturing ? std::string("...") : KeyName(s.keys[i][k])) + "##k" + std::to_string(i) + "_" + std::to_string(k);
+                    if (capturing) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.1f, 1));
+                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) { g_captureRow = i; g_captureSlot = k; }
+                    if (capturing) ImGui::PopStyleColor();
+                }
+            }
+            ImGui::EndTable();
+        }
+        if (ImGui::Button("Default keys")) { Settings d; memcpy(s.keys, d.keys, sizeof(d.keys)); }
+    }
+
+    void ControlsTab(Settings& s, float footerH)
+    {
+        if (ImGui::BeginTabBar("controls_tabs"))
+        {
+            if (ImGui::BeginTabItem("Mouse"))
+            {
+                g_captureRow = -1;
+                ImGui::BeginChild("c_mouse", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
+                MouseControls(s);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Controller"))
+            {
+                g_captureRow = -1;
+                ImGui::BeginChild("c_pad", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
+                ControllerControls(s);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Keyboard"))
+            {
+                ImGui::BeginChild("c_keys", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
+                KeyboardControls(s);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
     }
 
     void DisplayTab(Settings& s)
     {
+        ImGui::SeparatorText("Window and frame rate");
         ImGui::Checkbox("Fullscreen (F11)", &s.fullscreen);
         ImGui::Checkbox("Stretch to the window (no bars)", &s.stretch);
         ImGui::Checkbox("VSync", &s.vsync);
+        ImGui::Checkbox("60 fps (game speed unchanged)", &s.fps60);
+        RestartNote();
         ImGui::SeparatorText("Graphics");
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
         Combo("Render resolution", &s.renderScale, { { "Window size", 1 }, { "2x (supersampled)", 2 }, { "3x (supersampled)", 3 }, { "4x (supersampled)", 4 } });
@@ -341,10 +383,7 @@ namespace
 
     void GameplayTab(Settings& s)
     {
-        ImGui::Checkbox("60 fps (game speed unchanged)", &s.fps60);
-        RestartNote();
-        ImGui::Checkbox("Frame counter (F2)", &s.fpsCounter);
-        ImGui::Checkbox("Performance overlay (F3)", &s.perfOverlay);
+        ImGui::SeparatorText("General");
         ImGui::Checkbox("Skip the intro (start at the main menu)", &s.skipIntro);
         RestartNote();
         static const std::pair<const char*, const char*> langs[] = { { "System default", "auto" }, { "English", "en" }, { "French", "fr" },
@@ -363,7 +402,9 @@ namespace
         if (Combo("Edition", &trial, { { "Full game", 0 }, { "Trial", 1 } })) s.trial = trial != 0;
         RestartNote();
         Hint("Trial plays the game as its Xbox Live Arcade demo.");
-        ImGui::SeparatorText("Keys while playing");
+        ImGui::SeparatorText("HUD and shortcuts");
+        ImGui::Checkbox("Frame counter (F2)", &s.fpsCounter);
+        ImGui::Checkbox("Performance overlay (F3)", &s.perfOverlay);
         Hint("F1: settings.  F2: frame counter.  F3: performance overlay.  F11 or Alt+Enter: fullscreen.  F12: screenshot.");
     }
 
@@ -425,12 +466,14 @@ namespace
             }
         }
         ImGui::Checkbox("Pop-up when an achievement unlocks", &s.achievementPopups);
+        ImGui::BeginDisabled(!s.achievementPopups);
         ImGui::SameLine();
         ImGui::Checkbox("With its picture", &s.popupIcon);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 6);
         Combo("Volume", &s.popupVolume, { { "Silent", 0 }, { "25%", 25 }, { "50%", 50 }, { "80%", 80 }, { "100%", 100 } });
-        ImGui::Text("Sound: %s", s.popupSound.empty() ? "built-in chime" : s.popupSound.c_str());
+        std::string soundLabel = s.popupSound.empty() ? "built-in chime" : std::filesystem::path(s.popupSound).filename().string();
+        ImGui::Text("Sound: %s", soundLabel.c_str());
         ImGui::SameLine();
         ImGui::BeginDisabled(g_busy.load());
         if (ImGui::Button("Choose .wav..."))
@@ -454,6 +497,7 @@ namespace
         if (ImGui::Button("Test pop-up")) PreviewAchievementPopup();
         ImGui::SameLine();
         ImGui::TextDisabled("Shows a sample pop-up with the sound above. Nothing is unlocked.");
+        ImGui::EndDisabled();
     }
 
     void AboutTab(Settings& s)
@@ -461,7 +505,7 @@ namespace
         ImGui::TextUnformatted("Peggle 2 recompiled: a native PC port of the Xbox 360 game, made by static recompilation.");
         Hint("It needs your own copy of the Xbox Live Arcade game. Saves and settings stay on this PC.");
         ImGui::Text("Version %s", PortVersion());
-        ImGui::Spacing();
+        ImGui::SeparatorText("Updates");
         static const std::pair<const char*, const char*> modes[] = { { "Ask before updating", "ask" }, { "Update automatically", "auto" }, { "Off", "off" } };
         const char* cur = s.updateMode.c_str();
         for (auto& [name, code] : modes) if (s.updateMode == code) cur = name;
@@ -642,8 +686,8 @@ namespace
         float footerH = ImGui::GetFrameHeightWithSpacing() * 1.6f;
         if (ImGui::BeginTabBar("tabs"))
         {
-            if (ImGui::BeginTabItem("Controls")) { ImGui::BeginChild("c", ImVec2(0, -footerH), ImGuiChildFlags_Borders); ControlsTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
-            if (ImGui::BeginTabItem("Mouse")) { ImGui::BeginChild("m", ImVec2(0, -footerH), ImGuiChildFlags_Borders); MouseTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
+            if (ImGui::BeginTabItem("Controls")) { ControlsTab(set, footerH); ImGui::EndTabItem(); }
+            else g_captureRow = -1;
             if (ImGui::BeginTabItem("Display")) { ImGui::BeginChild("d", ImVec2(0, -footerH), ImGuiChildFlags_Borders); DisplayTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Gameplay")) { ImGui::BeginChild("g", ImVec2(0, -footerH), ImGuiChildFlags_Borders); GameplayTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Achievements")) { ImGui::BeginChild("a", ImVec2(0, -footerH), ImGuiChildFlags_Borders); AchievementsTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
