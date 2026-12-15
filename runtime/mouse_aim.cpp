@@ -611,7 +611,8 @@ static bool MainMenuButtonBounds(float x, float y, float w, float h, Bounds& b)
 
 static bool ButtonBounds(uint32_t node, uint32_t r, Bounds& b)
 {
-    uint32_t handlerVtable = Load32(Load32(node + 12));
+    uint32_t handler = SLoad32(node + 12);
+    uint32_t handlerVtable = handler ? SLoad32(handler) : 0;
     if (handlerVtable != kSpatialButtonVtable && handlerVtable != kSpatialRegionVtable) return false;
     if (IsTitlePlayRegion(r))
     {
@@ -671,7 +672,7 @@ PPC_FUNC(sub_8225C560)
     // The tree's two tests: a child of the hovered node (r27) or the hovered node itself (r26).
     uint32_t node = ctx.lr == 0x8225CA28 ? ctx.r27.u32 : ctx.lr == 0x8225CA68 ? ctx.r26.u32 : 0;
     Bounds b;
-    if (node && GetSettings().mouseAim && Load32(r) == kRectSpatialVtable &&
+    if (node && GetSettings().mouseAim && SLoad32(r) == kRectSpatialVtable && RegionOfNode(node) == r &&
         ButtonBounds(node, r, b))
     {
         ctx.r3.u64 = (x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) ? 1 : 0;
