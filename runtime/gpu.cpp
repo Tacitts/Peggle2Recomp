@@ -234,7 +234,7 @@ namespace
         // A movie may be unloaded and its addresses reused before the two-frame
         // clean-plane grace period expires, even when there are no regular textures.
         std::erase_if(g_binkCleanPlanes, [&](const auto& entry) {
-            return overlaps(entry.first, entry.second.snap->data.size());
+            return !entry.second.snap || overlaps(entry.first, entry.second.snap->data.size());
         });
         if (g_lastMovieFrame)
         {

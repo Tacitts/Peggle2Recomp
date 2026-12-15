@@ -1444,27 +1444,17 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
     g_prevVsRaw = g_prevPsRaw = 0;
     ++g_frameCounter;
 
-    // Detach invalid textures before recording draws. Keep resources alive
-    // through the frame fence, just like the age-based evictions below.
+    // Evict stale EDRAM resolve targets before recording draws so a newly allocated regular
+    // texture at that address is never shadowed. Regular textures are evicted after draws
+    // (only if unused by this frame) so an in-flight frame holding a 0-byte snapshot token
+    // never misses the cache and falls back to freed guest memory.
+    std::vector<std::pair<uint32_t, uint32_t>> invalidRanges;
     if (g_invalidPhysicalPending.load(std::memory_order_acquire))
     {
-        std::vector<std::pair<uint32_t, uint32_t>> ranges;
         {
             std::lock_guard<std::mutex> g(g_invalidPhysicalLock);
-            ranges.swap(g_invalidPhysical);
+            invalidRanges.swap(g_invalidPhysical);
             g_invalidPhysicalPending.store(false, std::memory_order_release);
-        }
-        for (auto it = g_textures.begin(); it != g_textures.end();)
-        {
-            const uint32_t start = it->first.address & 0x1FFFFFFFu;
-            const uint64_t end = uint64_t(start) + std::max(1u, it->second.guestBytes);
-            bool hit = false;
-            for (auto [lo, hi] : ranges)
-                if (start < hi && end > lo) { hit = true; break; }
-            if (!hit) { ++it; continue; }
-            fr.release.push_back(it->second.resource);
-            g_cpuSrvFree.push_back(it->second.cpuSrv);
-            it = g_textures.erase(it);
         }
         if (!g_resolved.empty())
         {
@@ -1472,7 +1462,7 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
             {
                 uint32_t dest = it->first;
                 bool hit = false;
-                for (auto [r0, r1] : ranges)
+                for (auto [r0, r1] : invalidRanges)
                     if (dest >= r0 && dest < r1) { hit = true; break; }
                 if (hit)
                 {
@@ -1571,6 +1561,26 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
             Transition(list, widest->res, widest->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Blit(list, fr, widest->res, std::min(1.0f, kGameWidth / widest->gameW), kGameHeight / kRtGameHeight, rtvHandle, area);
         }
+    }
+
+    if (!invalidRanges.empty())
+    {
+        const size_t before = g_textures.size();
+        for (auto it = g_textures.begin(); it != g_textures.end();)
+        {
+            if (it->second.lastFrame >= g_frameCounter) { ++it; continue; }
+            const uint32_t start = it->first.address & 0x1FFFFFFFu;
+            const uint64_t end = uint64_t(start) + std::max(1u, it->second.guestBytes);
+            bool hit = false;
+            for (auto [lo, hi] : invalidRanges)
+                if (start < hi && end > lo) { hit = true; break; }
+            if (!hit) { ++it; continue; }
+            fr.release.push_back(it->second.resource);
+            g_cpuSrvFree.push_back(it->second.cpuSrv);
+            it = g_textures.erase(it);
+        }
+        if (before != g_textures.size() && getenv("PEGGLE2_CACHE_STATS"))
+            Log("[draw] physical invalidation evicted %zu textures (%zu cached)", before - g_textures.size(), g_textures.size());
     }
 
     // Drop textures unused for ~10 s (the resource goes away when this slot comes back).

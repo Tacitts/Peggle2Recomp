@@ -155,7 +155,7 @@ IMPORT(NetDll_recvfrom)
     // observe the title's stop flag even when shutdown precedes closesocket.
     const uint32_t id = ctx.r4.u32;
     std::unique_lock<std::mutex> guard(g_lock);
-    g_closed.wait_for(guard, std::chrono::milliseconds(16), [id] { return !g_sockets.contains(id); });
+    g_closed.wait_for(guard, std::chrono::milliseconds(200), [id] { return !g_sockets.contains(id); });
     ctx.r3.u64 = kSocketError;
 }
 
