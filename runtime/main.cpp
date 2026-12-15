@@ -541,14 +541,15 @@ namespace
     std::atomic<uint64_t> g_spikePos{ 0 };
     std::atomic<bool> g_spikeMode{ false };
     std::mutex g_spikeReqLock;
-    std::vector<std::pair<int64_t, int64_t>> g_spikeReqs;
+    struct SpikeRequest { int64_t start, end; DWORD thread; };
+    std::vector<SpikeRequest> g_spikeReqs;
 }
 
 void ProfilerReportSpike(int64_t qpcStart, int64_t qpcEnd)
 {
     if (!g_spikeMode.load(std::memory_order_relaxed)) return;
     std::lock_guard<std::mutex> g(g_spikeReqLock);
-    if (g_spikeReqs.size() < 64) g_spikeReqs.push_back({ qpcStart, qpcEnd });
+    if (g_spikeReqs.size() < 64) g_spikeReqs.push_back({ qpcStart, qpcEnd, GetCurrentThreadId() });
 }
 
 static void SpikeProfilerThread()
@@ -664,15 +665,16 @@ static void SpikeProfilerThread()
         for (auto& g : got) g_spikeRing[g_spikePos++ % kSpikeRing] = { now.QuadPart, g.id, g.rip, g.stack };
 
         // Reports whose frame ended at least 5 ms ago.
-        std::vector<std::pair<int64_t, int64_t>> due;
+        std::vector<SpikeRequest> due;
         {
             std::lock_guard<std::mutex> g(g_spikeReqLock);
             for (size_t i = 0; i < g_spikeReqs.size();)
-                if (now.QuadPart - g_spikeReqs[i].second > f.QuadPart / 200) { due.push_back(g_spikeReqs[i]); g_spikeReqs.erase(g_spikeReqs.begin() + i); }
+                if (now.QuadPart - g_spikeReqs[i].end > f.QuadPart / 200) { due.push_back(g_spikeReqs[i]); g_spikeReqs.erase(g_spikeReqs.begin() + i); }
                 else i++;
         }
-        for (auto [a, b] : due)
+        for (auto [a, b, swapThread] : due)
         {
+            std::unordered_map<std::string, uint32_t> waits;
             std::unordered_map<DWORD, std::unordered_map<std::string, uint32_t>> byThread, inclusive;
             std::unordered_map<DWORD, uint32_t> total;
             uint64_t end = g_spikePos.load();
@@ -682,7 +684,25 @@ static void SpikeProfilerThread()
                 if (s.qpc < a || s.qpc > b) continue;
                 total[s.tid]++;
                 const std::string& n = symName(s.rip);
-                if (isWait(n)) continue;
+                if (isWait(n))
+                {
+                    // Count blocked swap-thread stacks separately from busy samples.
+                    if (s.tid == swapThread && s.stack && g_stackPos - (s.stack - 1) <= kStackRing)
+                    {
+                        const SpikeStack& st = g_stackRing[(s.stack - 1) % kStackRing];
+                        std::string path;
+                        for (uint32_t i = 0; i < st.n; ++i)
+                        {
+                            const auto& frame = symName(st.rip[i]);
+                            if (frame.find("Peggle2!") != 0) continue;
+                            if (!path.empty()) path += " <- ";
+                            path += frame.substr(8);
+                            if (frame.find("__imp__sub_") != std::string::npos) break;
+                        }
+                        if (!path.empty()) ++waits[path];
+                    }
+                    continue;
+                }
                 byThread[s.tid][n]++;
                 // Inclusive: every guest function on the stack, once per sample. (A stack slot
                 // overwritten since is skipped: the ring holds the last 131,072 stacks.)
@@ -701,6 +721,8 @@ static void SpikeProfilerThread()
                 }
             }
             Log("[spike] game frame took %.1f ms", double(b - a) * 1000.0 / f.QuadPart);
+            for (const auto& [path, count] : waits)
+                if (count >= 2) Log("[spike] swap thread waiting %u/%u samples: %s", count, total[swapThread], path.c_str());
             for (auto& [tid, funcs] : byThread)
             {
                 uint32_t busy = 0;

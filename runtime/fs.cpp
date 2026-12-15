@@ -74,19 +74,20 @@ struct FileObject : KernelObject
         // The title opens main.rsb on several handles. Share one view while
         // any remain open, matching file identity even if the path was replaced.
         static std::mutex lock;
-        static std::weak_ptr<const uint8_t> lastView;
+        static std::shared_ptr<const uint8_t> lastView;
         static BY_HANDLE_FILE_INFORMATION last{};
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(host, &info)) return;
         viewSize = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
         if (!viewSize) return;
         std::lock_guard<std::mutex> guard(lock);
-        if (info.dwVolumeSerialNumber == last.dwVolumeSerialNumber &&
+        if (lastView &&
+            info.dwVolumeSerialNumber == last.dwVolumeSerialNumber &&
             info.nFileIndexHigh == last.nFileIndexHigh && info.nFileIndexLow == last.nFileIndexLow &&
             info.nFileSizeHigh == last.nFileSizeHigh && info.nFileSizeLow == last.nFileSizeLow)
         {
-            view = lastView.lock();
-            if (view) return;
+            view = lastView;
+            return;
         }
         HANDLE mapping = CreateFileMappingW(host, nullptr, PAGE_READONLY, 0, 0, nullptr);
         if (!mapping) return;
@@ -130,11 +131,12 @@ struct FileObject : KernelObject
             {
                 for (;;)
                 {
+                    if (failed.load(std::memory_order_relaxed)) return;
                     size_t pos = next.fetch_add(chunk, std::memory_order_relaxed);
                     if (pos >= size) return;
                     if (!CopyPages(dst + pos, src + pos, std::min(chunk, size - pos)))
                     {
-                        failed = true;
+                        failed.store(true, std::memory_order_relaxed);
                         return;
                     }
                 }
@@ -366,6 +368,7 @@ static uint32_t OpenFile(uint32_t handleOut, uint32_t access, uint32_t oa, uint3
         if (readOnly && _wcsicmp(host.filename().c_str(), L"main.rsb") == 0)
         {
             obj->MapArchive();
+            Log("[fs] main.rsb: %s", obj->view ? "mapped" : "using ReadFile");
         }
     }
     else if (!exists)
@@ -394,7 +397,7 @@ IMPORT(NtOpenFile)
     ctx.r3.u64 = OpenFile(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, 1, "open");
 }
 
-// PEGGLE2_IO_LOG=1: one line per slow (>2 ms) write/flush and the first write to each file.
+// PEGGLE2_IO_LOG=1: one line per slow (>2 ms) operation and the first operation to each file.
 static void IoTiming(const char* op, const FileObject& f, uint32_t bytes, std::chrono::steady_clock::time_point t0)
 {
     static const bool on = getenv("PEGGLE2_IO_LOG") != nullptr;
@@ -404,7 +407,7 @@ static void IoTiming(const char* op, const FileObject& f, uint32_t bytes, std::c
     static std::unordered_map<std::string, uint32_t> seen;
     std::lock_guard<std::mutex> g(m);
     uint32_t& n = seen[f.guestPath + op];
-    if (ms > 2.0 || n++ == 0)
+    if (++n == 1 || ms > 2.0)
         Log("[io] %s %s %u bytes: %.2f ms (call #%u)", op, f.guestPath.c_str(), bytes, ms, n);
 }
 
@@ -437,8 +440,11 @@ IMPORT(NtReadFile)
         if (o != 0xFFFFFFFFFFFFFFFEull) offset = o; // FILE_USE_FILE_POINTER_POSITION
     }
     DWORD got = 0;
+    static const bool trace = getenv("PEGGLE2_IO_LOG") != nullptr;
+    const auto start = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     BOOL ok = f->ReadAt(offset, GuestPtr(buffer), length, got);
     DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    if (trace) IoTiming("read", *f, got, start);
     uint32_t status = STATUS_SUCCESS;
     if (!ok && error != ERROR_HANDLE_EOF)
     {
@@ -464,6 +470,8 @@ IMPORT(NtReadFileScatter)
     if (!f || f->host == INVALID_HANDLE_VALUE) { SetIosb(iosb, STATUS_INVALID_HANDLE, 0); ctx.r3.u64 = STATUS_INVALID_HANDLE; return; }
     uint64_t offset = offsetPtr ? Load64(offsetPtr) : f->position.load();
     if (offset == 0xFFFFFFFFFFFFFFFEull) offset = f->position.load();
+    static const bool trace = getenv("PEGGLE2_IO_LOG") != nullptr;
+    const auto start = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint32_t status = STATUS_SUCCESS;
     uint32_t total = 0;
     for (uint32_t i = 0; total < length; i++)
@@ -479,6 +487,7 @@ IMPORT(NtReadFileScatter)
         total += got;
         if (got < chunk) break;
     }
+    if (trace) IoTiming("scatter", *f, total, start);
     if (total || status == STATUS_SUCCESS) f->position = offset + total;
     SetIosb(iosb, status, total);
     CompleteIo(ctx.r4.u32, ctx.r5.u32, "NtReadFileScatter");

@@ -135,7 +135,7 @@ void MouseAimPointer(float gx, float gy)
 
 int MouseMenuDirection()
 {
-    return g_menuDirection.load();
+    return g_menuDirection.exchange(0);
 }
 
 void MouseAimWheel(int delta)
@@ -751,8 +751,7 @@ static void CallWidget(PPCContext& ctx, uint8_t* base, PPCFunc* fn, uint32_t wid
 
 void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
 {
-    bool releaseDirection = g_menuDirection.exchange(0) != 0;
-    if (!GetSettings().mouseAim) return;
+    if (!GetSettings().mouseAim) { g_menuDirection = 0; return; }
     uint32_t widget = g_mainWidget.load();
     static uint64_t sentMove = 0, sentPresses = 0, sentReleases = 0;
     static bool pointerClick = false;   // the click in progress went to the menu as a pointer press
@@ -826,7 +825,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     // worlds, but keeps it live when changing between Levels and Trials.
     // Remember the screen across that gap, including controller-driven slides.
     if (adventure) adventureUntil = now + 900;
-    else if (aiming || !widget || g_menuTargets.load()) adventureUntil = nextStep = 0;
+    else if (aiming || !widget || g_menuTargets.load()) { adventureUntil = nextStep = 0; g_menuDirection = 0; }
     if (adventure && !t_dialogOK && !OverlayOpen() && MouseAimOwnsAim() &&
         !pointerClick && !g_rightButton && !pressPending)
     {
@@ -834,7 +833,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         if ((delta > 0 && scroll < 0) || (delta < 0 && scroll > 0)) scroll = 0;
         scroll = std::clamp(scroll + delta, -WHEEL_DELTA, WHEEL_DELTA);
         // Accumulate partial notches, but queue at most one step during a slide.
-        if (!releaseDirection && now >= nextStep && std::abs(scroll) >= WHEEL_DELTA)
+        if (!g_menuDirection.load() && now >= nextStep && std::abs(scroll) >= WHEEL_DELTA)
         {
             g_menuDirection = scroll > 0 ? -1 : 1;
             scroll = 0;

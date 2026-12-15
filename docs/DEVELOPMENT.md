@@ -77,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench_load.ps1 -Backgr
 
 #### Loading and texture lifetime
 
-- `fs.cpp` shares a read-only view of `main.rsb` across concurrent opens of the
+- `fs.cpp` caches and shares a read-only view of `main.rsb` across opens of the
   same file. Normal and scatter reads clip to EOF and fall back to `ReadFile`
   if mapping fails or a mapped page cannot be read. Transfers below 2 MiB run
   on the caller. For larger mapped transfers the caller and up to three workers
@@ -88,8 +88,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench_load.ps1 -Backgr
   byte-aligned strings up to 15 bytes directly. Other inputs use the guest reader.
 - When physical memory is freed or reused, `memory.cpp` queues invalidations
   for the GPU and render threads. The GPU discards overlapping snapshots and
-  movie planes. The renderer evicts stale textures and resolve targets and
-  keeps resources alive until the frame fence completes.
+  movie planes. The renderer evicts stale resolve targets before draws and
+  evicts unused regular textures after recording draws (so in-flight frames
+  holding 0-byte snapshot tokens never fall back to freed guest memory),
+  keeping resources alive until the frame fence completes.
 
 See [optimization results and open checks](OPTIMIZATION_IDEAS.md) for
 benchmark history and remaining validation.
@@ -314,7 +316,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run.ps1 -Seconds 30
 | `xma.cpp` | XMA decoder emulation on FFmpeg (optional at build time) |
 | `xmsg.cpp` | `XMsg*` requests to system apps; the dashboard music player (0xFA) reports idle with the title in control of playback |
 | `xam.cpp` | Notification listeners (sign-in notification posted to system listeners), signed-in profile (`XamUserGetSigninInfo/State/XUID/Name`, privileges), profile settings read/write with persistence, license mask, `CompleteOverlapped()` for async XAM calls |
-| `net.cpp` | No Xbox Live / no address, but a stable MAC in `XNADDR` (RakNet's GUID) and in-memory datagram handles for offline RakNet. The receive worker waits up to 16 ms for close before checking its stop flag. Most `NetDll_` calls take a leading `caller` argument; `inet_addr`, `WSACreateEvent`, `WSACloseEvent` do not. |
+| `net.cpp` | No Xbox Live / no address, but a stable MAC in `XNADDR` (RakNet's GUID) and in-memory datagram handles for offline RakNet. The receive worker waits up to 200 ms for close before checking its stop flag. Most `NetDll_` calls take a leading `caller` argument; `inet_addr`, `WSACreateEvent`, `WSACloseEvent` do not. |
 | `content.cpp` | Storage device selector and device data (one hard drive), content packages (`XamContentCreateEx/Close/Delete`) as host directories mounted at their root name |
 | `input.cpp` | `XamInputGetState/SetState/GetCapabilities`: controller 1 = host XInput controller + keyboard (+ `PEGGLE2_AUTOPRESS`), 2-4 not connected |
 | `hooks.cpp` | `TRACE_FUNC(addr, label)` overrides any recompiled function to log arguments and result (XenonRecomp weak-alias mechanism). Also mirrors the game's own formatted messages (`0x82453B78`) into the log as `[game]` lines, traces `RakPeer::Startup`, watches the title's flips (frame pacing), the 60 fps mode, and native `memcpy` / `memmove`. |
@@ -355,8 +357,8 @@ Environment switches (set before starting `Peggle2.exe`):
 | `PEGGLE2_PROFILE=<start>,<seconds>` | Whole-run profile of every thread |
 | `PEGGLE2_LATE_LOG=1` | Log the first 80 game swaps and 80 presentation gaps over 40 ms, including startup |
 | `PEGGLE2_FLIP_LOG=1` | Log each of the title's flip requests (target vblank, lateness) |
-| `PEGGLE2_IO_LOG=1` | Log the first write and first flush for each path, plus any writes or flushes taking over 2 ms |
-| `PEGGLE2_CACHE_STATS=1` | Report the cumulative count of skipped DXT atlas hashes every 600 GPU frames |
+| `PEGGLE2_IO_LOG=1` | Log the first read, scatter read, write and flush for each path, plus any taking over 2 ms |
+| `PEGGLE2_CACHE_STATS=1` | Report cumulative skipped DXT atlas hashes every 600 GPU frames and texture evictions on physical invalidation |
 | `PEGGLE2_PRESENT=submit` | Present frames as soon as their draws arrive instead of on the title's flips |
 | `PEGGLE2_TEAR_WINDOW=<percent>` | The title's tear window (5 = console; default 100) |
 | `PEGGLE2_VBLANK=timer` | Guest vblank from a timer instead of the display |

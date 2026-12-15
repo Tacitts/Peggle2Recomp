@@ -29,6 +29,7 @@
 
 #include <wincodec.h>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 
@@ -988,7 +989,7 @@ void OverlayNotifyUpdate(const std::string& tag)
 
 void StartBackgroundUpdateCheck()
 {
-    if (GetSettings().updateMode != "off") std::thread([] { CheckForUpdatesBackground(); }).detach();
+    if (!getenv("PEGGLE2_TEST_HIDDEN") && GetSettings().updateMode != "off") std::thread([] { CheckForUpdatesBackground(); }).detach();
 }
 
 static bool CurrentUpdateToast(std::string& title, std::string& detail, bool startTimer)
@@ -1209,7 +1210,7 @@ bool RunBootSettings(const std::filesystem::path& gameDir)
     Log("[overlay] start screen");
     if (g_gameFound.load() && Achievements().empty())
         std::thread([gameDir] { LoadAchievements(gameDir, XboxLanguageId()); }).detach();
-    if (GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
+    if (!getenv("PEGGLE2_TEST_HIDDEN") && GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
     StartTitleCapture(false);        // first start after installing: the backdrop
     while (g_bootResult.load() == 0) Sleep(10);
     DragAcceptFiles(g_hwnd, FALSE);

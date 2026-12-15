@@ -60,7 +60,9 @@ transitions across worlds before adding more parallel work.
 ## Texture lifetime and dirty checks
 
 - [x] Invalidate physical ranges on both free and reuse. The GPU thread drops
-  snapshots, and the render thread removes overlapping textures from its cache.
+  snapshots, and the render thread evicts overlapping resolve targets before
+  draws and unused regular textures after recording draws (preventing in-flight
+  frames with 0-byte snapshot tokens from falling back to freed guest memory).
   The D3D12 resources remain alive until their frame fence completes.
 - [x] Audit DXT atlases. The GPU already checked content once per frame, and the
   renderer already used snapshot IDs. For static DXT atlases larger than 256 KiB,
@@ -83,10 +85,9 @@ multi-world stability remains open.
 
 ## Earlier hitch investigation
 
-Use `PEGGLE2_LATE_LOG=1` for frame numbers and `bench_load.ps1 -Spikes` in a
-separate run for call stacks. Sampling suspends threads. On `main`,
-`PEGGLE2_IO_LOG=1` covers writes and flushes. The read timings below came
-from a locally instrumented build.
+Use `PEGGLE2_LATE_LOG=1` for frame numbers, `PEGGLE2_IO_LOG=1` for slow
+reads/writes/flushes, and `bench_load.ps1 -Spikes` in a separate run for call
+stacks (including blocked swap-thread waits). Sampling suspends threads.
 
 With sampling enabled, a 35,815,424-byte archive read went from 25.82 to
 13.79 ms and a 16,097,280-byte read went from 13.07 to 3.99 ms in one run
@@ -121,24 +122,20 @@ up to five passes. A follow-up experiment could limit work between completed
 passes on the regular update path. Keep synchronous wait loops and callback
 ordering intact, and measure time to the playable board as well as frame gaps.
 
-## Parallel texture uploads (local experiment only)
+## Parallel texture uploads (dropped experiment)
 
-**Keep the existing upload path on `main`.** The experimental
-switch `PEGGLE2_PARALLEL_UPLOADS=1` is available only in the local build.
-It splits uploads of at least 512 KiB at
-`8245E8F0` into 128 KiB chunks. The caller and up to three pool workers finish
-the copy before the guest unlocks the texture. Only disjoint virtual heap to
-physical memory transfers qualify. Other callers and physical aliases retain
-the original memmove path. The stable archive reader uses its own chunk sizes
-and retains its storage error fallback.
+**Dropped.** An experimental `PEGGLE2_PARALLEL_UPLOADS=1` switch split
+uploads of at least 512 KiB at `8245E8F0` into 128 KiB chunks across the
+caller and up to three threadpool workers. Warm RAM-to-RAM copies are already
+memory-bandwidth-bound on a single core, and per-call threadpool work overhead
+offset the concurrency gain.
 
 Two instrumented runs with the same Adventure save each uploaded 167,393,536
 bytes in 182 eligible calls. Cumulative time in those calls fell from 82.1 ms
-to 59.6 ms. The copies span many frames. Across three control and four
-experimental runs on the optimized build, the slowest game swap during level
-entry ranged from 63.3 to 76.2 ms for the control and 63.4 to 70.1 ms with
-parallel uploads. This includes background activity. Leave the option off
-by default until there is a repeatable improvement in frame times.
+to 59.6 ms across many frames, but across three control and four experimental
+runs on the optimized build, the slowest game swap during level entry ranged
+from 63.3 to 76.2 ms for the control and 63.4 to 70.1 ms with parallel uploads
+(within noise). The experiment and `parallel_copy.h` were removed.
 
 ## Earlier build comparison
 
