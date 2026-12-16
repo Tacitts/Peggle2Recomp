@@ -30,6 +30,15 @@ const KeyControl kKeyControls[] = {
 const int kKeyControlCount = int(sizeof(kKeyControls) / sizeof(kKeyControls[0]));
 static_assert(sizeof(kKeyControls) / sizeof(kKeyControls[0]) == 24, "Settings::keys has 24 rows");
 
+const ShortcutDef kShortcuts[kShortcutCount] = {
+    { "shortcut_settings",     "Settings overlay",    VK_F1  },
+    { "shortcut_fps_counter",  "Frame counter",       VK_F2  },
+    { "shortcut_perf_overlay", "Performance overlay", VK_F3  },
+    { "shortcut_fullscreen",   "Fullscreen",          VK_F11 },
+    { "shortcut_screenshot",   "Screenshot",          VK_F12 },
+};
+static_assert(sizeof(Settings::shortcuts) / sizeof(Settings::shortcuts[0]) == kShortcutCount, "Settings::shortcuts size mismatch");
+
 Settings::Settings()
 {
     for (int i = 0; i < 16; i++) buttonMap[i] = uint16_t(1u << i);
@@ -43,6 +52,7 @@ Settings::Settings()
         { VK_SHIFT, 0 }, { VK_CONTROL, 0 },
     };
     memcpy(keys, def, sizeof(keys));
+    for (int i = 0; i < kShortcutCount; i++) shortcuts[i] = kShortcuts[i].defaultVk;
 }
 
 static Settings g_settings;
@@ -136,6 +146,11 @@ void LoadPortSettings()
             if (sscanf_s(v->c_str(), "%i , %i", &a, &b) >= 1) { s.keys[i][0] = std::clamp(a, 0, 255); s.keys[i][1] = std::clamp(b, 0, 255); }
         }
     }
+    for (int i = 0; i < kShortcutCount; i++)
+    {
+        std::string k = std::string("controls.") + kShortcuts[i].iniKey;
+        I(k.c_str(), s.shortcuts[i], 0, 255);
+    }
     I("controls.deadzone", s.deadzone, 0, 90);
     B("controls.invert_lx", s.invertLX);
     B("controls.invert_ly", s.invertLY);
@@ -183,6 +198,7 @@ bool SavePortSettings()
             o << "button_" << kButtonNames[i] << " = " << buf << "\n";
         }
     for (int i = 0; i < kKeyControlCount; i++) o << "key_" << kKeyControls[i].name << " = " << s.keys[i][0] << ", " << s.keys[i][1] << "\n";
+    for (int i = 0; i < kShortcutCount; i++) o << kShortcuts[i].iniKey << " = " << s.shortcuts[i] << "\n";
     o << "deadzone = " << s.deadzone << "\ninvert_lx = " << b(s.invertLX) << "\ninvert_ly = " << b(s.invertLY)
       << "\ninvert_rx = " << b(s.invertRX) << "\ninvert_ry = " << b(s.invertRY) << "\nvibration = " << b(s.vibration)
       << "\nvibration_strength = " << s.vibrationStrength << "\nmouse_aim = " << b(s.mouseAim)

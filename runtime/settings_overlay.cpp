@@ -92,6 +92,7 @@ namespace
     ImFont* g_titleFont = nullptr;
     float g_fontScale = 0;                 // window height / 720 the font atlas was built for
     int g_captureRow = -1, g_captureSlot = 0;   // keyboard binding waiting for a key
+    int g_captureShortcut = -1;            // shortcut binding waiting for a key
     std::atomic<bool> g_boot{ false };     // the start screen (before the game runs)
     std::atomic<bool> g_starting{ false }; // after Play on the start screen, until the first visible game frame
     std::atomic<int> g_bootResult{ 0 };    // 1 = Play, 2 = Quit
@@ -116,17 +117,28 @@ namespace
     std::string KeyName(int vk)
     {
         if (vk <= 0) return "-";
+        if (vk >= VK_F1 && vk <= VK_F24) return "F" + std::to_string(vk - VK_F1 + 1);
         switch (vk)
         {
         case VK_LEFT: return "Left"; case VK_RIGHT: return "Right"; case VK_UP: return "Up"; case VK_DOWN: return "Down";
         case VK_SHIFT: return "Shift"; case VK_CONTROL: return "Ctrl"; case VK_MENU: return "Alt";
         case VK_RETURN: return "Enter"; case VK_SPACE: return "Space"; case VK_ESCAPE: return "Esc";
         case VK_TAB: return "Tab"; case VK_BACK: return "Backspace";
+        case VK_INSERT: return "Insert"; case VK_DELETE: return "Delete";
+        case VK_HOME: return "Home"; case VK_END: return "End";
+        case VK_PRIOR: return "Page Up"; case VK_NEXT: return "Page Down";
+        case VK_SNAPSHOT: return "Print Screen"; case VK_PAUSE: return "Pause";
         }
         UINT sc = MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC);
         char buf[64] = "";
         if (sc && GetKeyNameTextA(LONG(sc << 16), buf, sizeof(buf)) > 0) return buf;
         return "Key " + std::to_string(vk);
+    }
+
+    std::string LabelWithShortcut(const char* text, int vk, const char* id)
+    {
+        if (vk > 0) return std::string(text) + " (" + KeyName(vk) + ")###" + id;
+        return std::string(text) + "###" + id;
     }
 
     void BuildFonts(float scale)
@@ -325,13 +337,68 @@ namespace
                     bool capturing = g_captureRow == i && g_captureSlot == k;
                     std::string label = (capturing ? std::string("...") : KeyName(s.keys[i][k])) + "##k" + std::to_string(i) + "_" + std::to_string(k);
                     if (capturing) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.1f, 1));
-                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) { g_captureRow = i; g_captureSlot = k; }
+                    if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) { g_captureRow = i; g_captureSlot = k; g_captureShortcut = -1; }
                     if (capturing) ImGui::PopStyleColor();
                 }
             }
             ImGui::EndTable();
         }
-        if (ImGui::Button("Default keys")) { Settings d; memcpy(s.keys, d.keys, sizeof(d.keys)); }
+        if (ImGui::Button("Default keys")) { g_captureRow = -1; Settings d; memcpy(s.keys, d.keys, sizeof(d.keys)); }
+    }
+
+    void ShortcutControls(Settings& s)
+    {
+        Hint(g_captureShortcut >= 0 ? "Press a key for the highlighted shortcut. Esc cancels, Delete disables it."
+                                    : "Click a key to rebind it, or click Disable to turn a shortcut off.");
+        if (ImGui::BeginTable("shortcuts", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
+        {
+            ImGui::TableSetupColumn("Shortcut", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+            ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn("##clear", ImGuiTableColumnFlags_WidthFixed, ImGui::GetFontSize() * 5.0f);
+            ImGui::TableHeadersRow();
+            for (int i = 0; i < kShortcutCount; i++)
+            {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(kShortcuts[i].label);
+                ImGui::TableNextColumn();
+                bool capturing = g_captureShortcut == i;
+                std::string keyText = capturing ? std::string("...")
+                                                : (s.shortcuts[i] > 0 ? KeyName(s.shortcuts[i]) : std::string("Disabled"));
+                std::string label = keyText + "##sc" + std::to_string(i);
+                if (capturing) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.45f, 0.1f, 1));
+                if (ImGui::Button(label.c_str(), ImVec2(-FLT_MIN, 0))) { g_captureShortcut = i; g_captureRow = -1; }
+                if (capturing) ImGui::PopStyleColor();
+                ImGui::TableNextColumn();
+                ImGui::BeginDisabled(s.shortcuts[i] == 0);
+                std::string clr = "Disable##sc_clr" + std::to_string(i);
+                if (ImGui::Button(clr.c_str(), ImVec2(-FLT_MIN, 0)))
+                {
+                    s.shortcuts[i] = 0;
+                    if (i == kShortcutSettings) s.skipLauncher = false;
+                    if (g_captureShortcut == i) g_captureShortcut = -1;
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndTable();
+        }
+        if (ImGui::Button("Default shortcuts"))
+        {
+            g_captureShortcut = -1;
+            for (int i = 0; i < kShortcutCount; i++) s.shortcuts[i] = kShortcuts[i].defaultVk;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Disable all"))
+        {
+            g_captureShortcut = -1;
+            for (int i = 0; i < kShortcutCount; i++) s.shortcuts[i] = 0;
+            s.skipLauncher = false;
+        }
+        Hint("Alt+Enter also toggles fullscreen, and Esc closes the in-game settings overlay.");
+        Hint("Hold Shift at launch (or pass --launcher) to open the start screen even when it is skipped.");
+        if (s.shortcuts[kShortcutSettings] == 0)
+            Hint("The start screen stays enabled while the Settings overlay shortcut is disabled.");
     }
 
     void ControlsTab(Settings& s, float footerH)
@@ -341,6 +408,7 @@ namespace
             if (ImGui::BeginTabItem("Mouse"))
             {
                 g_captureRow = -1;
+                g_captureShortcut = -1;
                 ImGui::BeginChild("c_mouse", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
                 MouseControls(s);
                 ImGui::EndChild();
@@ -349,6 +417,7 @@ namespace
             if (ImGui::BeginTabItem("Controller"))
             {
                 g_captureRow = -1;
+                g_captureShortcut = -1;
                 ImGui::BeginChild("c_pad", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
                 ControllerControls(s);
                 ImGui::EndChild();
@@ -356,8 +425,17 @@ namespace
             }
             if (ImGui::BeginTabItem("Keyboard"))
             {
+                g_captureShortcut = -1;
                 ImGui::BeginChild("c_keys", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
                 KeyboardControls(s);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Shortcuts"))
+            {
+                g_captureRow = -1;
+                ImGui::BeginChild("c_shortcuts", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
+                ShortcutControls(s);
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
@@ -368,7 +446,8 @@ namespace
     void DisplayTab(Settings& s)
     {
         ImGui::SeparatorText("Window and frame rate");
-        ImGui::Checkbox("Fullscreen (F11)", &s.fullscreen);
+        std::string fsLabel = LabelWithShortcut("Fullscreen", s.shortcuts[kShortcutFullscreen], "fullscreen");
+        ImGui::Checkbox(fsLabel.c_str(), &s.fullscreen);
         ImGui::Checkbox("Stretch to the window (no bars)", &s.stretch);
         ImGui::Checkbox("VSync", &s.vsync);
         ImGui::Checkbox("60 fps (game speed unchanged)", &s.fps60);
@@ -403,9 +482,25 @@ namespace
         RestartNote();
         Hint("Trial plays the game as its Xbox Live Arcade demo.");
         ImGui::SeparatorText("HUD and shortcuts");
-        ImGui::Checkbox("Frame counter (F2)", &s.fpsCounter);
-        ImGui::Checkbox("Performance overlay (F3)", &s.perfOverlay);
-        Hint("F1: settings.  F2: frame counter.  F3: performance overlay.  F11 or Alt+Enter: fullscreen.  F12: screenshot.");
+        std::string fpsLabel = LabelWithShortcut("Frame counter", s.shortcuts[kShortcutFpsCounter], "fps_counter");
+        std::string perfLabel = LabelWithShortcut("Performance overlay", s.shortcuts[kShortcutPerfOverlay], "perf_overlay");
+        ImGui::Checkbox(fpsLabel.c_str(), &s.fpsCounter);
+        ImGui::Checkbox(perfLabel.c_str(), &s.perfOverlay);
+        std::string summary;
+        auto addSummary = [&](int vk, const char* desc, const char* alt = nullptr) {
+            if (vk <= 0 && !alt) return;
+            if (!summary.empty()) summary += "  ";
+            if (vk > 0 && alt) summary += KeyName(vk) + " or " + alt + ": " + desc + ".";
+            else if (vk > 0) summary += KeyName(vk) + ": " + desc + ".";
+            else summary += std::string(alt) + ": " + desc + ".";
+        };
+        addSummary(s.shortcuts[kShortcutSettings], "settings");
+        addSummary(s.shortcuts[kShortcutFpsCounter], "frame counter");
+        addSummary(s.shortcuts[kShortcutPerfOverlay], "performance overlay");
+        addSummary(s.shortcuts[kShortcutFullscreen], "fullscreen", "Alt+Enter");
+        addSummary(s.shortcuts[kShortcutScreenshot], "screenshot");
+        Hint(summary.c_str());
+        Hint("Rebind or disable shortcuts under Controls > Shortcuts.");
     }
 
     void AchievementsTab(Settings& s)
@@ -687,7 +782,7 @@ namespace
         if (ImGui::BeginTabBar("tabs"))
         {
             if (ImGui::BeginTabItem("Controls")) { ControlsTab(set, footerH); ImGui::EndTabItem(); }
-            else g_captureRow = -1;
+            else { g_captureRow = -1; g_captureShortcut = -1; }
             if (ImGui::BeginTabItem("Display")) { ImGui::BeginChild("d", ImVec2(0, -footerH), ImGuiChildFlags_Borders); DisplayTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Gameplay")) { ImGui::BeginChild("g", ImVec2(0, -footerH), ImGuiChildFlags_Borders); GameplayTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
             if (ImGui::BeginTabItem("Achievements")) { ImGui::BeginChild("a", ImVec2(0, -footerH), ImGuiChildFlags_Borders); AchievementsTab(set); ImGui::EndChild(); ImGui::EndTabItem(); }
@@ -695,6 +790,8 @@ namespace
             ImGui::EndTabBar();
         }
         ImGui::Spacing();
+        bool noSettingsKey = set.shortcuts[kShortcutSettings] == 0;
+        if (noSettingsKey) set.skipLauncher = false;
         if (boot)
         {
             ImVec2 playSize(110.0f * s, 32.0f * s);
@@ -711,15 +808,29 @@ namespace
             if (ImGui::Button("Quit", quitSize)) g_bootResult = 2;
             ImGui::SameLine(0, 14.0f * s);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f * s);
-            ImGui::Checkbox("Don't show at startup (F1 in-game)", &set.skipLauncher);
+            std::string skipLabel = !noSettingsKey
+                ? ("Don't show at startup (" + KeyName(set.shortcuts[kShortcutSettings]) + " in-game)###skip_launcher")
+                : std::string("Don't show at startup###skip_launcher");
+            ImGui::BeginDisabled(noSettingsKey);
+            ImGui::Checkbox(skipLabel.c_str(), &set.skipLauncher);
+            ImGui::EndDisabled();
+            if (noSettingsKey && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Bind a Settings overlay shortcut first so you can still open settings.");
         }
         else
         {
             if (ImGui::Button("Back to game", ImVec2(126.0f * s, 32.0f * s))) OverlayToggle();
             ImGui::SameLine(0, 14.0f * s);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f * s);
+            ImGui::BeginDisabled(noSettingsKey);
             ImGui::Checkbox("Don't show launcher at startup", &set.skipLauncher);
-            const char* hint = "F1 or Esc saves";
+            ImGui::EndDisabled();
+            if (noSettingsKey && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip("Bind a Settings overlay shortcut first so you can still open settings.");
+            std::string hintStr = !noSettingsKey
+                ? (KeyName(set.shortcuts[kShortcutSettings]) + " or Esc saves")
+                : std::string("Esc saves");
+            const char* hint = hintStr.c_str();
             float hintW = ImGui::CalcTextSize(hint).x + 6.0f * s;
             float rightX = ImGui::GetContentRegionMax().x - hintW;
             if (rightX > ImGui::GetCursorPosX() + 12.0f * s)
@@ -1051,7 +1162,9 @@ static bool CurrentUpdateToast(std::string& title, std::string& detail, bool sta
         return false;
     }
     title = "Update available (" + g_availableUpdate + ")";
-    detail = "Open F1 > About to update and restart.";
+    int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+    detail = settingsVk > 0 ? ("Open " + KeyName(settingsVk) + " > About to update and restart.")
+                            : std::string("Open Settings > About to update and restart.");
     return true;
 }
 
@@ -1203,7 +1316,8 @@ bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int
     LoadArt();
     g_ready = true;
     RendererWake();
-    Log("[overlay] ready (F1)");
+    int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+    Log("[overlay] ready (%s)", settingsVk > 0 ? KeyName(settingsVk).c_str() : "disabled");
     return true;
 }
 
@@ -1215,6 +1329,7 @@ void OverlayToggle()
     if (!g_open.load())
     {
         g_captureRow = -1;
+        g_captureShortcut = -1;
         g_focusFirst = true;
         ClearHostKeys();
         g_open = true;
@@ -1225,6 +1340,7 @@ void OverlayToggle()
         g_open = false;
         g_dialogCv.notify_all();
         g_captureRow = -1;
+        g_captureShortcut = -1;
         SavePortSettings();
         g_closed = true;
         Log("[overlay] closed, settings saved");
@@ -1246,6 +1362,7 @@ bool RunBootSettings(const std::filesystem::path& gameDir)
     g_gameFound = !gameDir.empty();
     DragAcceptFiles(g_hwnd, TRUE);   // a package dropped onto the window installs it
     g_captureRow = -1;
+    g_captureShortcut = -1;
     g_bootResult = 0;
     g_focusFirst = true;
     g_boot = true;
@@ -1290,16 +1407,25 @@ bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         int vk = int(wp);
-        if (g_captureRow >= 0)   // binding a key
+        if (g_captureRow >= 0 || g_captureShortcut >= 0)   // binding a key or shortcut
         {
             if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
             if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
-            if (vk == VK_DELETE) GetSettings().keys[g_captureRow][g_captureSlot] = 0;
-            else if (vk != VK_ESCAPE) GetSettings().keys[g_captureRow][g_captureSlot] = vk;
+            if (vk == VK_LMENU || vk == VK_RMENU) vk = VK_MENU;
+            int& target = g_captureRow >= 0 ? GetSettings().keys[g_captureRow][g_captureSlot]
+                                            : GetSettings().shortcuts[g_captureShortcut];
+            if (vk == VK_DELETE)
+            {
+                target = 0;
+                if (g_captureShortcut == kShortcutSettings) GetSettings().skipLauncher = false;
+            }
+            else if (vk != VK_ESCAPE) target = vk;
             g_captureRow = -1;
+            g_captureShortcut = -1;
             return true;
         }
-        if ((vk == VK_F1 || vk == VK_ESCAPE) && !(lp & (1 << 30)) && !g_boot.load())
+        int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+        if (((settingsVk && vk == settingsVk) || vk == VK_ESCAPE) && !(lp & (1 << 30)) && !g_boot.load())
         {
             // Esc first closes an open dropdown (ImGui), then the overlay.
             if (vk == VK_ESCAPE && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) { ImGui_ImplWin32_WndProcHandler(hwnd, msg, WPARAM(wp), LPARAM(lp)); return true; }

@@ -39,6 +39,8 @@ struct Settings
     uint16_t buttonMap[16];
     // Keyboard bindings: virtual-key codes per guest control (kKeyControls order), 2 per control.
     int keys[24][2];
+    // Window/overlay shortcut keys: virtual-key codes per ShortcutAction (0 = disabled).
+    int shortcuts[5];
     int deadzone = 0;                  // percent of full stick travel ignored around centre
     bool invertLX = false, invertLY = false, invertRX = false, invertRY = false;
     bool vibration = true;
@@ -64,6 +66,19 @@ extern const char* const kButtonNames[16];
 struct KeyControl { const char* name; uint16_t button; int axis; int dir; };   // axis: 0 none, 1 LX, 2 LY, 3 RX, 4 RY, 5 LT, 6 RT
 extern const KeyControl kKeyControls[];
 extern const int kKeyControlCount;
+
+// Rebindable window/overlay shortcuts (0 = disabled).
+enum ShortcutAction
+{
+    kShortcutSettings = 0,     // F1
+    kShortcutFpsCounter,       // F2
+    kShortcutPerfOverlay,      // F3
+    kShortcutFullscreen,       // F11
+    kShortcutScreenshot,       // F12
+    kShortcutCount
+};
+struct ShortcutDef { const char* iniKey; const char* label; int defaultVk; };
+extern const ShortcutDef kShortcuts[kShortcutCount];
 
 Settings& GetSettings();
 std::filesystem::path SettingsPath();
