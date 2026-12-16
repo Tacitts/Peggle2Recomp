@@ -88,10 +88,11 @@ namespace
     bool g_ready = false;
     std::atomic<bool> g_open{ false }, g_closed{ false };
     std::atomic<bool> g_achOpen{ false };
+    std::atomic<bool> g_achJustOpened{ false };
     std::atomic<bool> g_eatPadRelease{ false };   // suppress held B/A right after closing an overlay
     constexpr uint32_t kXnSysUi = 0x00000009;     // XN_SYS_UI: 1 = system UI shown, 0 = hidden
-    bool g_achFocusFirst = false;
     int g_achFilter = 0;                          // 0 = All, 1 = Unlocked, 2 = Locked
+    bool g_achResetScroll = false;
     HWND g_hwnd = nullptr;
     ID3D12DescriptorHeap* g_srvHeap = nullptr;
     ImFont* g_titleFont = nullptr;
@@ -864,19 +865,30 @@ namespace
         ImVec2 size(std::min(vp->Size.x * 0.88f, 840.0f * s), std::min(vp->Size.y * 0.88f, 660.0f * s));
         ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
         ImGui::SetNextWindowSize(size, ImGuiCond_Always);
-        if (g_achFocusFirst) { ImGui::SetNextWindowFocus(); g_achFocusFirst = false; }
+        bool justOpened = g_achJustOpened.exchange(false, std::memory_order_acq_rel);
+        if (justOpened)
+        {
+            g_achFilter = 0;
+            g_achResetScroll = true;
+            if (GetCapture() == g_hwnd) ReleaseCapture();
+            ImGui::SetNextWindowFocus();
+        }
         ImGui::Begin("Achievements##ach_modal", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
 
         // Gamepad shortcuts: B closes, LB/RB cycles the filter.
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+        // Skip on the opening frame so a held button from the main menu cannot immediately dismiss it.
+        if (!justOpened)
         {
-            CloseAchievementsOverlay(true);
-            ImGui::End();
-            return;
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            {
+                CloseAchievementsOverlay(true);
+                ImGui::End();
+                return;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) { g_achFilter = (g_achFilter + 2) % 3; g_achResetScroll = true; }
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) { g_achFilter = (g_achFilter + 1) % 3; g_achResetScroll = true; }
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) g_achFilter = (g_achFilter + 2) % 3;
-        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) g_achFilter = (g_achFilter + 1) % 3;
 
         const auto& list = Achievements();
         uint32_t totalScore = 0, earnedScore = 0, unlockedCount = 0;
@@ -936,7 +948,7 @@ namespace
                     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.44f, 0.70f, 1.0f));
                     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.28f, 0.50f, 0.78f, 1.0f));
                 }
-                if (ImGui::Button(labels[f])) g_achFilter = f;
+                if (ImGui::Button(labels[f])) { g_achFilter = f; g_achResetScroll = true; }
                 if (active) ImGui::PopStyleColor(3);
             }
             ImGui::Spacing();
@@ -945,6 +957,7 @@ namespace
         // Scrollable card list.
         float footerH = ImGui::GetFrameHeightWithSpacing() * 1.65f;
         ImGui::BeginChild("ach_cards", ImVec2(0, -footerH), ImGuiChildFlags_None);
+        if (g_achResetScroll) { ImGui::SetScrollY(0.0f); g_achResetScroll = false; }
         {
             float scrollStep = 68.0f * s;
             float dt = ImGui::GetIO().DeltaTime;
@@ -999,6 +1012,7 @@ namespace
                 float cardGap = 8.0f * s;
                 float rightColW = 92.0f * s;
                 float availW = ImGui::GetContentRegionAvail().x;
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, cardGap));
 
                 for (size_t idx : shown)
                 {
@@ -1083,16 +1097,16 @@ namespace
                     // Advance layout cursor cleanly past the card.
                     ImGui::SetCursorScreenPos(p0);
                     ImGui::Dummy(ImVec2(availW, cardH));
-                    ImGui::Dummy(ImVec2(0, cardGap - ImGui::GetStyle().ItemSpacing.y > 0 ? cardGap - ImGui::GetStyle().ItemSpacing.y : 0));
                 }
+                ImGui::PopStyleVar();
             }
         }
         ImGui::EndChild();
 
         // Footer: Back button + control hints.
         ImGui::Spacing();
-        if (ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s))) CloseAchievementsOverlay();
-        if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+        if (!justOpened && ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s))) CloseAchievementsOverlay();
+        else if (justOpened) ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s));
         const char* hint = "Esc / B to close   |   LB / RB to filter";
         float hintW = ImGui::CalcTextSize(hint).x + 6.0f * s;
         float rightX = ImGui::GetContentRegionMax().x - hintW;
@@ -1590,9 +1604,10 @@ void OverlayOpenAchievements()
     if (!g_ready || g_boot.load()) return;
     if (g_open.load()) return;   // F1 settings already open
     if (g_achOpen.exchange(true)) return;
-    g_achFocusFirst = true;
-    g_achFilter = 0;
+    g_achJustOpened.store(true, std::memory_order_release);
     ClearHostKeys();
+    MouseAimButton(0, false);
+    MouseAimButton(1, false);
     PostNotification(kXnSysUi, 1);
     RendererWake();
     Log("[overlay] achievements menu opened");
@@ -1608,6 +1623,9 @@ void OverlayToggle()
         g_captureShortcut = -1;
         g_focusFirst = true;
         ClearHostKeys();
+        MouseAimButton(0, false);
+        MouseAimButton(1, false);
+        if (GetCapture() == g_hwnd) ReleaseCapture();
         g_open = true;
         Log("[overlay] opened");
     }
