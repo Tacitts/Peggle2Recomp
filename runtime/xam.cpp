@@ -2,6 +2,7 @@
 // licensing.
 #include "runtime.h"
 #include "settings.h"
+#include "settings_overlay.h"
 
 #include <deque>
 #include <fstream>
@@ -371,4 +372,12 @@ IMPORT(XNotifyGetNext)
         return;
     }
     ctx.r3.u64 = 0;
+}
+
+// u32 XamShowAchievementsUI(u32 userIndex, u32 titleId)
+IMPORT(XamShowAchievementsUI)
+{
+    Log("[xam] XamShowAchievementsUI(user=%u, title=0x%08X)", ctx.r3.u32, ctx.r4.u32);
+    OverlayOpenAchievements();
+    ctx.r3.u64 = X_ERROR_SUCCESS;
 }

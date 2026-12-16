@@ -87,6 +87,11 @@ namespace
 {
     bool g_ready = false;
     std::atomic<bool> g_open{ false }, g_closed{ false };
+    std::atomic<bool> g_achOpen{ false };
+    std::atomic<bool> g_eatPadRelease{ false };   // suppress held B/A right after closing an overlay
+    constexpr uint32_t kXnSysUi = 0x00000009;     // XN_SYS_UI: 1 = system UI shown, 0 = hidden
+    bool g_achFocusFirst = false;
+    int g_achFilter = 0;                          // 0 = All, 1 = Unlocked, 2 = Locked
     HWND g_hwnd = nullptr;
     ID3D12DescriptorHeap* g_srvHeap = nullptr;
     ImFont* g_titleFont = nullptr;
@@ -101,7 +106,7 @@ namespace
     float g_artW = 0, g_artH = 0;
     ID3D12Device* g_device = nullptr;
     ID3D12CommandQueue* g_queue = nullptr;
-    constexpr UINT kHeapSlots = 64;        // 0 font, 1 title art, 2.. achievement icons
+    constexpr UINT kHeapSlots = 128;       // 0 font, 1 title art, 2.. achievement icons
     std::vector<ID3D12Resource*> g_textures;   // kept alive while the process runs (art, icons)
     std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> g_icons;   // per achievement (ptr 0: none)
     bool g_iconsLoaded = false;
@@ -838,6 +843,269 @@ namespace
         ImGui::End();
         (void)width; (void)height;
     }
+
+    void CloseAchievementsOverlay(bool eatPad = false)
+    {
+        if (!g_achOpen.exchange(false)) return;
+        if (eatPad) g_eatPadRelease.store(true, std::memory_order_release);
+        ClearHostKeys();
+        PostNotification(kXnSysUi, 0);
+        Log("[overlay] achievements menu closed");
+    }
+
+    void DrawAchievementsOverlay(unsigned width, unsigned height)
+    {
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImVec2 end(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y);
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        bg->AddRectFilled(vp->Pos, end, IM_COL32(0, 0, 0, 155));
+
+        float s = g_fontScale;
+        ImVec2 size(std::min(vp->Size.x * 0.88f, 840.0f * s), std::min(vp->Size.y * 0.88f, 660.0f * s));
+        ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+        if (g_achFocusFirst) { ImGui::SetNextWindowFocus(); g_achFocusFirst = false; }
+        ImGui::Begin("Achievements##ach_modal", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
+
+        // Gamepad shortcuts: B closes, LB/RB cycles the filter.
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+        {
+            CloseAchievementsOverlay(true);
+            ImGui::End();
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) g_achFilter = (g_achFilter + 2) % 3;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) g_achFilter = (g_achFilter + 1) % 3;
+
+        const auto& list = Achievements();
+        uint32_t totalScore = 0, earnedScore = 0, unlockedCount = 0;
+        for (const auto& a : list)
+        {
+            totalScore += a.gamerscore;
+            if (a.unlockedAt) { unlockedCount++; earnedScore += a.gamerscore; }
+        }
+        uint32_t lockedCount = uint32_t(list.size()) - unlockedCount;
+
+        // Header: title on left, unlocked + gamerscore summary on right.
+        {
+            if (g_titleFont) ImGui::PushFont(g_titleFont);
+            ImGui::TextUnformatted("Achievements");
+            if (g_titleFont) ImGui::PopFont();
+
+            if (!list.empty())
+            {
+                char summary[96];
+                snprintf(summary, sizeof(summary), "%u / %zu Unlocked   |   %u / %u G",
+                         unlockedCount, list.size(), earnedScore, totalScore);
+                float sumW = ImGui::CalcTextSize(summary).x + 6.0f * s;
+                ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 12.0f * s, ImGui::GetContentRegionMax().x - sumW));
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f * s);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.80f, 0.35f, 1.0f));
+                ImGui::TextUnformatted(summary);
+                ImGui::PopStyleColor();
+            }
+            ImGui::Separator();
+            ImGui::Spacing();
+        }
+
+        // Progress bar + filter buttons.
+        if (!list.empty())
+        {
+            float frac = totalScore ? (float(earnedScore) / float(totalScore))
+                                    : (float(unlockedCount) / float(list.size()));
+            char progLabel[48];
+            snprintf(progLabel, sizeof(progLabel), "%.0f%% Complete", frac * 100.0f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImVec4(0.24f, 0.56f, 0.88f, 1.0f));
+            ImGui::ProgressBar(frac, ImVec2(-FLT_MIN, 22.0f * s), progLabel);
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+
+            char lblAll[32], lblUnl[32], lblLock[32];
+            snprintf(lblAll, sizeof(lblAll), "All (%zu)###flt_all", list.size());
+            snprintf(lblUnl, sizeof(lblUnl), "Unlocked (%u)###flt_unl", unlockedCount);
+            snprintf(lblLock, sizeof(lblLock), "Locked (%u)###flt_lock", lockedCount);
+            const char* labels[3] = { lblAll, lblUnl, lblLock };
+            for (int f = 0; f < 3; f++)
+            {
+                if (f > 0) ImGui::SameLine();
+                bool active = (g_achFilter == f);
+                if (active)
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.36f, 0.58f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.44f, 0.70f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.28f, 0.50f, 0.78f, 1.0f));
+                }
+                if (ImGui::Button(labels[f])) g_achFilter = f;
+                if (active) ImGui::PopStyleColor(3);
+            }
+            ImGui::Spacing();
+        }
+
+        // Scrollable card list.
+        float footerH = ImGui::GetFrameHeightWithSpacing() * 1.65f;
+        ImGui::BeginChild("ach_cards", ImVec2(0, -footerH), ImGuiChildFlags_None);
+        {
+            float scrollStep = 68.0f * s;
+            float dt = ImGui::GetIO().DeltaTime;
+            if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, true) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadDown, true))
+                ImGui::SetScrollY(std::min(ImGui::GetScrollMaxY(), ImGui::GetScrollY() + scrollStep));
+            if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, true) || ImGui::IsKeyPressed(ImGuiKey_GamepadDpadUp, true))
+                ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - scrollStep));
+            if (ImGui::IsKeyPressed(ImGuiKey_PageDown, true))
+                ImGui::SetScrollY(std::min(ImGui::GetScrollMaxY(), ImGui::GetScrollY() + scrollStep * 4.0f));
+            if (ImGui::IsKeyPressed(ImGuiKey_PageUp, true))
+                ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - scrollStep * 4.0f));
+            const ImGuiIO& io = ImGui::GetIO();
+            auto analog = [&](ImGuiKey k) { return io.KeysData[k - ImGuiKey_NamedKey_BEGIN].AnalogValue; };
+            float stickDown = analog(ImGuiKey_GamepadLStickDown) + analog(ImGuiKey_GamepadRStickDown);
+            float stickUp = analog(ImGuiKey_GamepadLStickUp) + analog(ImGuiKey_GamepadRStickUp);
+            if (stickDown > 0.25f)
+                ImGui::SetScrollY(std::min(ImGui::GetScrollMaxY(), ImGui::GetScrollY() + stickDown * 420.0f * s * dt));
+            if (stickUp > 0.25f)
+                ImGui::SetScrollY(std::max(0.0f, ImGui::GetScrollY() - stickUp * 420.0f * s * dt));
+        }
+        if (list.empty())
+        {
+            ImGui::Spacing();
+            ImGui::TextDisabled("No achievements found.");
+        }
+        else
+        {
+            if (!g_iconsLoaded) LoadIcons();
+
+            // Build filtered indices: unlocked first when viewing All.
+            std::vector<size_t> shown;
+            shown.reserve(list.size());
+            for (size_t i = 0; i < list.size(); i++)
+            {
+                bool unl = list[i].unlockedAt != 0;
+                if (g_achFilter == 1 && !unl) continue;
+                if (g_achFilter == 2 && unl) continue;
+                shown.push_back(i);
+            }
+
+            if (shown.empty())
+            {
+                ImGui::Spacing();
+                ImGui::TextDisabled("%s", g_achFilter == 1 ? "No achievements unlocked yet. Keep playing!"
+                                                           : "All achievements unlocked!");
+            }
+            else
+            {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                float iconSize = 54.0f * s;
+                float padX = 12.0f * s, padY = 10.0f * s;
+                float cardGap = 8.0f * s;
+                float rightColW = 92.0f * s;
+                float availW = ImGui::GetContentRegionAvail().x;
+
+                for (size_t idx : shown)
+                {
+                    const AchievementDef& a = list[idx];
+                    bool unl = a.unlockedAt != 0;
+                    bool hide = a.secret && !unl;
+
+                    const char* nameStr = hide ? "Secret Achievement" : a.name.c_str();
+                    const char* descStr = hide
+                        ? "Keep playing to unlock this secret achievement."
+                        : (unl || a.lockedDescription.empty() ? a.description.c_str() : a.lockedDescription.c_str());
+
+                    float textColW = std::max(80.0f * s, availW - padX * 2 - iconSize - 14.0f * s - rightColW - 12.0f * s);
+                    ImVec2 nameSz = ImGui::CalcTextSize(nameStr, nullptr, false, textColW);
+                    ImVec2 descSz = ImGui::CalcTextSize(descStr, nullptr, false, textColW);
+                    float textBlockH = nameSz.y + 4.0f * s + descSz.y;
+                    float cardH = std::max(iconSize, textBlockH) + padY * 2;
+
+                    ImVec2 p0 = ImGui::GetCursorScreenPos();
+                    ImVec2 p1(p0.x + availW, p0.y + cardH);
+
+                    // Card background and border.
+                    ImU32 bgCol = unl ? IM_COL32(34, 42, 54, 235) : IM_COL32(25, 27, 32, 200);
+                    ImU32 borderCol = unl ? IM_COL32(95, 175, 115, 150) : IM_COL32(255, 255, 255, 24);
+                    dl->AddRectFilled(p0, p1, bgCol, 7.0f * s);
+                    dl->AddRect(p0, p1, borderCol, 7.0f * s, 0, 1.0f);
+
+                    // Icon (or "?" badge for locked secret achievements / missing icon).
+                    ImVec2 i0(p0.x + padX, p0.y + (cardH - iconSize) * 0.5f);
+                    ImVec2 i1(i0.x + iconSize, i0.y + iconSize);
+                    bool hasIcon = !hide && idx < g_icons.size() && g_icons[idx].ptr != 0;
+                    if (hasIcon)
+                    {
+                        ImU32 tint = unl ? IM_COL32(255, 255, 255, 255) : IM_COL32(115, 115, 115, 220);
+                        dl->AddImageRounded(ImTextureID(g_icons[idx].ptr), i0, i1, ImVec2(0, 0), ImVec2(1, 1), tint, 6.0f * s);
+                    }
+                    else
+                    {
+                        dl->AddRectFilled(i0, i1, IM_COL32(40, 44, 52, 255), 6.0f * s);
+                        dl->AddRect(i0, i1, IM_COL32(255, 255, 255, 36), 6.0f * s);
+                        const char* q = hide ? "?" : "G";
+                        ImVec2 qSz = ImGui::CalcTextSize(q);
+                        dl->AddText(ImVec2(i0.x + (iconSize - qSz.x) * 0.5f, i0.y + (iconSize - qSz.y) * 0.5f),
+                                    IM_COL32(150, 158, 172, 255), q);
+                    }
+
+                    // Name and description.
+                    float textX = i1.x + 14.0f * s;
+                    float textY = p0.y + (cardH - textBlockH) * 0.5f;
+                    ImGui::SetCursorScreenPos(ImVec2(textX, textY));
+                    ImGui::PushTextWrapPos(textX + textColW);
+                    ImGui::PushStyleColor(ImGuiCol_Text, unl ? ImVec4(0.95f, 0.96f, 0.98f, 1.0f) : ImVec4(0.70f, 0.73f, 0.78f, 1.0f));
+                    ImGui::TextUnformatted(nameStr);
+                    ImGui::PopStyleColor();
+                    ImGui::SetCursorScreenPos(ImVec2(textX, textY + nameSz.y + 4.0f * s));
+                    ImGui::PushStyleColor(ImGuiCol_Text, unl ? ImVec4(0.75f, 0.78f, 0.84f, 1.0f) : ImVec4(0.52f, 0.55f, 0.60f, 1.0f));
+                    ImGui::TextUnformatted(descStr);
+                    ImGui::PopStyleColor();
+                    ImGui::PopTextWrapPos();
+
+                    // Right column: Gamerscore and unlock date / status.
+                    char gsBuf[24];
+                    snprintf(gsBuf, sizeof(gsBuf), "%u G", a.gamerscore);
+                    ImVec2 gsSz = ImGui::CalcTextSize(gsBuf);
+                    char dateBuf[32] = "Locked";
+                    if (unl)
+                    {
+                        time_t t = time_t(a.unlockedAt);
+                        tm lt{};
+                        localtime_s(&lt, &t);
+                        strftime(dateBuf, sizeof(dateBuf), "%Y-%m-%d", &lt);
+                    }
+                    ImVec2 dateSz = ImGui::CalcTextSize(dateBuf);
+                    float rightBlockH = gsSz.y + 4.0f * s + dateSz.y;
+                    float rightY = p0.y + (cardH - rightBlockH) * 0.5f;
+                    float rightEdge = p1.x - padX;
+                    dl->AddText(ImVec2(rightEdge - gsSz.x, rightY),
+                                unl ? IM_COL32(245, 206, 86, 255) : IM_COL32(135, 140, 150, 255), gsBuf);
+                    dl->AddText(ImVec2(rightEdge - dateSz.x, rightY + gsSz.y + 4.0f * s),
+                                unl ? IM_COL32(130, 215, 145, 255) : IM_COL32(120, 125, 135, 255), dateBuf);
+
+                    // Advance layout cursor cleanly past the card.
+                    ImGui::SetCursorScreenPos(p0);
+                    ImGui::Dummy(ImVec2(availW, cardH));
+                    ImGui::Dummy(ImVec2(0, cardGap - ImGui::GetStyle().ItemSpacing.y > 0 ? cardGap - ImGui::GetStyle().ItemSpacing.y : 0));
+                }
+            }
+        }
+        ImGui::EndChild();
+
+        // Footer: Back button + control hints.
+        ImGui::Spacing();
+        if (ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s))) CloseAchievementsOverlay();
+        if (ImGui::IsWindowAppearing()) ImGui::SetItemDefaultFocus();
+        const char* hint = "Esc / B to close   |   LB / RB to filter";
+        float hintW = ImGui::CalcTextSize(hint).x + 6.0f * s;
+        float rightX = ImGui::GetContentRegionMax().x - hintW;
+        if (rightX > ImGui::GetCursorPosX() + 12.0f * s)
+        {
+            ImGui::SameLine(rightX);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f * s);
+            ImGui::TextDisabled("%s", hint);
+        }
+
+        ImGui::End();
+        (void)width; (void)height;
+    }
 }
 
 // PNG (file or bytes) -> RGBA8 with Windows' own decoder (WIC).
@@ -1315,11 +1583,25 @@ bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int
     return true;
 }
 
-bool OverlayOpen() { return g_open.load(); }
+bool OverlayOpen() { return g_open.load() || g_achOpen.load(); }
+
+void OverlayOpenAchievements()
+{
+    if (!g_ready || g_boot.load()) return;
+    if (g_open.load()) return;   // F1 settings already open
+    if (g_achOpen.exchange(true)) return;
+    g_achFocusFirst = true;
+    g_achFilter = 0;
+    ClearHostKeys();
+    PostNotification(kXnSysUi, 1);
+    RendererWake();
+    Log("[overlay] achievements menu opened");
+}
 
 void OverlayToggle()
 {
     if (!g_ready || g_boot.load()) return;
+    if (g_achOpen.load()) CloseAchievementsOverlay();
     if (!g_open.load())
     {
         g_captureRow = -1;
@@ -1380,14 +1662,21 @@ bool RunBootSettings(const std::filesystem::path& gameDir)
 
 void OverlayFilterPad(XINPUT_GAMEPAD& p)
 {
-    if (!g_open.load()) return;
-    p = XINPUT_GAMEPAD{};
+    if (OverlayOpen()) { p = XINPUT_GAMEPAD{}; return; }
+    if (g_eatPadRelease.load(std::memory_order_acquire))
+    {
+        if (p.wButtons & (XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_A))
+            p.wButtons &= ~(XINPUT_GAMEPAD_B | XINPUT_GAMEPAD_A);
+        else
+            g_eatPadRelease.store(false, std::memory_order_release);
+    }
 }
 
 bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* out)
 {
-    if (!g_open.load()) return false;
+    if (!OverlayOpen()) return false;
     *out = 0;
+    bool achOnly = !g_open.load() && g_achOpen.load();
     if (msg == WM_DROPFILES)
     {
         HDROP drop = HDROP(wp);
@@ -1401,7 +1690,13 @@ bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t
     if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
     {
         int vk = int(wp);
-        if (g_captureRow >= 0 || g_captureShortcut >= 0)   // binding a key or shortcut
+        if (achOnly)
+        {
+            if (vk == VK_ESCAPE && !(lp & (1 << 30))) { CloseAchievementsOverlay(); return true; }
+            int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+            if (settingsVk && vk == settingsVk && !(lp & (1 << 30))) { OverlayToggle(); return true; }
+        }
+        else if (g_captureRow >= 0 || g_captureShortcut >= 0)   // binding a key or shortcut
         {
             if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
             if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
@@ -1418,13 +1713,16 @@ bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t
             g_captureShortcut = -1;
             return true;
         }
-        int settingsVk = GetSettings().shortcuts[kShortcutSettings];
-        if (((settingsVk && vk == settingsVk) || vk == VK_ESCAPE) && !(lp & (1 << 30)) && !g_boot.load())
+        else
         {
-            // Esc first closes an open dropdown (ImGui), then the overlay.
-            if (vk == VK_ESCAPE && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) { ImGui_ImplWin32_WndProcHandler(hwnd, msg, WPARAM(wp), LPARAM(lp)); return true; }
-            OverlayToggle();
-            return true;
+            int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+            if (((settingsVk && vk == settingsVk) || vk == VK_ESCAPE) && !(lp & (1 << 30)) && !g_boot.load())
+            {
+                // Esc first closes an open dropdown (ImGui), then the overlay.
+                if (vk == VK_ESCAPE && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) { ImGui_ImplWin32_WndProcHandler(hwnd, msg, WPARAM(wp), LPARAM(lp)); return true; }
+                OverlayToggle();
+                return true;
+            }
         }
     }
     LRESULT r = ImGui_ImplWin32_WndProcHandler(hwnd, msg, WPARAM(wp), LPARAM(lp));
@@ -1448,20 +1746,22 @@ bool OverlayWantsFrame(const HudInfo& hud)
     if (!g_ready) return false;
     PollBackground();
     std::string title, detail;
-    return g_open.load() || g_starting.load() || MouseHelpBackHovered() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
+    return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
 {
     if (!g_ready) return;
     bool settings = g_open.load();
-    bool starting = !settings && g_starting.load();
+    bool achMenu = !settings && g_achOpen.load();
+    bool interactive = settings || achMenu;
+    bool starting = !interactive && g_starting.load();
     std::string title, detail;
     uint32_t popupId = 0xFFFFFFFF;
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
-    bool helpBack = !settings && !starting && MouseHelpBackHovered();
-    if (!settings && !starting && !hud.fps && !hud.perf && !popup && !helpBack) return;
+    bool helpBack = !interactive && !starting && MouseHelpBackHovered();
+    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack) return;
     // The font follows the window's height (rebuilt once the GPU is done with the old one).
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
     if (std::fabs(scale - g_fontScale) > 0.05f)
@@ -1469,10 +1769,10 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
         WaitGpuIdle();
         BuildFonts(scale);
     }
-    // Only the settings take input; the HUD and the pop-up leave the pointer and the pad alone.
+    // Only interactive overlays take input; the HUD and the pop-up leave the pointer and the pad alone.
     ImGuiIO& io = ImGui::GetIO();
-    if (settings) io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse)) |
-                                   ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    if (interactive) io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse)) |
+                                      ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     else io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad)) |
                           ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse;
     ImGui_ImplDX12_NewFrame();
@@ -1494,6 +1794,7 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     if (hud.fps || hud.perf) DrawHud(hud);
     if (popup) DrawPopup(title, detail, popupId);
     if (settings) DrawUi(width, height);
+    else if (achMenu) DrawAchievementsOverlay(width, height);
     ImGui::Render();
     D3D12_CPU_DESCRIPTOR_HANDLE h{ SIZE_T(rtv) };
     list->OMSetRenderTargets(1, &h, FALSE, nullptr);
