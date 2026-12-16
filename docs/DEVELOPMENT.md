@@ -37,9 +37,6 @@ Test scripts (all run the built `build\runtime\Peggle2.exe` without the start sc
 |---|---|
 | `tools\soak.ps1 -Runs 10 -Seconds 60 -AutoPress 1` | Repeated runs; crash signatures summarised, logs in `build\soak\`. `-AutoPress A` plays a level. |
 | `tools\bench_load.ps1 -Runs 3` | Boot and walk into a level; totals how late game frames and shown frames were. |
-| `tools\bench_movie.ps1 -Runs 3` | Boot with no input through the intro; counts hitches on screen (DXGI frame statistics). |
-| `tools\lang_shot.ps1 -Lang fr` | Screenshot of a level in a given language (restores the settings afterwards). |
-| `tools\regen_variant.ps1 -Name X -Options a,b` | Regenerate the guest code with XenonRecomp register options (kept per variant in `ppc_X\`). |
 
 Run them with `powershell -NoProfile -ExecutionPolicy Bypass -File <script> ...`.
 
@@ -92,9 +89,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\bench_load.ps1 -Backgr
   evicts unused regular textures after recording draws (so in-flight frames
   holding 0-byte snapshot tokens never fall back to freed guest memory),
   keeping resources alive until the frame fence completes.
-
-See [optimization results and open checks](OPTIMIZATION_IDEAS.md) for
-benchmark history and remaining validation.
 
 #### CPU targets and profile-guided builds
 

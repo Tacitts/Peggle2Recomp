@@ -13,7 +13,6 @@
 <p align="center">
   <b><a href="https://github.com/Tacitts/Peggle2Recomp/releases">Releases</a></b> ·
   <a href="docs/DEVELOPMENT.md">Development</a> ·
-  <a href="docs/OPTIMIZATION_IDEAS.md">Optimization Ideas</a> ·
   <a href="https://github.com/Tacitts/Peggle2Recomp/issues">Issues</a> ·
   <a href="LICENSE">License</a>
 </p>
