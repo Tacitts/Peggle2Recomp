@@ -269,19 +269,13 @@ namespace
 
     void ControllerControls(Settings& s)
     {
-        ImGui::SeparatorText("Stick and vibration");
+        ImGui::SeparatorText("Stick");
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
         Combo("Stick deadzone", &s.deadzone, { { "None (game decides)", 0 }, { "5%", 5 }, { "10%", 10 }, { "15%", 15 }, { "20%", 20 }, { "25%", 25 }, { "30%", 30 } });
         Hint("Increase if the cannon drifts when the stick is centered.");
         ImGui::Checkbox("Invert aim X", &s.invertLX);
         ImGui::SameLine(ImGui::GetFontSize() * 10);
         ImGui::Checkbox("Invert aim Y", &s.invertLY);
-        ImGui::Checkbox("Vibration", &s.vibration);
-        ImGui::SameLine(ImGui::GetFontSize() * 10);
-        ImGui::BeginDisabled(!s.vibration);
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8);
-        Combo("Strength", &s.vibrationStrength, { { "25%", 25 }, { "50%", 50 }, { "75%", 75 }, { "100%", 100 } });
-        ImGui::EndDisabled();
 
         ImGui::SeparatorText("Button mapping");
         Hint("Choose which of your controller's buttons acts as each game button.");

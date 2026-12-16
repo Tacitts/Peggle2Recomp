@@ -30,7 +30,7 @@ code was statically recompiled to run as a native Windows program, with no emula
 - Runs at 60 fps at normal game speed by default (with an optional 30 fps console mode)
 - Any resolution, up to 4x supersampling, FXAA and anisotropic filtering
 - Windowed, borderless fullscreen, 16:9 with bars or stretched
-- Xbox controller (remappable, with vibration) and keyboard (rebindable)
+- Xbox controller (remappable) and keyboard (rebindable)
 - All six of the game's languages
 - Settings in the game window: a start screen (or F1 while playing) for options, installing the game, achievements and updates
 - Achievement pop-ups, with an optional custom sound
