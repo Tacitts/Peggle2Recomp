@@ -210,11 +210,9 @@ IMPORT(XamInputSetState)
     int slot = g_slot.load();
     if (vib && slot >= 0)
     {
-        const Settings& s = GetSettings();
-        int pct = s.vibration ? s.vibrationStrength : 0;
         XINPUT_VIBRATION v{};
-        v.wLeftMotorSpeed = WORD(uint32_t(Load16(vib + 0)) * uint32_t(pct) / 100);
-        v.wRightMotorSpeed = WORD(uint32_t(Load16(vib + 2)) * uint32_t(pct) / 100);
+        v.wLeftMotorSpeed = Load16(vib + 0);
+        v.wRightMotorSpeed = Load16(vib + 2);
         XInputSetState(DWORD(slot), &v);
     }
     ctx.r3.u64 = 0;

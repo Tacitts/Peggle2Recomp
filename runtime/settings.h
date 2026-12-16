@@ -43,8 +43,6 @@ struct Settings
     int shortcuts[5];
     int deadzone = 0;                  // percent of full stick travel ignored around centre
     bool invertLX = false, invertLY = false, invertRX = false, invertRY = false;
-    bool vibration = true;
-    int vibrationStrength = 100;       // percent
     bool mouseAim = true;              // aim at the mouse pointer, left click fires (mouse_aim.cpp)
     bool mouseAimTrajectory = true;    // true: the ball's path passes through the pointer; false: the barrel points at it
     bool hideCursorInGameplay = false; // hide the mouse pointer while a level is being played (shown in menus)

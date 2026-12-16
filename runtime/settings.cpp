@@ -156,8 +156,6 @@ void LoadPortSettings()
     B("controls.invert_ly", s.invertLY);
     B("controls.invert_rx", s.invertRX);
     B("controls.invert_ry", s.invertRY);
-    B("controls.vibration", s.vibration);
-    I("controls.vibration_strength", s.vibrationStrength, 0, 100);
     B("gameplay.skip_intro", s.skipIntro);
     B("launcher.skip", s.skipLauncher);
     B("controls.mouse_aim", s.mouseAim);
@@ -200,8 +198,7 @@ bool SavePortSettings()
     for (int i = 0; i < kKeyControlCount; i++) o << "key_" << kKeyControls[i].name << " = " << s.keys[i][0] << ", " << s.keys[i][1] << "\n";
     for (int i = 0; i < kShortcutCount; i++) o << kShortcuts[i].iniKey << " = " << s.shortcuts[i] << "\n";
     o << "deadzone = " << s.deadzone << "\ninvert_lx = " << b(s.invertLX) << "\ninvert_ly = " << b(s.invertLY)
-      << "\ninvert_rx = " << b(s.invertRX) << "\ninvert_ry = " << b(s.invertRY) << "\nvibration = " << b(s.vibration)
-      << "\nvibration_strength = " << s.vibrationStrength << "\nmouse_aim = " << b(s.mouseAim)
+      << "\ninvert_rx = " << b(s.invertRX) << "\ninvert_ry = " << b(s.invertRY) << "\nmouse_aim = " << b(s.mouseAim)
       << "\nmouse_aim_trajectory = " << b(s.mouseAimTrajectory) << "\nhide_cursor_in_gameplay = " << b(s.hideCursorInGameplay)
       << "\nconfine_cursor = " << b(s.confineCursor) << "\n\n";
     o << "[extras]\nachievement_popups = " << b(s.achievementPopups) << "\npopup_icon = " << b(s.popupIcon)
