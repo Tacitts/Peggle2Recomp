@@ -26,6 +26,7 @@ bool OverlayAsk(const std::string& title, const std::string& text);
 void OverlayNotifyUpdate(const std::string& tag);   // background check found a newer release
 void StartBackgroundUpdateCheck();                  // when the start screen is skipped (main.cpp)
 void OverlayToggle();                                                        // F1
+void OverlayOpenAchievements();                                              // XamShowAchievementsUI (in-game button)
 bool OverlayOpen();
 // Window messages while the overlay is open: true = handled (not for the game); result in *out.
 bool OverlayWndProc(HWND__* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* out);
