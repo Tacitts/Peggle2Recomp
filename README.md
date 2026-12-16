@@ -33,7 +33,7 @@ code was statically recompiled to run as a native Windows program, with no emula
 - Xbox controller (remappable) and keyboard (rebindable)
 - All six of the game's languages
 - Settings in the game window: a start screen (or F1 while playing) for options, installing the game, achievements and updates
-- Achievement pop-ups, with an optional custom sound
+- Custom in-game Achievements menu (from the main menu's Achievements button) and achievement pop-ups with an optional custom sound
 - Updates from the start screen, which keep your saves and settings
 
 ## Getting started
@@ -47,8 +47,7 @@ code was statically recompiled to run as a native Windows program, with no emula
 
 **Requirements:** Windows 10 or 11 (64-bit) and a DirectX 12 graphics card.
 
-**While playing:** F11 or Alt+Enter toggles fullscreen, F2 shows the frame counter and F3 shows
-the performance overlay.
+**While playing:** F1 opens settings, F11 or Alt+Enter toggles fullscreen, F2 shows the frame counter, F3 shows the performance overlay, and F12 takes a screenshot (all F-key shortcuts can be rebound or disabled under **Controls > Shortcuts**).
 
 ## Reporting problems
 
