@@ -352,7 +352,8 @@ static void MissingFunctionTrap(PPCContext& ctx, uint8_t* base)
 static std::filesystem::path FindGameDir(int argc, char** argv)
 {
     std::vector<std::filesystem::path> candidates;
-    if (argc > 1) candidates.emplace_back(argv[1]);
+    for (int i = 1; i < argc; i++)
+        if (argv[i][0] != '-') { candidates.emplace_back(argv[i]); break; }
     char exe[MAX_PATH];
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     auto dir = std::filesystem::path(exe).parent_path();
@@ -808,8 +809,11 @@ static int RunMain(int argc, char** argv)
     // (settings_overlay.cpp), which also installs the game from the player's package when it isn't
     // there yet. launcher.skip goes straight to an installed game (F1 opens the settings later);
     // automated runs (scripts, the title-art capture, PEGGLE2_NO_LAUNCHER) skip it too.
-    bool automated = (getenv("PEGGLE2_NO_LAUNCHER") || getenv("PEGGLE2_AUTOPRESS") || getenv("PEGGLE2_CAPTURE_TITLE")) && !getenv("PEGGLE2_LAUNCHER");
-    if (!automated && (g_gameDir.empty() || !GetSettings().skipLauncher || getenv("PEGGLE2_LAUNCHER")))
+    bool forceLauncher = getenv("PEGGLE2_LAUNCHER") != nullptr || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--launcher") == 0 || strcmp(argv[i], "--settings") == 0) forceLauncher = true;
+    bool automated = (getenv("PEGGLE2_NO_LAUNCHER") || getenv("PEGGLE2_AUTOPRESS") || getenv("PEGGLE2_CAPTURE_TITLE")) && !forceLauncher;
+    if (!automated && (g_gameDir.empty() || !GetSettings().skipLauncher || GetSettings().shortcuts[kShortcutSettings] == 0 || forceLauncher))
     {
         StartRenderer();
         if (!RunBootSettings(g_gameDir)) { Log("[boot] quit from the start screen"); LogFlush(); return 0; }
