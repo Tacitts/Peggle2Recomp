@@ -17,7 +17,7 @@
   <a href="LICENSE">License</a>
 </p>
 
-An unofficial native Windows port of the Xbox 360 (XBLA) version of Peggle 2. The game's
+A lightweight native Windows port of the Xbox 360 (XBLA) version of Peggle 2. The game's
 code was statically recompiled to run as a native Windows program, with no emulator.
 
 **You need your own copy of the game.** No game files are included.
@@ -25,6 +25,7 @@ code was statically recompiled to run as a native Windows program, with no emula
 ## Features
 
 - The full game: intro, menus, levels, saves, profile and achievements
+- Lightweight and self-contained: ~24 MB download, low CPU and VRAM usage (~150–200 MB VRAM), and no external runtimes or background services
 - Mouse aiming and menu navigation. In Adventure, scroll up to move left or down to move right.
 - Runs at a steady 30 fps like the console, or an optional 60 fps at normal game speed
 - Any resolution, up to 4x supersampling, FXAA and anisotropic filtering
