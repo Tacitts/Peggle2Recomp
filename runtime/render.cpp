@@ -700,23 +700,35 @@ namespace
         // Keyboard state for input.cpp, from the window's own messages so it follows focus.
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
-            // Window controls (not passed to the game): F11 or Alt+Enter toggles fullscreen.
-            if (wp == VK_F11 || (wp == VK_RETURN && (lp & (1 << 29))))
+        {
+            int vk = int(wp);
+            if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
+            if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
+            if (vk == VK_LMENU || vk == VK_RMENU) vk = VK_MENU;
+            const Settings& set = GetSettings();
+            // Window controls (not passed to the game): Fullscreen shortcut or Alt+Enter.
+            if ((set.shortcuts[kShortcutFullscreen] && vk == set.shortcuts[kShortcutFullscreen]) ||
+                (wp == VK_RETURN && (lp & (1 << 29))))
             {
                 if (!(lp & (1 << 30))) ToggleFullscreen(hwnd);   // ignore auto-repeat
                 return 0;
             }
-            if (wp == VK_F2 || wp == VK_F3)   // frame counter / performance overlay
+            if (set.shortcuts[kShortcutFpsCounter] && vk == set.shortcuts[kShortcutFpsCounter])
             {
-                if (!(lp & (1 << 30))) (wp == VK_F2 ? g_showFps : g_showPerf) = !(wp == VK_F2 ? g_showFps : g_showPerf).load();
+                if (!(lp & (1 << 30))) g_showFps = !g_showFps.load();
                 return 0;
             }
-            if (wp == VK_F1)   // settings overlay (settings_overlay.cpp)
+            if (set.shortcuts[kShortcutPerfOverlay] && vk == set.shortcuts[kShortcutPerfOverlay])
+            {
+                if (!(lp & (1 << 30))) g_showPerf = !g_showPerf.load();
+                return 0;
+            }
+            if (set.shortcuts[kShortcutSettings] && vk == set.shortcuts[kShortcutSettings])
             {
                 if (!(lp & (1 << 30))) OverlayToggle();
                 return 0;
             }
-            if (wp == VK_F12)   // screenshot (window control, not passed to the game)
+            if (set.shortcuts[kShortcutScreenshot] && vk == set.shortcuts[kShortcutScreenshot])
             {
                 if (!(lp & (1 << 30))) g_screenshotRequested = true;
                 return 0;
@@ -724,6 +736,7 @@ namespace
             SetHostKey(int(wp), true);
             if (msg == WM_SYSKEYDOWN && wp != VK_F4) return 0;   // keep Alt/F10 from opening the system menu
             break;
+        }
         case WM_KEYUP:
         case WM_SYSKEYUP:
             SetHostKey(int(wp), false);
