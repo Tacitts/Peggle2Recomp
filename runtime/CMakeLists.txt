@@ -67,6 +67,17 @@ target_compile_options(imgui PRIVATE $<$<CONFIG:Release>:/O2>)
 target_link_libraries(imgui PUBLIC d3dcompiler dxgi)
 target_link_libraries(Peggle2 PRIVATE imgui)
 
+# Optional: RecompLauncher Achievements SDK (third_party/RecompAchievements/sdk).
+# Stays idle when launched outside RecompLauncher; forwards native Xbox 360 unlocks when inside it.
+set(RL_ACH_SDK ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/RecompAchievements/sdk)
+if (EXISTS "${RL_ACH_SDK}/CMakeLists.txt")
+    add_subdirectory(${RL_ACH_SDK} rl_achievements)
+    target_compile_options(rl_achievements PRIVATE $<$<CONFIG:Release>:/O2>)
+    target_compile_definitions(Peggle2 PRIVATE PEGGLE2_HAVE_RL_ACHIEVEMENTS)
+    target_link_libraries(Peggle2 PRIVATE rl_achievements)
+    message(STATUS "RecompAchievements SDK enabled")
+endif()
+
 # Port version for the updater and the launcher: the nearest git tag (or the commit), "dev" without git.
 find_package(Git QUIET)
 set(PEGGLE2_VERSION "dev")
@@ -78,7 +89,7 @@ if (GIT_FOUND)
         set(PEGGLE2_VERSION "${PEGGLE2_GIT_VERSION}")
     endif()
 endif()
-set_source_files_properties(updater.cpp PROPERTIES COMPILE_DEFINITIONS "PEGGLE2_VERSION=\"${PEGGLE2_VERSION}\"")
+set_source_files_properties(updater.cpp achievements.cpp PROPERTIES COMPILE_DEFINITIONS "PEGGLE2_VERSION=\"${PEGGLE2_VERSION}\"")
 message(STATUS "Peggle 2 port version: ${PEGGLE2_VERSION}")
 option(PEGGLE2_DEV_TOOLS "Enable hardware write watchpoint (WatchGuestWrite)" OFF)
 if (PEGGLE2_DEV_TOOLS)

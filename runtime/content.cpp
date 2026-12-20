@@ -4,6 +4,7 @@
 // package is mounted at its root name ("save:" etc.) through MountContentRoot (fs.cpp).
 // Layouts follow Xenia's published structures (xam_content.cc / xam_ui.cc).
 #include "runtime.h"
+#include "achievements.h"
 
 namespace
 {
@@ -110,6 +111,7 @@ IMPORT(XamContentCreateEx)
     {
         std::filesystem::create_directories(dir, ec);
         MountContentRoot(root, dir);
+        if (c.contentType == 1 && disposition == 2) AchievementsSaveLoaded();
     }
     if (dispositionPtr) Store32(dispositionPtr, disposition);
     if (licensePtr) Store32(licensePtr, 0);
