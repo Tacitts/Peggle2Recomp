@@ -33,4 +33,6 @@ void PreviewAchievementPopup();
 // For the renderer: the pop-up to show now, if any (title line, detail line).
 // achievementId (optional): the achievement's id, for its icon (0xFFFFFFFF: none).
 bool CurrentAchievementPopup(std::string& title, std::string& detail, uint32_t* achievementId = nullptr);
+// Notify RecompLauncher's achievement bridge when an existing savegame is opened.
+void AchievementsSaveLoaded();
 uint32_t XboxLanguageId();   // kernel.cpp: the language the game is told
