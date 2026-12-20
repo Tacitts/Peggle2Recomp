@@ -19,6 +19,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -40,7 +42,20 @@ namespace
     std::atomic<bool> g_loaded{ false };
     uint32_t g_loadedLanguage = 0;
 #ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
-    std::atomic<bool> g_rlInit{ false };
+    // All rl_ach_* calls are serialized by g_rlLock and never nested with g_lock.
+    std::mutex g_rlLock;
+    std::atomic<bool> g_rlStarted{ false };
+    std::atomic<bool> g_rlReady{ false };
+    bool g_rlShutdown = false;
+
+    bool RecompAchievementsRequested()
+    {
+        if (getenv("PEGGLE2_CAPTURE_TITLE")) return false;
+        const char* s = getenv("RL_SESSION");
+        if (s && *s) return true;
+        const char* t = getenv("RL_ACH_TEST");
+        return t && *t && strcmp(t, "0") != 0;
+    }
 #endif
 
     uint16_t BE16(const uint8_t* p) { return uint16_t(p[0] << 8 | p[1]); }
@@ -199,29 +214,43 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
     for (auto& e : entries)
         if (e.ns == 2) images[uint32_t(e.id)].assign(e.data, e.data + e.len);
 
-    std::lock_guard<std::mutex> g(g_lock);
-    if (g_loaded.load(std::memory_order_relaxed) && g_loadedLanguage == languageId) return true;
-    g_defs = std::move(defs);
-    g_images = std::move(images);
-    LoadUnlocks();
-    g_loadedLanguage = languageId;
-    g_loaded.store(true, std::memory_order_release);
-#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
-    if (!g_rlInit.exchange(true, std::memory_order_acq_rel))
+    std::vector<AchievementDef> rlDefs;
     {
-        rl_ach_set_info("peggle2recomp", PEGGLE2_VERSION);
-        for (const auto& d : g_defs)
-            rl_ach_native_define(d.id, d.name.c_str(), d.description.c_str(), d.gamerscore);
-        if (rl_ach_init("x360", nullptr, nullptr))
-            Log("[achievements] RecompLauncher achievements channel connected");
-        for (const auto& d : g_defs)
-            if (d.unlockedAt) rl_ach_native_earlier(d.id);
+        std::lock_guard<std::mutex> g(g_lock);
+        if (g_loaded.load(std::memory_order_relaxed) && g_loadedLanguage == languageId) return true;
+        g_defs = std::move(defs);
+        g_images = std::move(images);
+        LoadUnlocks();
+        g_loadedLanguage = languageId;
+        g_loaded.store(true, std::memory_order_release);
+#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
+        if (RecompAchievementsRequested() && !g_rlStarted.exchange(true, std::memory_order_acq_rel))
+            rlDefs = g_defs;
+#endif
+        uint32_t unlocked = 0, total = 0, score = 0;
+        for (auto& d : g_defs) { total += d.gamerscore; if (d.unlockedAt) { unlocked++; score += d.gamerscore; } }
+        Log("[achievements] %zu achievements (%u G), %u unlocked (%u G); strings in language %u%s", g_defs.size(), total, unlocked,
+            score, languageId, haveLang ? "" : " (not in the game: English)");
+    }
+#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
+    // Initialize outside g_lock so WaitNamedPipeA inside rl_ach_init cannot stall the render thread.
+    if (!rlDefs.empty())
+    {
+        std::lock_guard<std::mutex> rl(g_rlLock);
+        if (!g_rlShutdown)
+        {
+            rl_ach_set_info("peggle2recomp", PEGGLE2_VERSION);
+            for (const auto& d : rlDefs)
+                rl_ach_native_define(d.id, d.name.c_str(), d.description.c_str(), d.gamerscore);
+            if (rl_ach_init("x360", nullptr, nullptr))
+                Log("[achievements] RecompLauncher achievements channel connected");
+            for (const auto& d : rlDefs)
+                if (d.unlockedAt) rl_ach_native_earlier(d.id);
+            g_rlReady.store(true, std::memory_order_release);
+            std::atexit(AchievementsShutdown);
+        }
     }
 #endif
-    uint32_t unlocked = 0, total = 0, score = 0;
-    for (auto& d : g_defs) { total += d.gamerscore; if (d.unlockedAt) { unlocked++; score += d.gamerscore; } }
-    Log("[achievements] %zu achievements (%u G), %u unlocked (%u G); strings in language %u%s", g_defs.size(), total, unlocked,
-        score, languageId, haveLang ? "" : " (not in the game: English)");
     return true;
 }
 
@@ -264,15 +293,26 @@ void AwardAchievement(uint32_t id)
         d->unlockedAt = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         SaveUnlocks();
         Log("[achievements] unlocked %u: %s (%u G)", id, d->name.c_str(), d->gamerscore);
-#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
-        rl_ach_native(id);
-        if (rl_ach_quiet_toasts()) return;
-#endif
-        if (!GetSettings().achievementPopups) return;
         p.title = "Achievement unlocked";
         p.detail = std::to_string(d->gamerscore) + "G - " + d->name;
         p.id = d->id;
-        g_popups.push_back(p);
+    }
+    bool quietToast = false;
+#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
+    if (g_rlReady.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::mutex> rl(g_rlLock);
+        if (g_rlReady.load(std::memory_order_relaxed))
+        {
+            rl_ach_native(id);
+            quietToast = rl_ach_quiet_toasts() != 0;
+        }
+    }
+#endif
+    if (quietToast || !GetSettings().achievementPopups) return;
+    {
+        std::lock_guard<std::mutex> g(g_lock);
+        g_popups.push_back(std::move(p));
         if (g_popups.size() == 1) g_popupStart = std::chrono::steady_clock::now();
     }
     PlayPopupSound();
@@ -294,9 +334,6 @@ void PreviewAchievementPopup()
 
 bool CurrentAchievementPopup(std::string& title, std::string& detail, uint32_t* achievementId)
 {
-#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
-    if (g_rlInit.load(std::memory_order_acquire)) rl_ach_frame();
-#endif
     bool next = false;
     {
         std::lock_guard<std::mutex> g(g_lock);
@@ -318,9 +355,30 @@ bool CurrentAchievementPopup(std::string& title, std::string& detail, uint32_t* 
     return !title.empty();
 }
 
+void AchievementsFrame()
+{
+#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
+    if (!g_rlReady.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> rl(g_rlLock);
+    if (g_rlReady.load(std::memory_order_relaxed)) rl_ach_frame();
+#endif
+}
+
 void AchievementsSaveLoaded()
 {
 #ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
-    if (g_rlInit.load(std::memory_order_acquire)) rl_ach_save_loaded();
+    if (!g_rlReady.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> rl(g_rlLock);
+    if (g_rlReady.load(std::memory_order_relaxed)) rl_ach_save_loaded();
+#endif
+}
+
+void AchievementsShutdown()
+{
+#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
+    std::lock_guard<std::mutex> rl(g_rlLock);
+    g_rlShutdown = true;
+    if (g_rlReady.exchange(false, std::memory_order_acq_rel))
+        rl_ach_shutdown();
 #endif
 }

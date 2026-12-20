@@ -686,6 +686,7 @@ namespace
             break;
         case WM_CLOSE:
             SaveWindowPlacement(hwnd);
+            AchievementsShutdown();
             Log("[render] window closed: exiting");
             TerminateProcess(GetCurrentProcess(), 0);
             break;
@@ -1135,6 +1136,7 @@ namespace
             hud.times = g_frameTimes;
             hud.count = kFrameTimes;
             hud.offset = g_frameTimeAt;
+            AchievementsFrame();
             if (OverlayWantsFrame(hud))
             {
                 if (b.Transition.StateBefore != D3D12_RESOURCE_STATE_RENDER_TARGET)
