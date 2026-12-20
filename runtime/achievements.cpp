@@ -209,7 +209,7 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
 #ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
     if (!g_rlInit.exchange(true, std::memory_order_acq_rel))
     {
-        rl_ach_set_info("peggle2-recomp", PEGGLE2_VERSION);
+        rl_ach_set_info("peggle2recomp", PEGGLE2_VERSION);
         for (const auto& d : g_defs)
             rl_ach_native_define(d.id, d.name.c_str(), d.description.c_str(), d.gamerscore);
         if (rl_ach_init("x360", nullptr, nullptr))

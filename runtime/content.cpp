@@ -111,7 +111,9 @@ IMPORT(XamContentCreateEx)
     {
         std::filesystem::create_directories(dir, ec);
         MountContentRoot(root, dir);
-        if (c.contentType == 1 && disposition == 2) AchievementsSaveLoaded();
+        // Only flag a save load on OPEN_EXISTING (mode 3); Peggle 2 uses OPEN_ALWAYS (mode 4)
+        // when saving at the end of a level right before awarding live achievements.
+        if (c.contentType == 1 && mode == 3 && disposition == 2) AchievementsSaveLoaded();
     }
     if (dispositionPtr) Store32(dispositionPtr, disposition);
     if (licensePtr) Store32(licensePtr, 0);
