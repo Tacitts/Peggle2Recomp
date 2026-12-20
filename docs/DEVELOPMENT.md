@@ -12,6 +12,7 @@ CMake, Ninja, Python 3.12, Git.
 git clone --recursive https://github.com/hedge-dev/XenonRecomp.git third_party/XenonRecomp
 git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
 git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements   # optional: RecompLauncher achievements bridge
 git -C third_party/XenonRecomp apply ../../patches/xenonrecomp-peggle2-opcodes.patch
 git -C third_party/XenosRecomp apply ../../patches/xenosrecomp-peggle2.patch
 ```

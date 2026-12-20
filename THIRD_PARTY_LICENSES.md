@@ -83,3 +83,11 @@ See https://zlib.net/zlib_license.html for license terms.
 
 `dxcompiler.dll` and `dxil.dll` are redistributed to compile translated HLSL shaders to DXIL at
 runtime. See https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENSE.TXT.
+
+---
+
+## Recomp Achievements SDK (Recomp Achievements License 1.0 / MIT)
+
+Optional native Xbox 360 achievement bridge for RecompLauncher (`third_party/RecompAchievements/sdk`),
+which bundles `rcheevos` (MIT License) and `cJSON` (MIT License).
+See https://github.com/elripalda/RecompAchievements/blob/main/LICENSE.
