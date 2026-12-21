@@ -1,6 +1,7 @@
 // Kernel (xboxkrnl.exe) and XAM imports: the first, minimal set.
 // Everything not implemented here gets a logging stub from tools/gen_imports.py.
 #include "runtime.h"
+#include "achievements.h"
 #include "settings.h"
 
 #include <chrono>
@@ -772,5 +773,6 @@ IMPORT(XamGetExecutionId) { if (ctx.r3.u32) Store32(ctx.r3.u32, 0); ctx.r3.u64 =
 IMPORT(XamLoaderTerminateTitle)
 {
     Log("[XamLoaderTerminateTitle] title asked to exit");
+    AchievementsShutdown();
     TerminateProcess(GetCurrentProcess(), 0);
 }
