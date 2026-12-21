@@ -24,6 +24,7 @@
 #include "runtime.h"
 #include "settings.h"
 #include "mouse_aim.h"
+#include "area_nav.h"
 #include "settings_overlay.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -752,7 +753,7 @@ static void CallWidget(PPCContext& ctx, uint8_t* base, PPCFunc* fn, uint32_t wid
 
 void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
 {
-    if (!GetSettings().mouseAim) { g_menuDirection = 0; return; }
+    if (!GetSettings().mouseAim) { g_menuDirection = 0; AreaNavUpdateHover(640.0f, 360.0f, false); return; }
     uint32_t widget = g_mainWidget.load();
     static uint64_t sentMove = 0, sentPresses = 0, sentReleases = 0;
     static bool pointerClick = false;   // the click in progress went to the menu as a pointer press
@@ -789,9 +790,13 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     }
     else if (!MouseGameplayActive() || g_menuTargets.load())
     {
-        if (!t_howToPlay && !t_adventure) g_wheelDelta.store(0, std::memory_order_relaxed);
+        if (!t_howToPlay && !t_adventure && !AreaNavActive()) g_wheelDelta.store(0, std::memory_order_relaxed);
         g_wheelMode.store(false, std::memory_order_relaxed);
     }
+
+    bool areaNav = !aiming && widget && AreaNavActive();
+    AreaNavUpdateHover(px, py, areaNav && MouseAimOwnsAim());
+    bool suppressAreaHover = areaNav && AreaNavSuppressHover(moves);
 
     // Recheck when the pointer is still so a newly opened or animated menu can
     // highlight the button underneath it. A pending click always refreshes hover first.
@@ -806,8 +811,13 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         sentY = int(std::lround(py));
         // A stationary mouse must not reselect tiles sliding underneath it
         // or take focus back from a keyboard/controller on every refresh.
-        if (t_adventure && !pressPending && !pointerClick &&
-            ((now < nextStep && moves == stepMove) || !MouseAimOwnsAim()))
+        if ((t_adventure || areaNav) && !pressPending && !pointerClick &&
+            ((now < nextStep && moves == stepMove) || suppressAreaHover || !MouseAimOwnsAim()))
+        {
+            sentX = 640;
+            sentY = 180;
+        }
+        else if (areaNav && AreaNavPointerOverUi(px, py))
         {
             sentX = 640;
             sentY = 180;
@@ -825,10 +835,17 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     // The guest removes the spatial tree for about 450 ms when changing
     // worlds, but keeps it live when changing between Levels and Trials.
     // Remember the screen across that gap, including controller-driven slides.
-    if (adventure) adventureUntil = now + 900;
+    if (adventure || areaNav) adventureUntil = now + 900;
     else if (aiming || !widget || g_menuTargets.load()) { adventureUntil = nextStep = 0; g_menuDirection = 0; }
-    if (adventure && !t_dialogOK && !OverlayOpen() && MouseAimOwnsAim() &&
+    if (areaNav && !t_dialogOK && !OverlayOpen() && MouseAimOwnsAim() &&
         !pointerClick && !g_rightButton && !pressPending)
+    {
+        int delta = g_wheelDelta.exchange(0);
+        AreaNavConsumeWheel(delta);
+        scroll = 0;
+    }
+    else if (adventure && !t_dialogOK && !OverlayOpen() && MouseAimOwnsAim() &&
+             !pointerClick && !g_rightButton && !pressPending)
     {
         int delta = g_wheelDelta.exchange(0);
         if ((delta > 0 && scroll < 0) || (delta < 0 && scroll > 0)) scroll = 0;
@@ -845,10 +862,19 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     else
     {
         scroll = 0;
-        if (adventure) g_wheelDelta.exchange(0);
+        if (adventure || areaNav) g_wheelDelta.exchange(0);
     }
     if (pressPending)
     {
+        // Quick-jump bar pills and < / > buttons work immediately (even mid-slide).
+        if (areaNav && !t_dialogOK && !OverlayOpen() && AreaNavTryClick(px, py))
+        {
+            sentPresses = presses;
+            waitingPress = 0;
+            transitionUntil = 0;
+            Log("[mouse] click at %.0f,%.0f: area quick-jump", px, py);
+            return;
+        }
         // A click on a moving world belongs to neither the old selection
         // nor the next world. Never replay it or fall through to generic A.
         if (!adventure && now < adventureUntil)

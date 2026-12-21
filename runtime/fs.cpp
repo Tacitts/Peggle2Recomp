@@ -5,6 +5,7 @@
 //   any other drive (cache:, update:, content drives, ...)     -> <exe dir>\userdata\<drive>
 // (No comment line may end in a backslash: it would continue onto the next line.)
 #include "runtime.h"
+#include "settings.h"
 
 #include <atomic>
 #include <chrono>
@@ -74,19 +75,19 @@ struct FileObject : KernelObject
         // The title opens main.rsb on several handles. Share one view while
         // any remain open, matching file identity even if the path was replaced.
         static std::mutex lock;
-        static std::shared_ptr<const uint8_t> lastView;
+        static std::weak_ptr<const uint8_t> lastView;
         static BY_HANDLE_FILE_INFORMATION last{};
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(host, &info)) return;
         viewSize = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
         if (!viewSize) return;
         std::lock_guard<std::mutex> guard(lock);
-        if (lastView &&
+        if (auto existing = lastView.lock(); existing &&
             info.dwVolumeSerialNumber == last.dwVolumeSerialNumber &&
             info.nFileIndexHigh == last.nFileIndexHigh && info.nFileIndexLow == last.nFileIndexLow &&
             info.nFileSizeHigh == last.nFileSizeHigh && info.nFileSizeLow == last.nFileSizeLow)
         {
-            view = lastView;
+            view = std::move(existing);
             return;
         }
         HANDLE mapping = CreateFileMappingW(host, nullptr, PAGE_READONLY, 0, 0, nullptr);
@@ -208,6 +209,61 @@ static bool LookupMount(const std::string& lowerRoot, fs::path* dir)
     return true;
 }
 
+namespace
+{
+    std::mutex g_dlcCacheLock;
+    bool g_dlcCacheValid = false;
+    bool g_dlcCacheInstalled = false;
+    fs::path g_dlcCacheHint;
+    std::atomic<int> g_dlcSessionState{ -1 };   // -1 = unlatched, 0 = vanilla, 1 = Magical Masters DLC
+    fs::path FindMagicalMastersModPath(const fs::path& hintDir)
+    {
+        std::error_code ec;
+        const fs::path base = !hintDir.empty() ? hintDir : (!g_gameDir.empty() ? g_gameDir : (PortDir() / "game"));
+        fs::path p = base / "mods" / "magical_masters" / "main.rsb";
+        if (fs::is_regular_file(p, ec)) return p;
+        return {};
+    }
+}
+
+void InvalidateMagicalMastersCache()
+{
+    std::lock_guard<std::mutex> g(g_dlcCacheLock);
+    g_dlcCacheValid = false;
+}
+
+bool MagicalMastersInstalled(const std::filesystem::path& hintDir)
+{
+    const fs::path effDir = !hintDir.empty() ? hintDir : (!g_gameDir.empty() ? g_gameDir : (PortDir() / "game"));
+    {
+        std::lock_guard<std::mutex> g(g_dlcCacheLock);
+        if (g_dlcCacheValid && g_dlcCacheHint == effDir)
+            return g_dlcCacheInstalled;
+    }
+    const bool found = !FindMagicalMastersModPath(effDir).empty();
+    std::lock_guard<std::mutex> g(g_dlcCacheLock);
+    g_dlcCacheHint = effDir;
+    g_dlcCacheInstalled = found;
+    g_dlcCacheValid = true;
+    return found;
+}
+
+bool MagicalMastersActive(const std::filesystem::path& hintDir)
+{
+    return GetSettings().magicalMastersDlc && MagicalMastersInstalled(hintDir);
+}
+
+bool MagicalMastersSessionActive()
+{
+    int state = g_dlcSessionState.load(std::memory_order_acquire);
+    if (state >= 0) return state != 0;
+    const bool active = GetSettings().magicalMastersDlc && MagicalMastersInstalled();
+    int expected = -1;
+    if (g_dlcSessionState.compare_exchange_strong(expected, active ? 1 : 0, std::memory_order_acq_rel))
+        return active;
+    return expected != 0;
+}
+
 // Translate a guest path to a host path. Returns empty on unknown device.
 static fs::path MapGuestPath(const std::string& guest, bool* readOnly)
 {
@@ -225,6 +281,17 @@ static fs::path MapGuestPath(const std::string& guest, bool* readOnly)
             *readOnly = true;
             std::string rest = p.substr(n);
             while (!rest.empty() && rest[0] == '\\') rest.erase(0, 1);
+            if (!rest.empty() && LowerStr(rest) == "main.rsb" && MagicalMastersSessionActive())
+            {
+                fs::path modRsb = FindMagicalMastersModPath({});
+                if (!modRsb.empty())
+                {
+                    static std::atomic<bool> logged{ false };
+                    if (!logged.exchange(true))
+                        Log("[fs] using Magical Masters DLC overlay: %s", modRsb.string().c_str());
+                    return modRsb;
+                }
+            }
             return rest.empty() ? g_gameDir : g_gameDir / rest;
         }
     }

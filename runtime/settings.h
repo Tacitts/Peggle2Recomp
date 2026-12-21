@@ -24,9 +24,11 @@ struct Settings
     int msaa = 1;                      // 1, 2 or 4
     bool fxaa = false;
     int anisotropy = 16;               // texture filtering: 1 (off) .. 16
+    bool hdTextures = true;            // use 1080p HD atlases from peggle2_hd.pack when installed
 
     // [gameplay]
     bool fps60 = true;                 // draw every logic update (60 fps); see hooks.cpp
+    bool magicalMastersDlc = true;     // load Magical Masters DLC overlay (mods/magical_masters/main.rsb) when installed
     bool skipIntro = false;            // boot straight to the main menu (skip_intro.cpp)
     bool fpsCounter = false;           // F2
     bool perfOverlay = false;          // F3

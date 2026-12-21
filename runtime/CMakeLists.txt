@@ -43,6 +43,7 @@ add_executable(Peggle2
     net.cpp
     input.cpp
     mouse_aim.cpp
+    area_nav.cpp
     settings_overlay.cpp
     skip_intro.cpp
     render.cpp
@@ -53,9 +54,28 @@ add_executable(Peggle2
     achievements.cpp
     install.cpp
     updater.cpp
+    hd_pack.cpp
+    ps4/fpkg.cpp
+    ps4/rsb.cpp
+    ps4/rton.cpp
+    ps4/ptx.cpp
+    ps4/hd_builder.cpp
+    ps4/dlc_convert.cpp
+    ps4/dlc_audio.cpp
+    ps4/dlc_builder.cpp
+    dlc/peggle2_dlc.cpp
+    dlc/peggle2_dlc_engine.cpp
+    dlc/peggle2_dlc_jimmy.cpp
+    dlc/peggle2_dlc_lobby.cpp
+    dlc/peggle2_dlc_master_select.cpp
+    dlc/peggle2_dlc_windy.cpp
+    dlc/peggle2_dlc_achievements.cpp
     generated/import_stubs.cpp
 )
-target_include_directories(Peggle2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
+target_include_directories(Peggle2 PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp/thirdparty/tomlplusplus/vendor)
 
 # Dear ImGui (MIT) for the F1 settings overlay (settings_overlay.cpp): third_party/imgui, v1.91.5.
 set(IMGUI ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui)

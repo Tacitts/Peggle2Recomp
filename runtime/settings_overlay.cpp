@@ -15,7 +15,9 @@
 #include "settings.h"
 #include "settings_overlay.h"
 #include "mouse_aim.h"
+#include "area_nav.h"
 #include "achievements.h"
+#include "hd_pack.h"
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -35,12 +37,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <functional>
 #include <string>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <shellapi.h>
 #include <commdlg.h>
@@ -51,6 +56,13 @@ void ClearHostKeys();   // input.cpp
 bool PickGamePackage(HWND owner, std::filesystem::path& file);              // install.cpp
 bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& error);   // install.cpp
 double InstallProgress();                                                  // install.cpp: 0..1 while installing
+bool PickPs4Package(HWND owner, std::filesystem::path& file);              // install.cpp
+bool IsPs4PkgFile(const std::filesystem::path& file);                      // install.cpp
+bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::filesystem::path& gameDir,
+                           int mode, std::string& summary, std::string& error);       // install.cpp
+double Ps4InstallProgress(std::string* outStatus = nullptr);               // install.cpp
+void CancelPs4Install();                                                   // install.cpp
+bool IsPs4InstallRunning();                                                // install.cpp
 void CheckForUpdates(bool interactive);                                    // updater.cpp
 void CheckForUpdatesBackground();                                          // updater.cpp
 const char* PortVersion();                                                 // updater.cpp
@@ -110,11 +122,15 @@ namespace
     constexpr UINT kHeapSlots = 128;       // 0 font, 1 title art, 2.. achievement icons
     std::vector<ID3D12Resource*> g_textures;   // kept alive while the process runs (art, icons)
     std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> g_icons;   // per achievement (ptr 0: none)
+    std::unordered_map<uint32_t, D3D12_GPU_DESCRIPTOR_HANDLE> g_iconCache;   // imageId -> cached SRV
+    UINT g_nextIconSlot = 2;
     bool g_iconsLoaded = false;
     std::filesystem::path g_startGameDir;       // the installed game (start screen)
     std::atomic<bool> g_gameFound{ false };
     std::atomic<bool> g_busy{ false };     // a dialog (install, file picker, update check) is open
     std::atomic<bool> g_installed{ false };    // set by the install worker: refresh on the render thread
+    std::atomic<bool> g_dlcAchDirty{ false };  // refresh DLC achievement list & icons on main UI thread
+    std::atomic<bool> g_dlcIconsReload{ false }; // reload DLC icon PNGs after a fresh PS4 DLC install
     HANDLE g_capture = nullptr;            // the hidden run that captures the title art
     ULONGLONG g_captureStart = 0;
     bool g_confirmReset = false;
@@ -261,7 +277,7 @@ namespace
         ImGui::SeparatorText("Aiming and clicking");
         ImGui::Checkbox("Aim and click with the mouse", &s.mouseAim);
         Hint("Left click fires or clicks menus. Right click speeds up pegs in-game, or goes back in menus.");
-        Hint("Scroll wheel fine-aims during play and scrolls left/right in Adventure.");
+        Hint("Scroll wheel fine-aims during play and jumps worlds in Adventure (also hold Left/Right, LB/RB, Q/E, 1-8, or the world bar).");
         ImGui::BeginDisabled(!s.mouseAim);
         ImGui::Checkbox("Ball path passes through the pointer", &s.mouseAimTrajectory);
         Hint("When off, the cannon points straight at the pointer instead.");
@@ -458,12 +474,18 @@ namespace
         ImGui::Checkbox("FXAA", &s.fxaa);
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
         Combo("Texture filtering", &s.anisotropy, { { "Bilinear", 1 }, { "2x anisotropic", 2 }, { "4x anisotropic", 4 }, { "8x anisotropic", 8 }, { "16x anisotropic", 16 } });
+        ImGui::Checkbox("1080p HD textures (PS4 pack)", &s.hdTextures);
+        if (!peggle2::hd::PackExists())
+            Hint("Drop your PS4 CUSA00743 fPKG onto the start screen or click 'PS4 DLC & HD...' to build it.");
     }
 
     void GameplayTab(Settings& s)
     {
         ImGui::SeparatorText("General");
         ImGui::Checkbox("Skip the intro (start at the main menu)", &s.skipIntro);
+        RestartNote();
+        if (ImGui::Checkbox("Enable Magical Masters DLC (when installed)", &s.magicalMastersDlc))
+            g_dlcAchDirty = true;
         RestartNote();
         static const std::pair<const char*, const char*> langs[] = { { "System default", "auto" }, { "English", "en" }, { "French", "fr" },
                                                                     { "German", "de" }, { "Spanish", "es" }, { "Italian", "it" }, { "Portuguese", "pt" } };
@@ -669,20 +691,32 @@ namespace
     {
         bool found = g_gameFound.load();
         double progress = InstallProgress();
+        std::string ps4Status;
+        double ps4Prog = Ps4InstallProgress(&ps4Status);
         if (progress >= 0)
         {
             char label[48];
             snprintf(label, sizeof(label), "Installing... %.0f%%", progress * 100);
             ImGui::ProgressBar(float(progress), ImVec2(-FLT_MIN, 0), label);
         }
+        else if (ps4Prog >= 0)
+        {
+            char label[160];
+            snprintf(label, sizeof(label), "%s (%.0f%%)", ps4Status.c_str(), ps4Prog * 100);
+            ImGui::ProgressBar(float(ps4Prog), ImVec2(-FLT_MIN, 0), label);
+        }
         else
         {
             const char* btnLabel = found ? "Reinstall from package..." : "Install from package...";
+            const char* hdLabel = (peggle2::hd::PackExists() || MagicalMastersInstalled(g_startGameDir))
+                ? "PS4 DLC & HD..." : "Install PS4 DLC & HD...";
             const char* scLabel = "Desktop shortcut";
             float padX = ImGui::GetStyle().FramePadding.x * 2.0f + 6.0f * g_fontScale;
             float btnW = ImGui::CalcTextSize(btnLabel).x + padX;
+            float hdW = found ? (ImGui::CalcTextSize(hdLabel).x + padX) : 0.0f;
             float scW = found ? (ImGui::CalcTextSize(scLabel).x + padX) : 0.0f;
-            float totalRight = btnW + (found ? scW + ImGui::GetStyle().ItemSpacing.x : 0.0f);
+            float sp = ImGui::GetStyle().ItemSpacing.x;
+            float totalRight = btnW + (found ? hdW + scW + sp * 2.0f : 0.0f);
             ImGui::AlignTextToFramePadding();
             ImGui::PushStyleColor(ImGuiCol_Text, found ? ImVec4(0.55f, 0.88f, 0.62f, 1.0f) : ImVec4(0.95f, 0.78f, 0.42f, 1.0f));
             ImGui::TextUnformatted(found ? "Ready to play." : "Game files needed: install from your Peggle 2 package.");
@@ -691,6 +725,64 @@ namespace
             ImGui::BeginDisabled(g_busy.load());
             if (found)
             {
+                if (ImGui::Button(hdLabel, ImVec2(hdW, 0)))
+                    ImGui::OpenPopup("ps4_install_mode");
+                if (ImGui::BeginPopup("ps4_install_mode"))
+                {
+                    const bool hasDlc = MagicalMastersInstalled(g_startGameDir);
+                    const bool hasHd  = peggle2::hd::PackExists();
+                    const bool dlcOn  = GetSettings().magicalMastersDlc;
+                    const bool hdOn   = GetSettings().hdTextures;
+
+                    auto statusLine = [](const char* label, bool installed, bool enabled) {
+                        ImGui::TextUnformatted(label);
+                        ImGui::SameLine();
+                        if (!installed)
+                            ImGui::TextColored(ImVec4(0.62f, 0.65f, 0.70f, 1.0f), "Not installed");
+                        else if (enabled)
+                            ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.0f), "Installed");
+                        else
+                            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f), "Installed (disabled in Settings)");
+                    };
+                    statusLine("Magical Masters DLC:", hasDlc, dlcOn);
+                    statusLine("1080p HD Textures:  ", hasHd, hdOn);
+                    ImGui::Separator();
+
+                    auto pickAndInstall = [](int mode) {
+                        RunAsync([mode] {
+                            std::filesystem::path file;
+                            if (PickPs4Package(g_hwnd, file))
+                            {
+                                std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
+                                std::string summary, error;
+                                if (InstallPs4ContentFrom(file, gameDir, mode, summary, error))
+                                {
+                                    g_dlcIconsReload = true;
+                                    g_dlcAchDirty = true;
+                                    OverlayMessage("PS4 content installed", summary);
+                                }
+                                else
+                                {
+                                    OverlayMessage("PS4 install failed", error);
+                                }
+                            }
+                        });
+                    };
+                    const char* bothLbl = (hasDlc && hasHd)
+                        ? "Reinstall Magical Masters DLC + 1080p HD"
+                        : "Install Magical Masters DLC + 1080p HD (Recommended)";
+                    const char* dlcLbl = hasDlc
+                        ? "Reinstall Magical Masters DLC only"
+                        : "Install Magical Masters DLC only (Windy, Jimmy, audio, achievements)";
+                    const char* hdItemLbl = hasHd
+                        ? "Reinstall 1080p HD textures only"
+                        : "Install 1080p HD textures only (works on vanilla)";
+                    if (ImGui::MenuItem(bothLbl)) pickAndInstall(0);
+                    if (ImGui::MenuItem(dlcLbl)) pickAndInstall(1);
+                    if (ImGui::MenuItem(hdItemLbl)) pickAndInstall(2);
+                    ImGui::EndPopup();
+                }
+                ImGui::SameLine();
                 if (ImGui::Button(scLabel, ImVec2(scW, 0))) RunAsync([] { CreateDesktopShortcut(); });
                 ImGui::SameLine();
             }
@@ -1242,19 +1334,161 @@ static void LoadArt()
     Log("[overlay] title art %ux%u", w, h);
 }
 
-// Achievement icons (from the game's XDBF), created the first time the tab is shown.
+// Batch-upload multiple RGBA8 icons in a single D3D12 submission + single fence wait,
+// caching each unique imageId into its own persistent SRV slot so toggling DLC never
+// overwrites live descriptors or leaks textures.
+struct PendingIconUpload
+{
+    uint32_t imageId = 0;
+    UINT slot = 0, w = 0, h = 0;
+    std::vector<uint8_t> px;
+};
+
+static void UploadIconsBatch(const std::vector<PendingIconUpload>& items)
+{
+    if (items.empty() || !g_device || !g_queue || !g_srvHeap) return;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    if (FAILED(g_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(g_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, nullptr, IID_PPV_ARGS(&list))) ||
+        FAILED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+    {
+        if (fence) fence->Release();
+        if (list) list->Release();
+        if (alloc) alloc->Release();
+        return;
+    }
+
+    D3D12_HEAP_PROPERTIES def{ D3D12_HEAP_TYPE_DEFAULT }, up{ D3D12_HEAP_TYPE_UPLOAD };
+    std::vector<ID3D12Resource*> uploads;
+    std::vector<std::tuple<uint32_t, UINT, ID3D12Resource*>> created;
+    uploads.reserve(items.size());
+    created.reserve(items.size());
+
+    for (const auto& it : items)
+    {
+        if (it.px.empty() || it.w == 0 || it.h == 0 || it.slot >= kHeapSlots) continue;
+        UINT pitch = (it.w * 4 + 255) & ~255u;
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = it.w; td.Height = it.h; td.DepthOrArraySize = 1; td.MipLevels = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = UINT64(pitch) * it.h; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        ID3D12Resource *tex = nullptr, *upload = nullptr;
+        if (FAILED(g_device->CreateCommittedResource(&def, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tex))) ||
+            FAILED(g_device->CreateCommittedResource(&up, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload))))
+        {
+            if (upload) upload->Release();
+            if (tex) tex->Release();
+            continue;
+        }
+        uint8_t* dst = nullptr;
+        if (FAILED(upload->Map(0, nullptr, (void**)&dst)))
+        {
+            upload->Release();
+            tex->Release();
+            continue;
+        }
+        for (UINT y = 0; y < it.h; y++) memcpy(dst + size_t(y) * pitch, it.px.data() + size_t(y) * it.w * 4, size_t(it.w) * 4);
+        upload->Unmap(0, nullptr);
+
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.pResource = tex; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        from.pResource = upload; from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, it.w, it.h, 1, pitch };
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = tex;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        list->ResourceBarrier(1, &b);
+
+        uploads.push_back(upload);
+        created.emplace_back(it.imageId, it.slot, tex);
+    }
+
+    if (!created.empty())
+    {
+        list->Close();
+        ID3D12CommandList* lists[] = { list };
+        g_queue->ExecuteCommandLists(1, lists);
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_queue->Signal(fence, 1);
+        fence->SetEventOnCompletion(1, ev);
+        WaitForSingleObject(ev, 5000);
+        CloseHandle(ev);
+
+        UINT inc = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuBase = g_srvHeap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = g_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        for (const auto& [imageId, slot, tex] : created)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu{ cpuBase.ptr + SIZE_T(inc) * slot };
+            D3D12_GPU_DESCRIPTOR_HANDLE gpu{ gpuBase.ptr + UINT64(inc) * slot };
+            g_device->CreateShaderResourceView(tex, nullptr, cpu);
+            g_textures.push_back(tex);
+            g_iconCache[imageId] = gpu;
+        }
+    }
+    for (ID3D12Resource* u : uploads) u->Release();
+    fence->Release();
+    list->Release();
+    alloc->Release();
+}
+
+static D3D12_GPU_DESCRIPTOR_HANDLE EnsureIcon(uint32_t imageId)
+{
+    if (auto it = g_iconCache.find(imageId); it != g_iconCache.end()) return it->second;
+    if (g_nextIconSlot >= kHeapSlots) return {};
+    if (auto png = AchievementImage(imageId); !png.empty())
+    {
+        PendingIconUpload p;
+        p.imageId = imageId;
+        if (DecodePng(nullptr, &png, p.px, p.w, p.h))
+        {
+            p.slot = g_nextIconSlot++;
+            UploadIconsBatch({ std::move(p) });
+            if (auto it = g_iconCache.find(imageId); it != g_iconCache.end()) return it->second;
+        }
+    }
+    return {};
+}
+
+// Achievement icons (from the game's XDBF + Magical Masters DLC), batch-uploaded once per unique imageId.
 static void LoadIcons()
 {
     g_iconsLoaded = true;
-    const auto& list = Achievements();
-    g_icons.assign(list.size(), D3D12_GPU_DESCRIPTOR_HANDLE{});
-    for (size_t i = 0; i < list.size() && 2 + i < kHeapSlots; i++)
-        if (const auto* png = AchievementImage(list[i].imageId))
+    const auto list = Achievements();
+    std::vector<PendingIconUpload> batch;
+    for (const auto& a : list)
+    {
+        if (g_iconCache.count(a.imageId) || g_nextIconSlot >= kHeapSlots) continue;
+        bool dup = false;
+        for (const auto& q : batch) if (q.imageId == a.imageId) { dup = true; break; }
+        if (dup) continue;
+        if (auto png = AchievementImage(a.imageId); !png.empty())
         {
-            std::vector<uint8_t> px;
-            UINT w, h;
-            if (DecodePng(nullptr, png, px, w, h)) g_icons[i] = MakeTexture(px, w, h, UINT(2 + i));
+            PendingIconUpload p;
+            p.imageId = a.imageId;
+            if (DecodePng(nullptr, &png, p.px, p.w, p.h))
+            {
+                p.slot = g_nextIconSlot++;
+                batch.push_back(std::move(p));
+            }
         }
+    }
+    if (!batch.empty()) UploadIconsBatch(batch);
+    g_icons.assign(list.size(), D3D12_GPU_DESCRIPTOR_HANDLE{});
+    for (size_t i = 0; i < list.size(); i++)
+        if (auto it = g_iconCache.find(list[i].imageId); it != g_iconCache.end())
+            g_icons[i] = it->second;
 }
 
 // The title art comes from the player's own copy: the game runs hidden and muted to its title
@@ -1300,6 +1534,21 @@ static void PollBackground()
         LoadAchievements(g_startGameDir, XboxLanguageId());
         g_iconsLoaded = false;
         StartTitleCapture(true);   // fresh art from the newly installed game
+    }
+    if ((g_boot.load() || g_starting.load()) && g_dlcAchDirty.exchange(false))
+    {
+        if (g_dlcIconsReload.exchange(false))
+        {
+            // Drop cached DLC badge SRVs so freshly extracted TROPHY00.TRP icons replace fallbacks.
+            for (auto it = g_iconCache.begin(); it != g_iconCache.end();)
+            {
+                if (it->first >= 0xD1C00100u && it->first <= 0xD1C001FFu) it = g_iconCache.erase(it);
+                else ++it;
+            }
+        }
+        std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
+        RefreshDlcAchievements(gameDir);
+        g_iconsLoaded = false;
     }
 }
 
@@ -1363,10 +1612,16 @@ static void DrawPopup(const std::string& title, const std::string& detail, uint3
     ImTextureID icon = 0;
     if (GetSettings().popupIcon)
     {
-        if (!g_iconsLoaded) LoadIcons();
-        const auto& list = Achievements();
-        for (size_t i = 0; i < list.size() && i < g_icons.size(); i++)
-            if (list[i].id == achievementId && g_icons[i].ptr) icon = ImTextureID(g_icons[i].ptr);
+        const auto list = Achievements();
+        for (const auto& a : list)
+        {
+            if (a.id == achievementId)
+            {
+                D3D12_GPU_DESCRIPTOR_HANDLE h = EnsureIcon(a.imageId);
+                if (h.ptr) icon = ImTextureID(h.ptr);
+                break;
+            }
+        }
     }
     float iconSize = icon ? textH + 8 * s : 0, iconGap = icon ? 12 * s : 0;
     ImVec2 size(iconSize + iconGap + std::max(t.x, d.x) + pad * 2, std::max(textH, iconSize) + pad * 2);
@@ -1397,10 +1652,31 @@ static int ShowDialog(const std::string& title, const std::string& text, bool qu
 
 void OverlayMessage(const std::string& title, const std::string& text) { ShowDialog(title, text, false); }
 
-// Worker thread: install from a package file and say how it went.
+// Worker thread: install from a package file (Xbox 360 STFS or PS4 CUSA00743 fPKG) and say how it went.
 static void InstallFrom(const std::filesystem::path& file)
 {
     std::string error;
+    std::error_code ec;
+    std::string ext = file.extension().string();
+    for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+    const bool isPs4Dir = std::filesystem::is_directory(file, ec) &&
+                          !std::filesystem::is_regular_file(file / "Default.xex", ec) &&
+                          (std::filesystem::is_regular_file(file / "game_data" / "main.rsb", ec) ||
+                           std::filesystem::is_regular_file(file / "main.rsb", ec));
+    if (isPs4Dir || IsPs4PkgFile(file) || ext == ".pkg" || ext == ".rsb")
+    {
+        std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
+        std::string summary;
+        if (InstallPs4ContentFrom(file, gameDir, 0, summary, error))
+        {
+            g_dlcIconsReload = true;
+            g_dlcAchDirty = true;
+            OverlayMessage("PS4 Magical Masters & HD Pack installed", summary + "\n\nPress Play to enjoy Magical Masters DLC and 1080p HD textures.");
+        }
+        else
+            OverlayMessage("PS4 install failed", error);
+        return;
+    }
     if (InstallGamePackageFrom(file, error))
     {
         g_installed = true;
@@ -1588,7 +1864,11 @@ bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int
                         g_srvHeap->GetCPUDescriptorHandleForHeapStart(), g_srvHeap->GetGPUDescriptorHandleForHeapStart());
     g_device = device;
     g_queue = queue;
-    BuildFonts(1.0f);
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    float initScale = (rc.bottom > rc.top) ? std::clamp(float(rc.bottom - rc.top) / 720.0f, 0.75f, 3.0f) : 1.0f;
+    BuildFonts(initScale);
+    ImGui_ImplDX12_CreateDeviceObjects();
     LoadArt();
     g_ready = true;
     RendererWake();
@@ -1668,6 +1948,11 @@ bool RunBootSettings(const std::filesystem::path& gameDir)
     if (!getenv("PEGGLE2_TEST_HIDDEN") && GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
     StartTitleCapture(false);        // first start after installing: the backdrop
     while (g_bootResult.load() == 0) Sleep(10);
+    if (g_bootResult.load() != 1 && IsPs4InstallRunning())
+    {
+        CancelPs4Install();
+        for (int i = 0; i < 300 && IsPs4InstallRunning(); ++i) Sleep(10);
+    }
     DragAcceptFiles(g_hwnd, FALSE);
     if (g_bootResult.load() == 1) g_starting = true;   // keep title art + "Loading..." until first game frame
     g_open = false;
@@ -1764,7 +2049,7 @@ bool OverlayWantsFrame(const HudInfo& hud)
     if (!g_ready) return false;
     PollBackground();
     std::string title, detail;
-    return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
+    return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || AreaNavActive() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
@@ -1779,7 +2064,8 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
-    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack) return;
+    bool areaBar = !interactive && !starting && AreaNavActive();
+    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !areaBar) return;
     // The font follows the window's height (rebuilt once the GPU is done with the old one).
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
     if (std::fabs(scale - g_fontScale) > 0.05f)
@@ -1808,6 +2094,7 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
         draw->AddRect(lo, hi, IM_COL32(255, 191, 43, 90), 17 * sy, 0, 8 * sy);
         draw->AddRect(lo, hi, IM_COL32(255, 241, 165, 255), 17 * sy, 0, 3 * sy);
     }
+    if (areaBar) AreaNavDrawOverlay(width, height);
     if (starting) DrawLoading();
     if (hud.fps || hud.perf) DrawHud(hud);
     if (popup) DrawPopup(title, detail, popupId);

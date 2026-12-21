@@ -288,6 +288,7 @@ namespace
             if (top == "game" || top == "userdata" || top == "crashes" || rel_ == "peggle2_settings.ini") continue;
             fs::path dst = dir / rel_;
             if (e.is_directory()) { fs::create_directories(dst, ec); continue; }
+            fs::create_directories(dst.parent_path(), ec);
             fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
             if (ec && fs::exists(dst))
             {

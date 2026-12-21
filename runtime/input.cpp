@@ -7,6 +7,7 @@
 #include "runtime.h"
 #include "settings.h"
 #include "mouse_aim.h"
+#include "area_nav.h"
 #include "settings_overlay.h"
 bool IntroSkipPressingA();   // skip_intro.cpp
 
@@ -57,35 +58,37 @@ namespace
     {
         XINPUT_GAMEPAD pad{};
         static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
-        if (hiddenTest) return pad; // never poll or vibrate a controller during background runs
         const Settings& set = GetSettings();
-        int slot = g_slot.load();
-        static ULONGLONG nextScan = 0;
-        XINPUT_STATE st{};
-        if (slot >= 0 && XInputGetState(slot, &st) == ERROR_SUCCESS)
-            pad = st.Gamepad;
-        else if (GetTickCount64() >= nextScan)
+        if (!hiddenTest)   // never poll or vibrate a controller during background runs
         {
-            int prev = slot;
-            slot = -1;
-            nextScan = GetTickCount64() + 2000;
-            for (int i = 0; i < 4; i++)
-                if (XInputGetState(i, &st) == ERROR_SUCCESS) { slot = i; pad = st.Gamepad; break; }
-            if (slot != prev) Log("[input] host controller %s", slot >= 0 ? "connected" : "not found");
-            g_slot = slot;
-        }
+            int slot = g_slot.load();
+            static ULONGLONG nextScan = 0;
+            XINPUT_STATE st{};
+            if (slot >= 0 && XInputGetState(slot, &st) == ERROR_SUCCESS)
+                pad = st.Gamepad;
+            else if (GetTickCount64() >= nextScan)
+            {
+                int prev = slot;
+                slot = -1;
+                nextScan = GetTickCount64() + 2000;
+                for (int i = 0; i < 4; i++)
+                    if (XInputGetState(i, &st) == ERROR_SUCCESS) { slot = i; pad = st.Gamepad; break; }
+                if (slot != prev) Log("[input] host controller %s", slot >= 0 ? "connected" : "not found");
+                g_slot = slot;
+            }
 
-        // Controller: remap buttons (game button i is driven by host buttons buttonMap[i]),
-        // deadzone, inversion.
-        uint16_t host = pad.wButtons, mapped = 0;
-        for (int i = 0; i < 16; i++) if (host & set.buttonMap[i]) mapped |= uint16_t(1u << i);
-        pad.wButtons = mapped;
-        ApplyDeadzone(pad.sThumbLX, pad.sThumbLY, set.deadzone);
-        ApplyDeadzone(pad.sThumbRX, pad.sThumbRY, set.deadzone);
-        if (set.invertLX) pad.sThumbLX = Invert(pad.sThumbLX);
-        if (set.invertLY) pad.sThumbLY = Invert(pad.sThumbLY);
-        if (set.invertRX) pad.sThumbRX = Invert(pad.sThumbRX);
-        if (set.invertRY) pad.sThumbRY = Invert(pad.sThumbRY);
+            // Controller: remap buttons (game button i is driven by host buttons buttonMap[i]),
+            // deadzone, inversion.
+            uint16_t host = pad.wButtons, mapped = 0;
+            for (int i = 0; i < 16; i++) if (host & set.buttonMap[i]) mapped |= uint16_t(1u << i);
+            pad.wButtons = mapped;
+            ApplyDeadzone(pad.sThumbLX, pad.sThumbLY, set.deadzone);
+            ApplyDeadzone(pad.sThumbRX, pad.sThumbRY, set.deadzone);
+            if (set.invertLX) pad.sThumbLX = Invert(pad.sThumbLX);
+            if (set.invertLY) pad.sThumbLY = Invert(pad.sThumbLY);
+            if (set.invertRX) pad.sThumbRX = Invert(pad.sThumbRX);
+            if (set.invertRY) pad.sThumbRY = Invert(pad.sThumbRY);
+        }
 
         // Keyboard: two bindings per control.
         int axis[7] = {};   // index by KeyControl::axis
@@ -150,6 +153,11 @@ namespace
         if (MouseAimSpeedUpDown()) p.wButtons |= 0x4000;
         if (MouseAimBackDown()) p.wButtons |= 0x2000;
         OverlayFilterPad(p);   // the F1 overlay has the input (settings_overlay.cpp)
+        if (!OverlayOpen() && AreaNavFeedPad(p.wButtons, p.sThumbLX, p.sThumbLY))
+        {
+            p.wButtons &= uint16_t(~(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER));
+            MouseAimPadUsed();
+        }
         if (std::abs(int(p.sThumbLX)) > 8000 || std::abs(int(p.sThumbLY)) > 8000 || (p.wButtons & 0x000F))
             MouseAimPadUsed();
         else if (int direction = MouseMenuDirection(); direction && !OverlayOpen())
