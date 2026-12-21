@@ -25,6 +25,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <set>
 #include <sstream>
 
 #include <image.h>   // XenonUtils
@@ -52,6 +53,7 @@ namespace
     std::atomic<bool> g_rlStarted{ false };
     std::atomic<bool> g_rlReady{ false };
     bool g_rlShutdown = false;
+    std::set<uint32_t> g_rlDefinedIds;
 
     bool RecompAchievementsRequested()
     {
@@ -60,6 +62,23 @@ namespace
         if (s && *s) return true;
         const char* t = getenv("RL_ACH_TEST");
         return t && *t && strcmp(t, "0") != 0;
+    }
+
+    // Forward newly added achievements (e.g. Magical Masters DLC installed/enabled mid-session)
+    // to an active RecompLauncher session without duplicating already-defined IDs.
+    void SyncRlNewDefinitions(const std::vector<AchievementDef>& defs)
+    {
+        if (defs.empty() || !g_rlReady.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> rl(g_rlLock);
+        if (g_rlShutdown || !g_rlReady.load(std::memory_order_relaxed)) return;
+        for (const auto& d : defs)
+        {
+            if (g_rlDefinedIds.insert(d.id).second)
+            {
+                rl_ach_native_define(d.id, d.name.c_str(), d.description.c_str(), d.gamerscore);
+                if (d.unlockedAt) rl_ach_native_earlier(d.id);
+            }
+        }
     }
 #endif
 
@@ -411,8 +430,10 @@ namespace
     }
 }
 
-bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t* image, uint64_t imageBase,
-                               size_t imageSize, uint32_t languageId)
+namespace
+{
+bool LoadAchievementsFromImageWithHint(const uint8_t* xex, size_t xexSize, const uint8_t* image, uint64_t imageBase,
+                                       size_t imageSize, uint32_t languageId, const std::filesystem::path& hintDir)
 {
     // Resource info header (key 0x000002FF) in the XEX header: { u32 size, { char name[8], u32 address, u32 size }... }
     if (xexSize < 0x18 || memcmp(xex, "XEX2", 4) != 0) return false;
@@ -497,7 +518,7 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
     {
         std::lock_guard<std::mutex> g(g_lock);
         if (g_loaded.load(std::memory_order_relaxed) && g_loadedLanguage == languageId) return true;
-        AppendMagicalMastersAchievements(defs, images, g_gameDir);
+        AppendMagicalMastersAchievements(defs, images, hintDir.empty() ? g_gameDir : hintDir);
         g_defs = std::move(defs);
         g_images = std::move(images);
         LoadUnlocks();
@@ -521,7 +542,10 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
         {
             rl_ach_set_info("peggle2recomp", PEGGLE2_VERSION);
             for (const auto& d : rlDefs)
+            {
+                g_rlDefinedIds.insert(d.id);
                 rl_ach_native_define(d.id, d.name.c_str(), d.description.c_str(), d.gamerscore);
+            }
             if (rl_ach_init("x360", nullptr, nullptr))
                 Log("[achievements] RecompLauncher achievements channel connected");
             for (const auto& d : rlDefs)
@@ -533,30 +557,44 @@ bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t
 #endif
     return true;
 }
+} // namespace
+
+bool LoadAchievementsFromImage(const uint8_t* xex, size_t xexSize, const uint8_t* image, uint64_t imageBase,
+                               size_t imageSize, uint32_t languageId)
+{
+    return LoadAchievementsFromImageWithHint(xex, xexSize, image, imageBase, imageSize, languageId, g_gameDir);
+}
 
 void RefreshDlcAchievements(const std::filesystem::path& gameDir)
 {
-    std::lock_guard<std::mutex> g(g_lock);
-    if (!g_loaded.load(std::memory_order_relaxed)) return;
-    if (MagicalMastersActive(gameDir))
+    std::vector<AchievementDef> addedForRl;
     {
-        size_t before = g_defs.size();
-        AppendMagicalMastersAchievements(g_defs, g_images, gameDir);
-        if (g_defs.size() != before)
+        std::lock_guard<std::mutex> g(g_lock);
+        if (!g_loaded.load(std::memory_order_relaxed)) return;
+        if (MagicalMastersActive(gameDir))
         {
-            LoadUnlocks();
-            Log("[achievements] added %zu Magical Masters DLC achievements", g_defs.size() - before);
+            size_t before = g_defs.size();
+            AppendMagicalMastersAchievements(g_defs, g_images, gameDir);
+            if (g_defs.size() != before)
+            {
+                LoadUnlocks();
+                addedForRl.assign(g_defs.begin() + ptrdiff_t(before), g_defs.end());
+                Log("[achievements] added %zu Magical Masters DLC achievements", g_defs.size() - before);
+            }
+        }
+        else
+        {
+            size_t before = g_defs.size();
+            g_defs.erase(std::remove_if(g_defs.begin(), g_defs.end(), [](const AchievementDef& d) {
+                return d.id >= kAchFairilyComplete && d.id <= kAchAwwYissDatCheev;
+            }), g_defs.end());
+            if (g_defs.size() != before)
+                Log("[achievements] hid %zu Magical Masters DLC achievements (DLC disabled)", before - g_defs.size());
         }
     }
-    else
-    {
-        size_t before = g_defs.size();
-        g_defs.erase(std::remove_if(g_defs.begin(), g_defs.end(), [](const AchievementDef& d) {
-            return d.id >= kAchFairilyComplete && d.id <= kAchAwwYissDatCheev;
-        }), g_defs.end());
-        if (g_defs.size() != before)
-            Log("[achievements] hid %zu Magical Masters DLC achievements (DLC disabled)", before - g_defs.size());
-    }
+#ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
+    SyncRlNewDefinitions(addedForRl);
+#endif
 }
 
 bool LoadAchievements(const std::filesystem::path& gameDir, uint32_t languageId)
@@ -570,7 +608,7 @@ bool LoadAchievements(const std::filesystem::path& gameDir, uint32_t languageId)
     if (!f.read((char*)xex.data(), size)) return false;
     Image image = Image::ParseImage(xex.data(), xex.size());
     if (!image.data) return false;
-    return LoadAchievementsFromImage(xex.data(), xex.size(), image.data.get(), image.base, image.size, languageId);
+    return LoadAchievementsFromImageWithHint(xex.data(), xex.size(), image.data.get(), image.base, image.size, languageId, gameDir);
 }
 
 std::vector<AchievementDef> Achievements()
