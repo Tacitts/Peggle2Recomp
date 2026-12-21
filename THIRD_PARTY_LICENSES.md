@@ -91,3 +91,25 @@ runtime. See https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENS
 Optional native Xbox 360 achievement bridge for RecompLauncher (`third_party/RecompAchievements/sdk`),
 which bundles `rcheevos` (MIT License) and `cJSON` (MIT License).
 See https://github.com/elripalda/RecompAchievements/blob/main/LICENSE.
+
+---
+
+## peggle2-nx (GPL-3.0)
+
+PS4 Magical Masters DLC conversion logic, Windy & Jimmy power reimplementations, and P2HD atlas pack
+format adapted from `ChanseyIsTheBest/peggle2-nx` (`runtime/dlc/`, `runtime/ps4/`, `runtime/hd_pack.cpp`).
+See https://github.com/ChanseyIsTheBest/peggle2-nx (GPL-3.0).
+
+---
+
+## nlohmann/json (MIT License)
+
+Header-only JSON library (`third_party/XenonRecomp/thirdparty/tomlplusplus/vendor/json.hpp`) used by
+the PS4 DLC archive builder (`runtime/ps4/dlc_builder.cpp`).
+
+---
+
+## xxHash (BSD 2-Clause License)
+
+Fast non-cryptographic hashing (`third_party/XenosRecomp/thirdparty/xxHash`) used for 1080p HD atlas
+matching (`runtime/hd_pack.cpp`, `runtime/ps4/hd_builder.cpp`).

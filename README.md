@@ -25,8 +25,13 @@ code was statically recompiled to run as a native Windows program, with no emula
 ## Features
 
 - The full game: intro, menus, levels, saves, profile and achievements
+- **Optional Magical Masters DLC & 1080p HD texture pack** (built natively in-app from your own PS4 copy — zero external tools or Python):
+  - Windy the Fairy & Jimmy Lightning with full powers, overlays, style shots, voices, music, and intro/trial videos
+  - Areas 7 & 8 (Hallelujah Hollow & Jimmy's Jammin' Jaunt: 20 levels + 20 trials), Garden & Spooky costumes for all 7 masters, and 6 DLC achievements (+450G)
+  - 1080p HD texture pack (works with both vanilla and DLC, streamed asynchronously to maintain 60 fps)
+  - Both DLC and 1080p HD textures are completely optional and can be toggled in Settings (F1)
 - Lightweight and self-contained: ~24 MB download, low CPU and VRAM usage (~150–200 MB VRAM), and no external runtimes or background services
-- Mouse aiming and menu navigation. In Adventure, scroll up to move left or down to move right.
+- Mouse aiming and menu navigation, plus an Adventure world quick-jump bar (click a world pill, hold Left/Right, scroll wheel, LB/RB, or press 1–8)
 - Runs at 60 fps at normal game speed by default (with an optional 30 fps console mode)
 - Any resolution, up to 4x supersampling, FXAA and anisotropic filtering
 - Windowed, borderless fullscreen, 16:9 with bars or stretched
@@ -41,9 +46,18 @@ code was statically recompiled to run as a native Windows program, with no emula
 1. Download the zip from [Releases](https://github.com/Tacitts/Peggle2Recomp/releases/latest)
    and extract it anywhere you can write to (not Program Files).
 2. Run `Peggle2.exe`: it opens on its start screen.
-3. Install the game from your own Peggle 2 XBLA package (full game or trial): use the button,
-   or drag the package onto the window.
-4. Press Play.
+3. **Install the base game (required):** install from your own **Peggle 2 (Xbox 360 XBLA)** package
+   (`Title ID 58411436`, full game or trial) using the **Install from package...** button, or drag
+   the package onto the start screen.
+4. **Install Magical Masters DLC & 1080p HD textures (optional):** click **Install PS4 DLC & HD...**
+   on the start screen (or drag your PS4 package onto the window) and choose whether to install
+   both DLC + 1080p HD, DLC only, or 1080p HD textures only.
+   - **Required PS4 title:** **Peggle 2: Magical Masters Edition** for PlayStation 4 (US **`CUSA00718`**
+     or EU **`CUSA00743`**) as a **fake-signed full base fPKG** (`0000...0000` passcode, ~2 GB) or an
+     already-extracted PS4 game folder containing `game_data/main.rsb`.
+   - Retail-encrypted PSN `.pkg` files, small (<50 MB) DLC entitlement unlock `.pkg` files, and
+     delta update/patch `.pkg` files cannot be decrypted or used on their own.
+5. Press **Play**.
 
 **Requirements:** Windows 10 or 11 (64-bit) and a DirectX 12 graphics card.
 
@@ -76,8 +90,9 @@ Built on the work of:
 - **[Xenia](https://github.com/xenia-project/xenia)** and
   **[xenia-canary](https://github.com/xenia-canary/xenia-canary)**: the Xbox 360 emulator whose
   research documents the console's kernel, GPU and audio hardware
-- **[FFmpeg](https://ffmpeg.org):** decodes the game's XMA music and sound
-- **[zlib](https://zlib.net):** faster loading
+- **[FFmpeg](https://ffmpeg.org):** decodes the game's XMA music/sound and PS4 ATRAC9 DLC audio
+- **[peggle2-nx](https://github.com/ChanseyIsTheBest/peggle2-nx)** by ChanseyIsTheBest (GPL-3.0): PS4 Magical Masters DLC conversion, Windy & Jimmy power reimplementations, and P2HD atlas pack format
+- **[zlib](https://zlib.net):** faster loading and archive compression
 - **[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)** by
   Microsoft: compiles the game's shaders at runtime (included in releases)
 - **[Dear ImGui](https://github.com/ocornut/imgui)** by Omar Cornut (MIT): in-game settings overlay, start screen and HUD

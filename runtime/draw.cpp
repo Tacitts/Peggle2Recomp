@@ -12,6 +12,7 @@
 //   - blending, colour write mask, scissor and the simple alpha-test functions from registers.
 #include "runtime.h"
 #include "settings.h"
+#include "hd_pack.h"
 #include "xenos.h"
 
 #include <algorithm>
@@ -30,7 +31,7 @@ namespace
     constexpr uint32_t kSlotsPerDraw = 32;
     constexpr uint32_t kSrvPerFrame = 32768;
     constexpr uint32_t kSamplerHeapSize = 2048;
-    constexpr uint64_t kUploadPerFrame = 8ull << 20;
+    constexpr uint64_t kUploadPerFrame = 24ull << 20;   // covers a 4096x4096 BC3 atlas (16 MiB) + draw buffers without transient allocs
     constexpr uint32_t kRawCbSize = 4096 + 32 + 512;     // float4[256], uint4[2], int4[32]
     constexpr uint32_t kSharedCbSize = 20 * 16;
     constexpr float kGameWidth = 1280.0f, kGameHeight = 720.0f;   // the game's frame size
@@ -80,6 +81,9 @@ namespace
         ID3D12Resource* upload = nullptr;
         uint8_t* cpu = nullptr;
         uint64_t gpu = 0, used = 0;
+        ID3D12Resource* hdUpload = nullptr;              // persistent reusable staging buffer for paced HD atlas uploads
+        uint8_t* hdCpu = nullptr;
+        uint64_t hdCap = 0;
         uint32_t srvUsed = 0;
         std::vector<UploadChunk> overflow;               // transient burst chunks freed when slot returns
         std::vector<ID3D12Resource*> release;            // freed when this slot is reused
@@ -96,6 +100,9 @@ namespace
         uint64_t contentId = 0;                          // TextureSnapshot::id this texture was decoded from (0 = live hash)
         uint64_t contentHash = 0;                        // live-memory fallback: sampled hash
         uint64_t lastFrame = 0;
+        uint64_t hdToken = 0;                            // in-flight async HD request id (0 = none)
+        bool hdAttempted = false;                        // whether HD pack was enabled when cached
+        bool isHd = false;                               // true once upgraded to 1.5x HD BC3 atlas
     };
     struct TextureKey
     {
@@ -114,6 +121,8 @@ namespace
         }
     };
     std::unordered_map<TextureKey, CachedTexture, TextureKeyHash> g_textures;
+    std::unordered_map<uint64_t, TextureKey> g_hdPending;
+    uint64_t g_nextHdToken = 0;
     uint64_t g_frameCounter = 0;
 
     struct PsoElemKey
@@ -412,11 +421,45 @@ namespace
         return tex;
     }
 
+    constexpr uint64_t kHdUploadSliceBytes = 8ull << 20;   // <= 8 MiB per frame (~1-3 ms) so 36 MiB 6144x6144 atlases never miss a 60 Hz vblank
+
+    struct ActiveHdUpload
+    {
+        TextureKey key{};
+        uint64_t token = 0;
+        uint32_t hdWidth = 0, hdHeight = 0;
+        uint32_t rowBytes = 0, pitch = 0, totalBlockRows = 0, nextBlockRow = 0;
+        std::shared_ptr<const std::vector<uint8_t>> bc3;
+        ID3D12Resource* tex = nullptr;
+    } g_activeHd;
+
+    bool StageHd(FrameResources& f, uint64_t size, Staging& s)
+    {
+        if (size > f.hdCap)
+        {
+            const uint64_t alloc = std::max<uint64_t>(size, kHdUploadSliceBytes);
+            ID3D12Resource* up = CreateBuffer(alloc, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            if (!up) return false;
+            uint8_t* p = nullptr;
+            if (FAILED(up->Map(0, nullptr, (void**)&p))) { up->Release(); return false; }
+            if (f.hdUpload) f.release.push_back(f.hdUpload);
+            f.hdUpload = up;
+            f.hdCpu = p;
+            f.hdCap = alloc;
+        }
+        s = { f.hdUpload, 0, f.hdCpu };
+        return true;
+    }
+
     // DXT texture uploaded as BC1/2/3 (no CPU decode, a quarter of the RGBA8 upload or less).
+    // Never blocks on HD pack disk I/O or LZ4 decode: uploads the instant 720p BC3 texture right
+    // away, and queues a background HD upgrade when `outQueueHd` is set.
     ID3D12Resource* UploadDxtTexture(ID3D12GraphicsCommandList* list, FrameResources& f, const GuestTextureInfo& t,
-                                     const uint8_t* snapshot, size_t snapshotSize, ID3D12Resource* reuse, bool& reused)
+                                     const uint8_t* snapshot, size_t snapshotSize, ID3D12Resource* reuse, bool& reused,
+                                     bool hdWanted, bool& outCanHd)
     {
         reused = false;
+        outCanHd = false;
         uint32_t bpb;
         if (!GuestDxtUploadable(t, bpb)) return nullptr;
         DXGI_FORMAT fmt = bpb == 8 ? DXGI_FORMAT_BC1_UNORM : (t.format == 19 || t.format == 53) ? DXGI_FORMAT_BC2_UNORM : DXGI_FORMAT_BC3_UNORM;
@@ -428,7 +471,138 @@ namespace
         ID3D12Resource* tex = CopyTarget(list, reuse, t.width, t.height, fmt, reused);
         if (!tex) return nullptr;
         FinishCopy(list, tex, s, fmt, t.width, t.height, pitch);
+        outCanHd = hdWanted && fmt == DXGI_FORMAT_BC3_UNORM && (t.width & 7) == 0 && (t.height & 7) == 0;
         return tex;
+    }
+
+    void CreateNativeSrv(ID3D12Resource* tex, uint32_t swizzle, uint32_t cpuSrv)
+    {
+        UINT map[4];
+        for (int ch = 0; ch < 4; ch++)
+        {
+            uint32_t sw = (swizzle >> (3 * ch)) & 7;
+            map[ch] = sw < 4 ? sw : sw == 4 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 : D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = tex->GetDesc().Format;
+        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(map[0], map[1], map[2], map[3]);
+        sd.Texture2D.MipLevels = 1;
+        g_dev->CreateShaderResourceView(tex, &sd, CpuSrv(cpuSrv));
+    }
+
+    // Stream ready HD BC3 atlases in <= 8 MiB slices per frame so even 36 MiB 6144x6144 uploads
+    // never push a frame past its 16.67 ms 60 FPS vblank budget.
+    void DrainHdUploads(ID3D12GraphicsCommandList* list, FrameResources& fr)
+    {
+        if (!peggle2::hd::Wanted())
+        {
+            const bool hadWork = (g_activeHd.tex != nullptr) || !g_hdPending.empty();
+            if (g_activeHd.tex) { fr.release.push_back(g_activeHd.tex); g_activeHd = {}; }
+            if (!g_hdPending.empty())
+            {
+                peggle2::hd::CancelAllAsync();
+                g_hdPending.clear();
+            }
+            if (hadWork)
+            {
+                for (auto& [k, c] : g_textures)
+                {
+                    if (c.hdToken)
+                    {
+                        c.hdToken = 0;
+                        c.hdAttempted = false;
+                    }
+                }
+            }
+            return;
+        }
+        if (!g_activeHd.tex)
+        {
+            peggle2::hd::AsyncResult res;
+            while (peggle2::hd::PollAsync(res))
+            {
+                auto pit = g_hdPending.find(res.token);
+                if (pit == g_hdPending.end()) continue;
+                TextureKey key = pit->second;
+                g_hdPending.erase(pit);
+
+                auto tit = g_textures.find(key);
+                if (tit == g_textures.end() || tit->second.hdToken != res.token) continue;
+                if (!res.bc3 || res.bc3->empty() || res.hdWidth < 4 || res.hdHeight < 4 ||
+                    (res.hdWidth & 3) || (res.hdHeight & 3))
+                {
+                    tit->second.hdToken = 0;
+                    continue;
+                }
+                const uint32_t hbw = res.hdWidth / 4, hbh = res.hdHeight / 4;
+                const uint32_t rowBytes = hbw * 16;
+                const uint32_t pitch = (rowBytes + 255) & ~255u;
+                if (res.bc3->size() < size_t(rowBytes) * hbh) { tit->second.hdToken = 0; continue; }
+
+                ID3D12Resource* hdTex = CreateTexture(res.hdWidth, res.hdHeight, DXGI_FORMAT_BC3_UNORM);
+                if (!hdTex) { tit->second.hdToken = 0; continue; }
+
+                g_activeHd.key = key;
+                g_activeHd.token = res.token;
+                g_activeHd.hdWidth = res.hdWidth;
+                g_activeHd.hdHeight = res.hdHeight;
+                g_activeHd.rowBytes = rowBytes;
+                g_activeHd.pitch = pitch;
+                g_activeHd.totalBlockRows = hbh;
+                g_activeHd.nextBlockRow = 0;
+                g_activeHd.bc3 = std::move(res.bc3);
+                g_activeHd.tex = hdTex;
+                break;
+            }
+        }
+        if (!g_activeHd.tex) return;
+
+        auto tit = g_textures.find(g_activeHd.key);
+        if (tit == g_textures.end() || tit->second.hdToken != g_activeHd.token)
+        {
+            fr.release.push_back(g_activeHd.tex);
+            g_activeHd = {};
+            return;
+        }
+
+        const uint32_t maxRows = std::max<uint32_t>(1, uint32_t(kHdUploadSliceBytes / g_activeHd.pitch));
+        const uint32_t sliceRows = std::min(maxRows, g_activeHd.totalBlockRows - g_activeHd.nextBlockRow);
+        Staging s;
+        if (!StageHd(fr, uint64_t(g_activeHd.pitch) * sliceRows, s))
+        {
+            tit->second.hdToken = 0;
+            fr.release.push_back(g_activeHd.tex);
+            g_activeHd = {};
+            return;
+        }
+        const uint8_t* srcBase = g_activeHd.bc3->data() + size_t(g_activeHd.nextBlockRow) * g_activeHd.rowBytes;
+        if (g_activeHd.pitch == g_activeHd.rowBytes)
+            memcpy(s.cpu, srcBase, size_t(sliceRows) * g_activeHd.rowBytes);
+        else
+            for (uint32_t r = 0; r < sliceRows; ++r)
+                memcpy(s.cpu + size_t(r) * g_activeHd.pitch, srcBase + size_t(r) * g_activeHd.rowBytes, g_activeHd.rowBytes);
+
+        D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+        dst.pResource = g_activeHd.tex;
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource = s.buffer;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = s.offset;
+        src.PlacedFootprint.Footprint = { DXGI_FORMAT_BC3_UNORM, g_activeHd.hdWidth, sliceRows * 4, 1, g_activeHd.pitch };
+        list->CopyTextureRegion(&dst, 0, g_activeHd.nextBlockRow * 4, 0, &src, nullptr);
+
+        g_activeHd.nextBlockRow += sliceRows;
+        if (g_activeHd.nextBlockRow >= g_activeHd.totalBlockRows)
+        {
+            Barrier(list, g_activeHd.tex, D3D12_RESOURCE_STATE_COPY_DEST, kSrvState);
+            if (tit->second.resource) fr.release.push_back(tit->second.resource);
+            tit->second.resource = g_activeHd.tex;
+            tit->second.hdToken = 0;
+            tit->second.isHd = true;
+            CreateNativeSrv(g_activeHd.tex, g_activeHd.key.swizzle, tit->second.cpuSrv);
+            g_activeHd = {};
+        }
     }
 
     // ---- Textures ------------------------------------------------------------------------------
@@ -549,8 +723,10 @@ namespace
         // snapshot's byte copy was already released into a 0-byte {address, id} cache token).
         const bool hasSnap = snap && snap->address == t.address && snap->id != 0;
         const uint64_t snapId = hasSnap ? snap->id : 0;
+        const bool hdWanted = peggle2::hd::Wanted();
         auto it = g_textures.find(key);
-        if (it != g_textures.end() && (hasSnap ? it->second.contentId == snapId : (it->second.contentId == 0 && it->second.contentHash == SampleHash(t))))
+        if (it != g_textures.end() && it->second.hdAttempted == hdWanted &&
+            (hasSnap ? it->second.contentId == snapId : (it->second.contentId == 0 && it->second.contentHash == SampleHash(t))))
         {
             it->second.lastFrame = g_frameCounter;
             return it->second.cpuSrv;
@@ -559,10 +735,10 @@ namespace
         // (decoded DXT texels are x, y, z, w = R, G, B, A, as ApplySwizzle maps them; an R8 view
         // reads x = the byte, y = z = 0, w = 1, as ApplySwizzle's format-2 mapping does).
         ID3D12Resource* reuse = it != g_textures.end() ? it->second.resource : nullptr;
-        bool reused = false, native = false;
+        bool reused = false, native = false, canHd = false;
         const uint8_t* snapData = (hasSnap && !snap->data.empty()) ? snap->data.data() : nullptr;
         size_t snapSize = (hasSnap && !snap->data.empty()) ? snap->data.size() : 0;
-        ID3D12Resource* tex = UploadDxtTexture(list, fr, t, snapData, snapSize, reuse, reused);
+        ID3D12Resource* tex = UploadDxtTexture(list, fr, t, snapData, snapSize, reuse, reused, hdWanted, canHd);
         if (!tex) tex = UploadR8Texture(list, fr, t, snapData, snapSize, reuse, reused);
         if (tex) native = true;
         else
@@ -592,27 +768,49 @@ namespace
             }
         }
         else if (!reused) fr.release.push_back(c.resource);
+        if (c.hdToken)
+        {
+            g_hdPending.erase(c.hdToken);
+            c.hdToken = 0;
+        }
         c.resource = tex;
         GuestTextureFootprint(t, c.guestBytes);
         c.contentId = snapId;
         c.contentHash = hasSnap ? 0 : SampleHash(t);
         c.lastFrame = g_frameCounter;
-        if (native)
-        {
-            UINT map[4];
-            for (int ch = 0; ch < 4; ch++)
-            {
-                uint32_t sw = (swizzle >> (3 * ch)) & 7;
-                map[ch] = sw < 4 ? sw : sw == 4 ? D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0 : D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
-            }
-            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
-            sd.Format = tex->GetDesc().Format;
-            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            sd.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(map[0], map[1], map[2], map[3]);
-            sd.Texture2D.MipLevels = 1;
-            g_dev->CreateShaderResourceView(tex, &sd, CpuSrv(c.cpuSrv));
-        }
+        c.hdAttempted = hdWanted;
+        c.isHd = false;
+        if (native) CreateNativeSrv(tex, swizzle, c.cpuSrv);
         else g_dev->CreateShaderResourceView(tex, nullptr, CpuSrv(c.cpuSrv));
+
+        // Queue async background HD atlas untile/hash & LZ4 decode (zero render-thread stall).
+        if (canHd)
+        {
+            const uint32_t rowBytes = (t.width / 4) * 16;
+            const size_t rawBytes = size_t(rowBytes) * (t.height / 4);
+            const bool linearNative = !t.tiled && t.endian == 0 && (!t.pitch || t.pitch == t.width);
+            uint64_t tok = ++g_nextHdToken;
+            bool queued = false;
+            if (linearNative && snapData && snapSize >= rawBytes)
+            {
+                queued = peggle2::hd::RequestAsync(tok, t.width, t.height, snap, snapData, rawBytes);
+            }
+            else if (snapData && snapSize > 0)
+            {
+                queued = peggle2::hd::RequestAsyncGuest(tok, t, snap, snapData, snapSize);
+            }
+            else
+            {
+                std::vector<uint8_t> linear(rawBytes);
+                if (CopyGuestDxtBlocks(t, linear.data(), rowBytes, snapData, snapSize))
+                    queued = peggle2::hd::RequestAsyncOwned(tok, t.width, t.height, std::move(linear));
+            }
+            if (queued)
+            {
+                c.hdToken = tok;
+                g_hdPending[tok] = key;
+            }
+        }
         return c.cpuSrv;
     }
 
@@ -1399,6 +1597,7 @@ bool DrawInit(ID3D12Device* device, uint32_t framesInFlight)
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
     if (FAILED(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_cpuSrvHeap)))) return false;
 
+    const bool preallocHd = peggle2::hd::PackExists();
     g_frameRes.resize(framesInFlight);
     for (auto& f : g_frameRes)
     {
@@ -1406,6 +1605,16 @@ bool DrawInit(ID3D12Device* device, uint32_t framesInFlight)
         if (!f.upload) return false;
         f.upload->Map(0, nullptr, (void**)&f.cpu);
         f.gpu = f.upload->GetGPUVirtualAddress();
+        if (preallocHd)
+        {
+            constexpr uint64_t kHdStaging = kHdUploadSliceBytes;
+            f.hdUpload = CreateBuffer(kHdStaging, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            if (f.hdUpload)
+            {
+                if (SUCCEEDED(f.hdUpload->Map(0, nullptr, (void**)&f.hdCpu))) f.hdCap = kHdStaging;
+                else { f.hdUpload->Release(); f.hdUpload = nullptr; }
+            }
+        }
     }
     // Dummy texture (1x1 opaque white) for unused fetch slots: an SRV with no resource would
     // also work for 2D, but a real one keeps Texture3D/Cube views of the slot harmless.
@@ -1481,6 +1690,9 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
         Barrier(list, g_dummyTexture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         dummyReady = true;
     }
+
+    // Apply at most 1 pre-decoded background HD atlas upload per frame (zero render-thread stall).
+    DrainHdUploads(list, fr);
 
     // Native resolution: surfaces are rendered at the back buffer's scale (at least 1), or at the
     // launcher's render resolution if that is higher (supersampling, filtered down at present).
@@ -1575,6 +1787,7 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
             for (auto [lo, hi] : invalidRanges)
                 if (start < hi && end > lo) { hit = true; break; }
             if (!hit) { ++it; continue; }
+            if (it->second.hdToken) g_hdPending.erase(it->second.hdToken);
             fr.release.push_back(it->second.resource);
             g_cpuSrvFree.push_back(it->second.cpuSrv);
             it = g_textures.erase(it);
@@ -1583,13 +1796,17 @@ uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t r
             Log("[draw] physical invalidation evicted %zu textures (%zu cached)", before - g_textures.size(), g_textures.size());
     }
 
-    // Drop textures unused for ~10 s (the resource goes away when this slot comes back).
+    // Drop idle non-HD textures after ~10 s; keep HD atlases resident for ~2 minutes
+    // (physical invalidation still frees them immediately when the game unloads a level)
+    // to prevent mid-level re-upload stutters for fever/powerup/UI atlases.
     if ((g_frameCounter % 600) == 0)
     {
         for (auto it = g_textures.begin(); it != g_textures.end();)
         {
-            if (g_frameCounter - it->second.lastFrame > 600)
+            const uint64_t maxIdle = it->second.isHd ? 7200ull : 600ull;
+            if (g_frameCounter - it->second.lastFrame > maxIdle)
             {
+                if (it->second.hdToken) g_hdPending.erase(it->second.hdToken);
                 fr.release.push_back(it->second.resource);
                 g_cpuSrvFree.push_back(it->second.cpuSrv);
                 it = g_textures.erase(it);

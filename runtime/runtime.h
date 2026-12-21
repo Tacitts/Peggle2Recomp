@@ -63,6 +63,16 @@ inline PPCFunc*& FuncSlot(uint32_t guest)
 }
 // Call a guest function by address (through the indirect-call table).
 void CallGuest(PPCContext& ctx, uint32_t guestFunc);
+// Allocate a synthetic guest function address backed by a host PPCFunc (for DLC vtables).
+uint32_t AllocateHostThunk(PPCFunc* fn);
+// True when the optional Magical Masters DLC overlay (mods/magical_masters/main.rsb) exists on disk.
+bool MagicalMastersInstalled(const std::filesystem::path& hintDir = {});
+// True when the Magical Masters DLC is both installed and enabled in settings (for start screen / UI).
+bool MagicalMastersActive(const std::filesystem::path& hintDir = {});
+// Session-latched DLC state (decided once when main.rsb or DLC hooks first run so mid-session toggles never mismatch).
+bool MagicalMastersSessionActive();
+// Clear the cached MagicalMastersInstalled() disk check after installing/modifying game content.
+void InvalidateMagicalMastersCache();
 
 // ---- Threads -------------------------------------------------------------------------
 // Builds a guest stack + KPCR for the calling host thread, binds it to `kthread` (allocated

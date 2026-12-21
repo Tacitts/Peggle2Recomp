@@ -8,6 +8,11 @@
 #endif
 #include "runtime.h"
 #include "settings.h"
+#include "achievements.h"
+#include "hd_pack.h"
+#include "ps4/fpkg.h"
+#include "ps4/hd_builder.h"
+#include "ps4/dlc_builder.h"
 
 #include <atomic>
 #include <cstdio>
@@ -346,6 +351,229 @@ bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& erro
         error = g_error;
         return false;
     }
+    InvalidateMagicalMastersCache();
     Log("[install] installed %.1f MB into %s", g_done.load() / 1048576.0, out.string().c_str());
     return true;
+}
+
+// ---- Native C++ PS4 fPKG -> 1080p HD Pack installer (zero Python) ---------------------------
+namespace
+{
+    std::atomic<bool> g_ps4Installing{ false };
+    std::atomic<bool> g_ps4Cancel{ false };
+    std::atomic<int> g_ps4ProgressPermille{ -1 };
+    std::mutex g_ps4StatusLock;
+    std::string g_ps4StatusText;
+
+    void SetPs4Status(double frac, const std::string& text)
+    {
+        g_ps4ProgressPermille.store(std::clamp(int(frac * 1000.0), 0, 1000), std::memory_order_relaxed);
+        std::lock_guard<std::mutex> g(g_ps4StatusLock);
+        g_ps4StatusText = text;
+    }
+}
+
+void CancelPs4Install()
+{
+    g_ps4Cancel.store(true, std::memory_order_relaxed);
+}
+
+bool IsPs4InstallRunning()
+{
+    return g_ps4Installing.load(std::memory_order_acquire);
+}
+
+bool PickPs4Package(HWND owner, std::filesystem::path& file)
+{
+    wchar_t buf[MAX_PATH] = {};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"PS4 fPKG or main.rsb (*.pkg;*.rsb)\0*.pkg;*.rsb\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Select PS4 Peggle 2: Magical Masters Edition (CUSA00743) fPKG or main.rsb";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
+    file = buf;
+    return true;
+}
+
+double Ps4InstallProgress(std::string* outStatus)
+{
+    if (!g_ps4Installing.load(std::memory_order_relaxed)) return -1.0;
+    if (outStatus)
+    {
+        std::lock_guard<std::mutex> g(g_ps4StatusLock);
+        *outStatus = g_ps4StatusText;
+    }
+    return double(g_ps4ProgressPermille.load(std::memory_order_relaxed)) / 1000.0;
+}
+
+bool IsPs4PkgFile(const std::filesystem::path& file)
+{
+    std::FILE* fp = _wfopen(file.c_str(), L"rb");
+    if (!fp) return false;
+    uint8_t magic[4]{};
+    bool ok = std::fread(magic, 1, 4, fp) == 4 &&
+              magic[0] == 0x7F && magic[1] == 'C' && magic[2] == 'N' && magic[3] == 'T';
+    std::fclose(fp);
+    return ok;
+}
+
+// Mode: 0 = DLC + 1080p HD (both), 1 = Magical Masters DLC only, 2 = 1080p HD textures only.
+bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::filesystem::path& gameDir,
+                           int mode, std::string& summary, std::string& error)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path x360Rsb = gameDir / "main.rsb";
+    if (!fs::is_regular_file(x360Rsb, ec))
+    {
+        error = "Base Xbox 360 game is not installed yet (missing game\\main.rsb).";
+        return false;
+    }
+
+    const bool wantDlc = (mode == 0 || mode == 1);
+    const bool wantHd  = (mode == 0 || mode == 2);
+
+    g_ps4Cancel.store(false, std::memory_order_relaxed);
+    g_ps4Installing.store(true, std::memory_order_release);
+    const int prevPrio = GetThreadPriority(GetCurrentThread());
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    struct PrioGuard { int prev; ~PrioGuard() { SetThreadPriority(GetCurrentThread(), prev); } } prioGuard{ prevPrio };
+    SetPs4Status(0.0, "Inspecting PS4 source...");
+
+    const uint64_t tStart = GetTickCount64();
+    fs::path ps4Rsb;
+    bool extractedTemp = false;
+    fs::path tempRsb = gameDir / "hd_textures" / "_ps4_main_tmp.rsb";
+
+    if (fs::is_directory(ps4Input, ec))
+    {
+        if (fs::is_regular_file(ps4Input / "game_data" / "main.rsb", ec)) ps4Rsb = ps4Input / "game_data" / "main.rsb";
+        else if (fs::is_regular_file(ps4Input / "main.rsb", ec)) ps4Rsb = ps4Input / "main.rsb";
+        else { g_ps4Installing.store(false, std::memory_order_release); error = "Selected folder does not contain game_data\\main.rsb or main.rsb."; return false; }
+    }
+    else if (IsPs4PkgFile(ps4Input))
+    {
+        uint64_t bytes = 0;
+        const double pkgWeight = (wantDlc && wantHd) ? 0.20 : 0.30;
+        bool ok = peggle2::ps4::ExtractMainRsbFromFpkg(
+            ps4Input, tempRsb,
+            [pkgWeight](uint64_t done, uint64_t total) {
+                double f = total ? (pkgWeight * double(done) / double(total)) : 0.0;
+                char buf[96];
+                snprintf(buf, sizeof(buf), "Decrypting PS4 fPKG... %llu / %llu MB",
+                         (unsigned long long)(done >> 20), (unsigned long long)(total >> 20));
+                SetPs4Status(f, buf);
+            },
+            &g_ps4Cancel, &bytes, error);
+        if (!ok) { fs::remove(tempRsb, ec); g_ps4Installing.store(false, std::memory_order_release); return false; }
+        ps4Rsb = tempRsb;
+        extractedTemp = true;
+        if (wantDlc)
+        {
+            int nIcons = peggle2::ps4::ExtractDlcTrophyIconsFromPkg(
+                ps4Input, gameDir / "mods" / "magical_masters" / "achievements");
+            if (nIcons > 0)
+                Log("[ps4] Extracted %d official Magical Masters achievement icons from TROPHY00.TRP", nIcons);
+        }
+    }
+    else
+    {
+        ps4Rsb = ps4Input;
+    }
+    const uint64_t tExtracted = GetTickCount64();
+
+    // 1. Optional Magical Masters DLC overlay (mods/magical_masters/main.rsb)
+    fs::path modRsb = gameDir / "mods" / "magical_masters" / "main.rsb";
+    peggle2::ps4::DlcBuildStats dlcStats{};
+    if (wantDlc)
+    {
+        const double baseF = wantHd ? 0.20 : 0.30;
+        const double spanF = wantHd ? 0.35 : 0.70;
+        bool ok = peggle2::ps4::BuildMagicalMastersMod(
+            x360Rsb, ps4Rsb, modRsb,
+            [baseF, spanF](uint32_t step, uint32_t total, const std::string& msg) {
+                double f = baseF + spanF * (total ? double(step) / double(total) : 1.0);
+                SetPs4Status(f, msg);
+            },
+            &g_ps4Cancel, &dlcStats, error);
+        if (!ok)
+        {
+            if (extractedTemp) fs::remove(tempRsb, ec);
+            g_ps4Installing.store(false, std::memory_order_release);
+            return false;
+        }
+        InvalidateMagicalMastersCache();
+    }
+    const uint64_t tDlcDone = GetTickCount64();
+
+    // 2. Optional 1080p HD texture pack (builds against modded RSB if installed, else stock 360 RSB)
+    peggle2::ps4::HdBuildStats hdStats{};
+    if (wantHd)
+    {
+        peggle2::hd::Reset();   // close any open handle to peggle2_hd.pack before replacing it on Windows
+        const fs::path& targetRsb = fs::is_regular_file(modRsb, ec) ? modRsb : x360Rsb;
+        fs::path outPack = gameDir / "hd_textures" / "peggle2_hd.pack";
+        const double baseF = wantDlc ? 0.55 : 0.30;
+        const double spanF = 1.0 - baseF;
+        bool ok = peggle2::ps4::BuildHdPack(
+            targetRsb, ps4Rsb, outPack,
+            [baseF, spanF](uint32_t done, uint32_t total, const std::string& grp) {
+                double f = baseF + spanF * (total ? double(done) / double(total) : 1.0);
+                char buf[128];
+                snprintf(buf, sizeof(buf), "Building 1080p HD atlases (%u/%u): %s", done, total, grp.c_str());
+                SetPs4Status(f, buf);
+            },
+            &g_ps4Cancel, &hdStats, error);
+        if (!ok)
+        {
+            if (extractedTemp) fs::remove(tempRsb, ec);
+            g_ps4Installing.store(false, std::memory_order_release);
+            return false;
+        }
+        peggle2::hd::Reset();
+    }
+
+    if (extractedTemp) fs::remove(tempRsb, ec);
+    g_ps4Installing.store(false, std::memory_order_release);
+    const uint64_t tDone = GetTickCount64();
+
+    char msg[384];
+    if (wantDlc && wantHd)
+    {
+        snprintf(msg, sizeof(msg),
+                 "Installed Magical Masters DLC (%.1f MB, +%u slots) and 1080p HD pack (%u atlases, %u HD sprites, %.1f MB) in %.1fs (fPKG %.1fs, DLC %.1fs, HD %.1fs).",
+                 double(dlcStats.outputBytes) / 1048576.0, dlcStats.slotsAdded,
+                 hdStats.atlasesBuilt, hdStats.spritesReplaced, double(hdStats.packBytes) / 1048576.0,
+                 double(tDone - tStart) / 1000.0, double(tExtracted - tStart) / 1000.0,
+                 double(tDlcDone - tExtracted) / 1000.0, double(tDone - tDlcDone) / 1000.0);
+    }
+    else if (wantDlc)
+    {
+        snprintf(msg, sizeof(msg),
+                 "Installed Magical Masters DLC (%.1f MB, +%u slots) in %.1fs (fPKG %.1fs, DLC %.1fs).",
+                 double(dlcStats.outputBytes) / 1048576.0, dlcStats.slotsAdded,
+                 double(tDone - tStart) / 1000.0, double(tExtracted - tStart) / 1000.0,
+                 double(tDlcDone - tExtracted) / 1000.0);
+    }
+    else
+    {
+        snprintf(msg, sizeof(msg),
+                 "Installed 1080p HD pack (%u atlases, %u HD sprites, %.1f MB) in %.1fs (fPKG %.1fs, HD %.1fs).",
+                 hdStats.atlasesBuilt, hdStats.spritesReplaced, double(hdStats.packBytes) / 1048576.0,
+                 double(tDone - tStart) / 1000.0, double(tExtracted - tStart) / 1000.0,
+                 double(tDone - tDlcDone) / 1000.0);
+    }
+    summary = msg;
+    Log("[ps4] %s", summary.c_str());
+    return true;
+}
+
+bool InstallPs4HdPackFrom(const std::filesystem::path& ps4Input, const std::filesystem::path& gameDir,
+                          std::string& summary, std::string& error)
+{
+    return InstallPs4ContentFrom(ps4Input, gameDir, 0, summary, error);
 }

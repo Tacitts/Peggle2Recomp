@@ -7,6 +7,7 @@
 // The title shows game frames, FPS and the previewed texture.
 #include "runtime.h"
 #include "mouse_aim.h"
+#include "area_nav.h"
 #include "settings_overlay.h"
 bool IntroSkipHidingScreen();   // skip_intro.cpp
 uint64_t TitleScreenSince();    // skip_intro.cpp
@@ -248,15 +249,78 @@ bool CopyGuestDxtBlocks(const GuestTextureInfo& t, uint8_t* dst, uint32_t dstPit
     if (snapshot) base = footprint <= snapshotSize ? snapshot : nullptr;
     else if (uint64_t(t.address) + footprint <= 0xC0000000ull) base = (const uint8_t*)GuestPtr(t.address);
     if (!base) return false;
-    for (uint32_t by = 0; by < bh; by++)
+    // Write-only stores into dst (which may live in a D3D12 write-combined upload heap where
+    // in-place byte-swap reads are ~100x slower than cached RAM).
+    auto swap16x64 = [](uint64_t v) -> uint64_t {
+        return ((v & 0x00FF00FF00FF00FFull) << 8) | ((v >> 8) & 0x00FF00FF00FF00FFull);
+    };
+    const size_t rowBytes = size_t(bw) * bpb;
+    if (!t.tiled)
     {
-        uint8_t* row = dst + size_t(by) * dstPitch;
-        if (!t.tiled) memcpy(row, base + size_t(by) * pitchBlocks * bpb, size_t(bw) * bpb);
-        else
+        for (uint32_t by = 0; by < bh; by++)
+        {
+            const uint8_t* src = base + size_t(by) * pitchBlocks * bpb;
+            uint8_t* row = dst + size_t(by) * dstPitch;
+            if (t.endian == 0)
+            {
+                memcpy(row, src, rowBytes);
+            }
+            else
+            {
+                size_t i = 0;
+                for (; i + 8 <= rowBytes; i += 8)
+                {
+                    uint64_t v;
+                    memcpy(&v, src + i, 8);
+                    v = swap16x64(v);
+                    memcpy(row + i, &v, 8);
+                }
+                for (; i + 2 <= rowBytes; i += 2) { row[i] = src[i + 1]; row[i + 1] = src[i]; }
+            }
+        }
+    }
+    else if (t.endian == 0)
+    {
+        for (uint32_t by = 0; by < bh; by++)
+        {
+            uint8_t* row = dst + size_t(by) * dstPitch;
             for (uint32_t bx = 0; bx < bw; bx++)
                 memcpy(row + size_t(bx) * bpb, base + size_t(TiledOffset(bx, by, pitchBlocks, bpb)) * bpb, bpb);
-        if (t.endian == 1)   // 8in16: swap the bytes of every 16-bit word
-            for (size_t i = 0; i + 1 < size_t(bw) * bpb; i += 2) std::swap(row[i], row[i + 1]);
+        }
+    }
+    else if (bpb == 16)
+    {
+        for (uint32_t by = 0; by < bh; by++)
+        {
+            uint8_t* row = dst + size_t(by) * dstPitch;
+            for (uint32_t bx = 0; bx < bw; bx++)
+            {
+                const uint8_t* src = base + size_t(TiledOffset(bx, by, pitchBlocks, 16)) * 16;
+                uint64_t v0, v1;
+                memcpy(&v0, src, 8);
+                memcpy(&v1, src + 8, 8);
+                v0 = swap16x64(v0);
+                v1 = swap16x64(v1);
+                uint8_t* out = row + size_t(bx) * 16;
+                memcpy(out, &v0, 8);
+                memcpy(out + 8, &v1, 8);
+            }
+        }
+    }
+    else
+    {
+        for (uint32_t by = 0; by < bh; by++)
+        {
+            uint8_t* row = dst + size_t(by) * dstPitch;
+            for (uint32_t bx = 0; bx < bw; bx++)
+            {
+                const uint8_t* src = base + size_t(TiledOffset(bx, by, pitchBlocks, 8)) * 8;
+                uint64_t v;
+                memcpy(&v, src, 8);
+                v = swap16x64(v);
+                memcpy(row + size_t(bx) * 8, &v, 8);
+            }
+        }
     }
     return true;
 }
@@ -732,6 +796,11 @@ namespace
             if (set.shortcuts[kShortcutScreenshot] && vk == set.shortcuts[kShortcutScreenshot])
             {
                 if (!(lp & (1 << 30))) g_screenshotRequested = true;
+                return 0;
+            }
+            if (!OverlayOpen() && AreaNavHandleKeyDown(int(wp), (lp & (1 << 30)) != 0))
+            {
+                MouseAimPadUsed();
                 return 0;
             }
             SetHostKey(int(wp), true);

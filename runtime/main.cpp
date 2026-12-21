@@ -78,6 +78,24 @@ void CallGuest(PPCContext& ctx, uint32_t guestFunc)
     fn(ctx, g_base);
 }
 
+// Reserve 64 KiB of synthetic guest code addresses (16,384 4-byte slots) right after the
+// recompiled image code range for host C++ thunks placed into guest vtables (runtime/dlc/).
+constexpr uint32_t kHostThunkReserve = 0x10000u;
+static std::atomic<uint32_t> g_nextHostThunk{ uint32_t((PPC_CODE_BASE + PPC_CODE_SIZE + 15ull) & ~15ull) };
+
+uint32_t AllocateHostThunk(PPCFunc* fn)
+{
+    constexpr uint32_t kLimit = uint32_t(PPC_CODE_BASE + PPC_CODE_SIZE + kHostThunkReserve);
+    uint32_t addr = g_nextHostThunk.fetch_add(4, std::memory_order_relaxed);
+    if (addr + 4 > kLimit)
+    {
+        Log("[thunk] host thunk table exhausted");
+        return 0;
+    }
+    FuncSlot(addr) = fn;
+    return addr;
+}
+
 // ---- Crash reporting: map a host RIP back to the guest function it belongs to ---------
 static std::vector<std::pair<uintptr_t, uint32_t>> g_hostToGuest;
 
@@ -784,6 +802,23 @@ static int RunMain(int argc, char** argv)
             }
             return PrepareInstall(game);
         }
+        else if ((strcmp(argv[i], "--build-hd") == 0 || strcmp(argv[i], "--build-dlc") == 0 ||
+                  strcmp(argv[i], "--build-hd-only") == 0) && i + 1 < argc)
+        {
+            extern bool InstallPs4ContentFrom(const std::filesystem::path&, const std::filesystem::path&, int, std::string&, std::string&);
+            int mode = (strcmp(argv[i], "--build-dlc") == 0) ? 1 : (strcmp(argv[i], "--build-hd-only") == 0 ? 2 : 0);
+            std::filesystem::path ps4In = std::filesystem::u8path(argv[i + 1]);
+            std::filesystem::path gameDir = FindGameDir(argc, argv);
+            if (gameDir.empty()) gameDir = PortDir() / "game";
+            std::string summary, error;
+            if (InstallPs4ContentFrom(ps4In, gameDir, mode, summary, error))
+            {
+                fprintf(stdout, "%s\n", summary.c_str());
+                return 0;
+            }
+            fprintf(stderr, "ERROR: %s\n", error.c_str());
+            return 1;
+        }
     // Under RecompLauncher, keep the log, logs\ and crash reports in the game's folder whichever
     // folder it was started from (the hidden title-art run keeps its own folder).
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0 && !getenv("PEGGLE2_CAPTURE_TITLE"))
@@ -856,9 +891,9 @@ static int RunMain(int argc, char** argv)
     Log("[boot] image mapped at guest 0x%08zX (0x%X bytes), entry 0x%08zX", image.base, image.size, image.entry_point);
     LoadAchievementsFromImage(xex.data(), xex.size(), image.data.get(), image.base, image.size, XboxLanguageId());
 
-    // Indirect-call table: 8 bytes per guest instruction, right after the image.
+    // Indirect-call table: 8 bytes per guest instruction, right after the image, plus host thunks.
     uint64_t tableStart = PPC_IMAGE_BASE + PPC_IMAGE_SIZE;
-    uint64_t tableSize = PPC_CODE_SIZE * 2;
+    uint64_t tableSize = (PPC_CODE_SIZE + kHostThunkReserve) * 2;
     if (!VirtualAlloc(g_base + tableStart, size_t(tableSize), MEM_COMMIT, PAGE_READWRITE))
     {
         Log("[boot] cannot commit function table");

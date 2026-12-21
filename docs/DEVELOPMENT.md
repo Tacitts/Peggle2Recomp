@@ -462,6 +462,16 @@ GPU data through the `0xC0000000` alias. Built with placeholder reservations
 - The voice engine (XHV) is created during audio setup and reads dashboard voice settings
   for user `0xFF`.
 
+### Magical Masters DLC & 1080p HD Pack (`runtime/ps4/`, `runtime/dlc/`, `runtime/hd_pack.cpp`)
+
+Optional PS4 content from **Peggle 2: Magical Masters Edition** (PlayStation 4, `CUSA00718` / `CUSA00743` full base fPKG or extracted `game_data/main.rsb`) is built entirely in-process in C++ with zero Python or external tools:
+
+- **fPKG / PFS / RSB / RTON / PTX (`runtime/ps4/`):** `fpkg.cpp` validates `param.sfo` (Title ID, category, patch/entitlement detection), decrypts fake-signed (`0000...0000`) AES-128-XTS PFS images via Windows CNG (`bcrypt.lib`), inflates PFSC via zlib, and extracts `game_data/main.rsb` and `TROPHY00.TRP` trophy icons. `dlc_builder.cpp`, `dlc_convert.cpp`, and `dlc_audio.cpp` build the optional overlay `game/mods/magical_masters/main.rsb` (converting 1080p sprites to 720p atlases, merging RTON/JSON/strings/videos, and decoding PS4 ATRAC9 voices/SFX/music in-process via `libavcodec` to big-endian PCM16 Wwise banks). `hd_builder.cpp` builds `game/hd_textures/peggle2_hd.pack` (`P2HD` v1 LZ4-chunked BC3 atlases keyed by XXH3-64) using polite multi-threading (`THREAD_PRIORITY_BELOW_NORMAL`, leaving at least 2 threads free).
+- **CLI build flags:** `Peggle2.exe --build-hd <ps4.pkg|dir>`, `--build-dlc <...>`, and `--build-hd-only <...>`.
+- **Runtime DLC hooks (`runtime/dlc/`):** registers Windy's `PurplePegs` and extended Jimmy `MultiBall` reflection classes (`peggle2_dlc_windy.cpp`, `peggle2_dlc_jimmy.cpp`), 2-row 7-master Select a Master layout + Garden/Spooky costume states 5 & 6 (`peggle2_dlc_master_select.cpp`), and the 6 Magical Masters achievements (`peggle2_dlc_achievements.cpp`). Active state is latched once per session (`MagicalMastersSessionActive()` in `fs.cpp`).
+- **Async 1080p HD texture streaming (`runtime/hd_pack.cpp`, `runtime/draw.cpp`):** textures render immediately at 720p while a background worker untiles, hashes, and LZ4-decodes matching 1080p BC3 atlases (256 MiB RAM LRU cache); `DrainHdUploads()` streams ready atlases in ≤8 MiB per-frame slices so peg-spawn and stage entry stay at 60 fps.
+- **Adventure quick navigation (`runtime/area_nav.cpp`):** bottom world quick-jump bar, click-to-jump, wheel scroll, LB/RB, number keys 1–8, and hold-to-repeat on D-pad / Left Stick / Arrow keys / A & D.
+
 ## Next steps
 
 1. **Play further:** a full playthrough has not been done; later levels, modes and menus may use

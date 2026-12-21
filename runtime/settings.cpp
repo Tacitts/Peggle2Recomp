@@ -127,7 +127,9 @@ void LoadPortSettings()
     if (s.msaa == 3) s.msaa = 2;
     B("graphics.fxaa", s.fxaa);
     I("graphics.anisotropy", s.anisotropy, 1, 16);
+    B("graphics.hd_textures", s.hdTextures);
     B("gameplay.fps60", s.fps60);
+    B("gameplay.magical_masters_dlc", s.magicalMastersDlc);
     B("gameplay.fps_counter", s.fpsCounter);
     B("gameplay.perf_overlay", s.perfOverlay);
     B("gameplay.trial", s.trial);
@@ -184,8 +186,8 @@ bool SavePortSettings()
       << "\nlast_x = " << s.lastX << "\nlast_y = " << s.lastY << "\nlast_width = " << s.lastW << "\nlast_height = " << s.lastH
       << "\nstretch = " << b(s.stretch) << "\nvsync = " << b(s.vsync) << "\n\n";
     o << "[graphics]\nrender_scale = " << s.renderScale << "\nmsaa = " << s.msaa << "\nfxaa = " << b(s.fxaa)
-      << "\nanisotropy = " << s.anisotropy << "\n\n";
-    o << "[gameplay]\nfps60 = " << b(s.fps60) << "\nfps_counter = " << b(s.fpsCounter) << "\nperf_overlay = " << b(s.perfOverlay)
+      << "\nanisotropy = " << s.anisotropy << "\nhd_textures = " << b(s.hdTextures) << "\n\n";
+    o << "[gameplay]\nfps60 = " << b(s.fps60) << "\nmagical_masters_dlc = " << b(s.magicalMastersDlc) << "\nfps_counter = " << b(s.fpsCounter) << "\nperf_overlay = " << b(s.perfOverlay)
       << "\ntrial = " << b(s.trial) << "\nlanguage = " << s.language << "\nskip_intro = " << b(s.skipIntro) << "\n\n";
     o << "[controls]\n";
     for (int i = 0; i < 16; i++)
