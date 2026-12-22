@@ -1,5 +1,6 @@
 // Native C++ PopCap RSB v4 reader & writer ("rsb1" big-endian X360 and "1bsr" little-endian PS4).
 #include "ps4/rsb.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -234,7 +235,7 @@ void RsbArchive::Close()
 bool RsbArchive::Open(const std::filesystem::path& path, std::string& error)
 {
     Close();
-    fp_ = _wfopen(path.c_str(), L"rb");
+    fp_ = peggle2::plat::Fopen(path, "rb");
     if (!fp_) { error = "Could not open RSB archive."; return false; }
 
     uint8_t h[0x70];
@@ -259,7 +260,7 @@ bool RsbArchive::Open(const std::filesystem::path& path, std::string& error)
         return false;
     }
     headBytes.resize(fileOff);
-    _fseeki64(fp_, 0, SEEK_SET);
+    peggle2::plat::Fseek64(fp_, 0, SEEK_SET);
     if (std::fread(headBytes.data(), 1, fileOff, fp_) != fileOff)
     {
         error = "Truncated RSB header tables.";
@@ -385,7 +386,7 @@ bool RsbArchive::ReadRawRange(uint64_t offset, uint8_t* dst, size_t len) const
 {
     std::lock_guard<std::mutex> g(ioLock_);
     if (!fp_) return false;
-    if (_fseeki64(fp_, int64_t(offset), SEEK_SET) != 0) return false;
+    if (peggle2::plat::Fseek64(fp_, int64_t(offset), SEEK_SET) != 0) return false;
     return std::fread(dst, 1, len, fp_) == len;
 }
 
@@ -826,7 +827,7 @@ bool RsbWriter::Write(const std::filesystem::path& outPath, std::string& error) 
     std::filesystem::create_directories(outPath.parent_path(), ec);
     auto tmpPath = outPath;
     tmpPath += L".tmp";
-    std::FILE* out = _wfopen(tmpPath.c_str(), L"wb");
+    std::FILE* out = peggle2::plat::Fopen(tmpPath, "wb");
     if (!out) { error = "Could not create output RSB file."; return false; }
 
     bool ok = (std::fwrite(head.data(), 1, head.size(), out) == head.size());

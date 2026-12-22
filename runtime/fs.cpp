@@ -5,16 +5,22 @@
 //   any other drive (cache:, update:, content drives, ...)     -> <exe dir>\userdata\<drive>
 // (No comment line may end in a backslash: it would continue onto the next line.)
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
 
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <mutex>
 #include <unordered_map>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -58,7 +64,11 @@ constexpr uint32_t kIoDeviceError = 0xC0000185u; // STATUS_IO_DEVICE_ERROR
 struct FileObject : KernelObject
 {
     const char* TypeName() const override { return "File"; }
+#ifdef _WIN32
     HANDLE host = INVALID_HANDLE_VALUE;
+#else
+    int host = -1;
+#endif
     fs::path path;
     std::string guestPath;
     bool directory = false;
@@ -70,6 +80,16 @@ struct FileObject : KernelObject
     std::shared_ptr<const uint8_t> view;
     uint64_t viewSize = 0;
 
+    bool IsOpen() const
+    {
+#ifdef _WIN32
+        return host != INVALID_HANDLE_VALUE;
+#else
+        return host >= 0;
+#endif
+    }
+
+#ifdef _WIN32
     void MapArchive()
     {
         // The title opens main.rsb on several handles. Share one view while
@@ -154,31 +174,96 @@ struct FileObject : KernelObject
         return !transfer.failed;
     }
 
-    BOOL ReadAt(uint64_t offset, void* dst, DWORD length, DWORD& got) const
+    bool ReadAt(uint64_t offset, void* dst, uint32_t length, uint32_t& got, bool& eof) const
     {
+        eof = false;
         if (view)
         {
-            got = offset < viewSize ? DWORD(std::min<uint64_t>(length, viewSize - offset)) : 0;
-            if (!got || CopyArchive(dst, view.get() + offset, got)) return TRUE;
+            got = offset < viewSize ? uint32_t(std::min<uint64_t>(length, viewSize - offset)) : 0;
+            if (!got || CopyArchive(dst, view.get() + offset, got)) return true;
             got = 0;
         }
         OVERLAPPED ov{};
         ov.Offset = DWORD(offset);
         ov.OffsetHigh = DWORD(offset >> 32);
-        return ReadFile(host, dst, length, &got, &ov);
+        DWORD dwGot = 0;
+        BOOL ok = ReadFile(host, dst, length, &dwGot, &ov);
+        got = dwGot;
+        if (!ok && GetLastError() == ERROR_HANDLE_EOF) { eof = true; return true; }
+        return ok != FALSE;
     }
 
     ~FileObject() override
     {
         if (host != INVALID_HANDLE_VALUE) ::CloseHandle(host);
     }
+#else
+    void MapArchive()
+    {
+        static std::mutex lock;
+        static std::weak_ptr<const uint8_t> lastView;
+        static dev_t lastDev = 0;
+        static ino_t lastIno = 0;
+        static uint64_t lastSize = 0;
+        struct stat st{};
+        if (host < 0 || fstat(host, &st) != 0 || st.st_size <= 0) return;
+        viewSize = uint64_t(st.st_size);
+        std::lock_guard<std::mutex> guard(lock);
+        if (auto existing = lastView.lock(); existing &&
+            st.st_dev == lastDev && st.st_ino == lastIno && viewSize == lastSize)
+        {
+            view = std::move(existing);
+            return;
+        }
+        void* data = mmap(nullptr, size_t(viewSize), PROT_READ, MAP_PRIVATE, host, 0);
+        if (data == MAP_FAILED) return;
+        const size_t sz = size_t(viewSize);
+        view.reset(static_cast<const uint8_t*>(data), [sz](const uint8_t* p) {
+            munmap(const_cast<uint8_t*>(p), sz);
+        });
+        lastDev = st.st_dev;
+        lastIno = st.st_ino;
+        lastSize = viewSize;
+        lastView = view;
+    }
+
+    bool ReadAt(uint64_t offset, void* dst, uint32_t length, uint32_t& got, bool& eof) const
+    {
+        eof = false;
+        if (view)
+        {
+            got = offset < viewSize ? uint32_t(std::min<uint64_t>(length, viewSize - offset)) : 0;
+            if (got) memcpy(dst, view.get() + offset, got);
+            if (!got && length) eof = true;
+            return true;
+        }
+        uint32_t total = 0;
+        while (total < length)
+        {
+            ssize_t r = pread(host, static_cast<uint8_t*>(dst) + total, length - total, off_t(offset + total));
+            if (r < 0)
+            {
+                if (errno == EINTR) continue;
+                got = total;
+                return false;
+            }
+            if (r == 0) { eof = true; break; }
+            total += uint32_t(r);
+        }
+        got = total;
+        return true;
+    }
+
+    ~FileObject() override
+    {
+        if (host >= 0) ::close(host);
+    }
+#endif
 };
 
 fs::path UserDataDir()
 {
-    char exe[MAX_PATH];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    return fs::path(exe).parent_path() / "userdata";
+    return peggle2::plat::ExecutableDir() / "userdata";
 }
 
 static std::string LowerStr(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
@@ -214,6 +299,7 @@ namespace
     std::mutex g_dlcCacheLock;
     bool g_dlcCacheValid = false;
     bool g_dlcCacheInstalled = false;
+    uint32_t g_dlcCacheVersion = 0;
     fs::path g_dlcCacheHint;
     std::atomic<int> g_dlcSessionState{ -1 };   // -1 = unlatched, 0 = vanilla, 1 = Magical Masters DLC
     fs::path FindMagicalMastersModPath(const fs::path& hintDir)
@@ -224,6 +310,22 @@ namespace
         if (fs::is_regular_file(p, ec)) return p;
         return {};
     }
+    uint32_t ReadDlcVersionFile(const fs::path& modRsb)
+    {
+        std::ifstream f(modRsb.parent_path() / "dlc_version.txt");
+        uint32_t v = 0;
+        if (f && (f >> v) && v >= 1) return v;
+        return 1;   // pre-versioning install (e.g. v0.5.0)
+    }
+    void EnsureDlcCacheLocked(const fs::path& effDir)
+    {
+        if (g_dlcCacheValid && g_dlcCacheHint == effDir) return;
+        const fs::path modRsb = FindMagicalMastersModPath(effDir);
+        g_dlcCacheHint = effDir;
+        g_dlcCacheInstalled = !modRsb.empty();
+        g_dlcCacheVersion = g_dlcCacheInstalled ? ReadDlcVersionFile(modRsb) : 0;
+        g_dlcCacheValid = true;
+    }
 }
 
 void InvalidateMagicalMastersCache()
@@ -232,37 +334,98 @@ void InvalidateMagicalMastersCache()
     g_dlcCacheValid = false;
 }
 
-bool MagicalMastersInstalled(const std::filesystem::path& hintDir)
+uint32_t MagicalMastersDlcVersion(const std::filesystem::path& hintDir)
 {
     const fs::path effDir = !hintDir.empty() ? hintDir : (!g_gameDir.empty() ? g_gameDir : (PortDir() / "game"));
-    {
-        std::lock_guard<std::mutex> g(g_dlcCacheLock);
-        if (g_dlcCacheValid && g_dlcCacheHint == effDir)
-            return g_dlcCacheInstalled;
-    }
-    const bool found = !FindMagicalMastersModPath(effDir).empty();
     std::lock_guard<std::mutex> g(g_dlcCacheLock);
-    g_dlcCacheHint = effDir;
-    g_dlcCacheInstalled = found;
-    g_dlcCacheValid = true;
-    return found;
+    EnsureDlcCacheLocked(effDir);
+    return g_dlcCacheVersion;
+}
+
+bool MagicalMastersInstalled(const std::filesystem::path& hintDir)
+{
+    return MagicalMastersDlcVersion(hintDir) > 0;
+}
+
+bool MagicalMastersDlcNeedsUpdate(const std::filesystem::path& hintDir)
+{
+    uint32_t v = MagicalMastersDlcVersion(hintDir);
+    return v > 0 && v < kMagicalMastersDlcVersion;
+}
+
+bool MagicalMastersDlcIncompatible(const std::filesystem::path& hintDir)
+{
+    uint32_t v = MagicalMastersDlcVersion(hintDir);
+    return v > 0 && v < kMinMagicalMastersDlcVersion;
 }
 
 bool MagicalMastersActive(const std::filesystem::path& hintDir)
 {
-    return GetSettings().magicalMastersDlc && MagicalMastersInstalled(hintDir);
+    return GetSettings().magicalMastersDlc && MagicalMastersInstalled(hintDir) && !MagicalMastersDlcIncompatible(hintDir);
 }
 
 bool MagicalMastersSessionActive()
 {
     int state = g_dlcSessionState.load(std::memory_order_acquire);
     if (state >= 0) return state != 0;
-    const bool active = GetSettings().magicalMastersDlc && MagicalMastersInstalled();
+    const uint32_t ver = MagicalMastersDlcVersion();
+    bool active = false;
+    if (GetSettings().magicalMastersDlc && ver > 0)
+    {
+        if (ver < kMinMagicalMastersDlcVersion)
+        {
+            Log("[fs] Magical Masters DLC v%u is incompatible (minimum v%u); falling back to base Xbox 360 game until reinstalled",
+                ver, kMinMagicalMastersDlcVersion);
+        }
+        else
+        {
+            active = true;
+            if (ver < kMagicalMastersDlcVersion)
+                Log("[fs] Magical Masters DLC v%u is older than current v%u (reinstall DLC recommended for restored PS4 animations, Peg Party levels & fixed talkbox text)",
+                    ver, kMagicalMastersDlcVersion);
+        }
+    }
     int expected = -1;
     if (g_dlcSessionState.compare_exchange_strong(expected, active ? 1 : 0, std::memory_order_acq_rel))
         return active;
     return expected != 0;
 }
+
+#ifndef _WIN32
+// Resolve backslash-separated guest subpath case-insensitively under `root` on POSIX filesystems.
+static fs::path ResolveGuestSubpath(const fs::path& root, const std::string& guestRel)
+{
+    if (guestRel.empty()) return root;
+    fs::path cur = root;
+    size_t pos = 0;
+    std::error_code ec;
+    while (pos < guestRel.size())
+    {
+        size_t sep = guestRel.find('\\', pos);
+        std::string comp = (sep == std::string::npos) ? guestRel.substr(pos) : guestRel.substr(pos, sep - pos);
+        pos = (sep == std::string::npos) ? guestRel.size() : sep + 1;
+        if (comp.empty() || comp == ".") continue;
+        fs::path direct = cur / comp;
+        if (fs::exists(direct, ec)) { cur = std::move(direct); continue; }
+        std::string want = LowerStr(comp);
+        bool matched = false;
+        if (fs::is_directory(cur, ec))
+        {
+            for (const auto& entry : fs::directory_iterator(cur, ec))
+            {
+                if (LowerStr(entry.path().filename().string()) == want)
+                {
+                    cur = entry.path();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) cur = std::move(direct);
+    }
+    return cur;
+}
+#endif
 
 // Translate a guest path to a host path. Returns empty on unknown device.
 static fs::path MapGuestPath(const std::string& guest, bool* readOnly)
@@ -292,7 +455,11 @@ static fs::path MapGuestPath(const std::string& guest, bool* readOnly)
                     return modRsb;
                 }
             }
+#ifdef _WIN32
             return rest.empty() ? g_gameDir : g_gameDir / rest;
+#else
+            return ResolveGuestSubpath(g_gameDir, rest);
+#endif
         }
     }
     size_t colon = p.find(':');
@@ -306,7 +473,11 @@ static fs::path MapGuestPath(const std::string& guest, bool* readOnly)
             dir = UserDataDir() / drive;
         std::error_code ec;
         fs::create_directories(dir, ec);
+#ifdef _WIN32
         return rest.empty() ? dir : dir / rest;
+#else
+        return ResolveGuestSubpath(dir, rest);
+#endif
     }
     return {};
 }
@@ -332,7 +503,15 @@ static std::string ObjectAttributesPath(uint32_t oa)
     return path;
 }
 
+#ifdef _WIN32
 static uint64_t ToU64(FILETIME ft) { return (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; }
+#else
+static uint64_t UnixTimeToFileTime(time_t sec)
+{
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ull;
+    return uint64_t(sec) * 10000000ull + kEpochDiff100ns;
+}
+#endif
 
 static void SetIosb(uint32_t iosb, uint32_t status, uint32_t info)
 {
@@ -344,6 +523,7 @@ static void SetIosb(uint32_t iosb, uint32_t status, uint32_t info)
 // FILE_NETWORK_OPEN_INFORMATION: 4 x u64 times, u64 alloc, u64 eof, u32 attributes, u32 pad
 static bool WriteNetworkOpenInfo(const fs::path& p, uint32_t out)
 {
+#ifdef _WIN32
     WIN32_FILE_ATTRIBUTE_DATA d;
     if (!GetFileAttributesExW(p.wstring().c_str(), GetFileExInfoStandard, &d)) return false;
     uint64_t size = (uint64_t(d.nFileSizeHigh) << 32) | d.nFileSizeLow;
@@ -352,6 +532,16 @@ static bool WriteNetworkOpenInfo(const fs::path& p, uint32_t out)
     Store64(out + 0x08, ToU64(d.ftLastAccessTime));
     Store64(out + 0x10, ToU64(d.ftLastWriteTime));
     Store64(out + 0x18, ToU64(d.ftLastWriteTime));
+#else
+    struct stat st{};
+    if (stat(p.string().c_str(), &st) != 0) return false;
+    uint64_t size = S_ISDIR(st.st_mode) ? 0 : uint64_t(st.st_size);
+    bool dir = S_ISDIR(st.st_mode);
+    Store64(out + 0x00, UnixTimeToFileTime(st.st_ctime));
+    Store64(out + 0x08, UnixTimeToFileTime(st.st_atime));
+    Store64(out + 0x10, UnixTimeToFileTime(st.st_mtime));
+    Store64(out + 0x18, UnixTimeToFileTime(st.st_mtime));
+#endif
     Store64(out + 0x20, (size + 0xFFF) & ~0xFFFull);
     Store64(out + 0x28, size);
     Store32(out + 0x30, dir ? 0x10 : 0x80);
@@ -403,6 +593,7 @@ static uint32_t OpenFile(uint32_t handleOut, uint32_t access, uint32_t oa, uint3
                 return STATUS_ACCESS_DENIED;
             }
         }
+#ifdef _WIN32
         DWORD hostDisp;
         switch (disposition)
         {
@@ -432,7 +623,39 @@ static uint32_t OpenFile(uint32_t handleOut, uint32_t access, uint32_t oa, uint3
             SetIosb(iosb, st, 0);
             return st;
         }
-        if (readOnly && _wcsicmp(host.filename().c_str(), L"main.rsb") == 0)
+#else
+        int flags = (readOnly || !wantWrite) ? O_RDONLY : O_RDWR;
+        if (!readOnly)
+        {
+            switch (disposition)
+            {
+            case 0: flags |= O_CREAT | O_TRUNC; break;
+            case 1: break;
+            case 2: flags |= O_CREAT | O_EXCL; break;
+            case 3: flags |= O_CREAT; break;
+            case 4: flags |= O_TRUNC; break;
+            default: flags |= O_CREAT | O_TRUNC; break;
+            }
+        }
+        if (!exists && !(flags & O_CREAT))
+        {
+            Log("[fs] %s %s -> not found", api, guest.c_str());
+            SetIosb(iosb, STATUS_OBJECT_NAME_NOT_FOUND, 0);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        if (!readOnly) fs::create_directories(host.parent_path(), ec);
+        obj->host = ::open(host.string().c_str(), flags, 0644);
+        if (obj->host < 0)
+        {
+            int err = errno;
+            uint32_t st = err == EEXIST ? STATUS_OBJECT_NAME_COLLISION :
+                          err == ENOTDIR ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
+            Log("[fs] %s %s -> host error %d", api, guest.c_str(), err);
+            SetIosb(iosb, st, 0);
+            return st;
+        }
+#endif
+        if (readOnly && peggle2::plat::StrCaseEq(host.filename().string().c_str(), "main.rsb"))
         {
             obj->MapArchive();
             Log("[fs] main.rsb: %s", obj->view ? "mapped" : "using ReadFile");
@@ -494,7 +717,7 @@ IMPORT(NtReadFile)
 {
     auto f = LookupHandleAs<FileObject>(ctx.r3.u32);
     uint32_t iosb = ctx.r7.u32, buffer = ctx.r8.u32, length = ctx.r9.u32, offsetPtr = ctx.r10.u32;
-    if (!f || f->host == INVALID_HANDLE_VALUE)
+    if (!f || !f->IsOpen())
     {
         SetIosb(iosb, STATUS_INVALID_HANDLE, 0);
         ctx.r3.u64 = STATUS_INVALID_HANDLE;
@@ -506,14 +729,14 @@ IMPORT(NtReadFile)
         uint64_t o = Load64(offsetPtr);
         if (o != 0xFFFFFFFFFFFFFFFEull) offset = o; // FILE_USE_FILE_POINTER_POSITION
     }
-    DWORD got = 0;
+    uint32_t got = 0;
+    bool eof = false;
     static const bool trace = getenv("PEGGLE2_IO_LOG") != nullptr;
     const auto start = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    BOOL ok = f->ReadAt(offset, GuestPtr(buffer), length, got);
-    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    bool ok = f->ReadAt(offset, GuestPtr(buffer), length, got, eof);
     if (trace) IoTiming("read", *f, got, start);
     uint32_t status = STATUS_SUCCESS;
-    if (!ok && error != ERROR_HANDLE_EOF)
+    if (!ok)
     {
         status = kIoDeviceError;
         got = 0;
@@ -534,7 +757,7 @@ IMPORT(NtReadFileScatter)
 {
     auto f = LookupHandleAs<FileObject>(ctx.r3.u32);
     uint32_t iosb = ctx.r7.u32, segs = ctx.r8.u32, length = ctx.r9.u32, offsetPtr = ctx.r10.u32;
-    if (!f || f->host == INVALID_HANDLE_VALUE) { SetIosb(iosb, STATUS_INVALID_HANDLE, 0); ctx.r3.u64 = STATUS_INVALID_HANDLE; return; }
+    if (!f || !f->IsOpen()) { SetIosb(iosb, STATUS_INVALID_HANDLE, 0); ctx.r3.u64 = STATUS_INVALID_HANDLE; return; }
     uint64_t offset = offsetPtr ? Load64(offsetPtr) : f->position.load();
     if (offset == 0xFFFFFFFFFFFFFFFEull) offset = f->position.load();
     static const bool trace = getenv("PEGGLE2_IO_LOG") != nullptr;
@@ -545,14 +768,15 @@ IMPORT(NtReadFileScatter)
     {
         uint32_t page = uint32_t(Load64(segs + i * 8));
         uint32_t chunk = std::min<uint32_t>(0x1000, length - total);
-        DWORD got = 0;
-        if (!f->ReadAt(offset + total, GuestPtr(page), chunk, got))
+        uint32_t got = 0;
+        bool eof = false;
+        if (!f->ReadAt(offset + total, GuestPtr(page), chunk, got, eof))
         {
-            if (GetLastError() != ERROR_HANDLE_EOF) status = kIoDeviceError;
+            status = kIoDeviceError;
             break;
         }
         total += got;
-        if (got < chunk) break;
+        if (got < chunk || eof) break;
     }
     if (trace) IoTiming("scatter", *f, total, start);
     if (total || status == STATUS_SUCCESS) f->position = offset + total;
@@ -566,19 +790,36 @@ IMPORT(NtWriteFile)
 {
     auto f = LookupHandleAs<FileObject>(ctx.r3.u32);
     uint32_t iosb = ctx.r7.u32, buffer = ctx.r8.u32, length = ctx.r9.u32, offsetPtr = ctx.r10.u32;
-    if (!f || f->host == INVALID_HANDLE_VALUE) { SetIosb(iosb, STATUS_INVALID_HANDLE, 0); ctx.r3.u64 = STATUS_INVALID_HANDLE; return; }
+    if (!f || !f->IsOpen()) { SetIosb(iosb, STATUS_INVALID_HANDLE, 0); ctx.r3.u64 = STATUS_INVALID_HANDLE; return; }
     uint64_t offset = f->position;
     if (offsetPtr)
     {
         uint64_t o = Load64(offsetPtr);
         if (o != 0xFFFFFFFFFFFFFFFEull) offset = o;
     }
+    uint32_t wrote = 0;
+    auto t0 = std::chrono::steady_clock::now();
+#ifdef _WIN32
     OVERLAPPED ov{};
     ov.Offset = DWORD(offset);
     ov.OffsetHigh = DWORD(offset >> 32);
-    DWORD wrote = 0;
-    auto t0 = std::chrono::steady_clock::now();
-    BOOL ok = WriteFile(f->host, GuestPtr(buffer), length, &wrote, &ov);
+    DWORD dwWrote = 0;
+    bool ok = WriteFile(f->host, GuestPtr(buffer), length, &dwWrote, &ov) != FALSE;
+    wrote = dwWrote;
+#else
+    bool ok = true;
+    while (wrote < length)
+    {
+        ssize_t w = pwrite(f->host, GuestPtr(buffer) + wrote, length - wrote, off_t(offset + wrote));
+        if (w < 0)
+        {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        wrote += uint32_t(w);
+    }
+#endif
     IoTiming("write", *f, length, t0);
     f->position = offset + wrote;
     SetIosb(iosb, ok ? STATUS_SUCCESS : STATUS_ACCESS_DENIED, wrote);
@@ -588,10 +829,14 @@ IMPORT(NtWriteFile)
 
 IMPORT(NtFlushBuffersFile)
 {
-    if (auto f = LookupHandleAs<FileObject>(ctx.r3.u32); f && f->host != INVALID_HANDLE_VALUE)
+    if (auto f = LookupHandleAs<FileObject>(ctx.r3.u32); f && f->IsOpen())
     {
         auto t0 = std::chrono::steady_clock::now();
+#ifdef _WIN32
         FlushFileBuffers(f->host);
+#else
+        fsync(f->host);
+#endif
         IoTiming("flush", *f, 0, t0);
     }
     ctx.r3.u64 = STATUS_SUCCESS;
@@ -599,9 +844,15 @@ IMPORT(NtFlushBuffersFile)
 
 static uint64_t HostFileSize(const FileObject& f)
 {
+#ifdef _WIN32
     LARGE_INTEGER sz{};
     if (f.host != INVALID_HANDLE_VALUE) GetFileSizeEx(f.host, &sz);
     return uint64_t(sz.QuadPart);
+#else
+    struct stat st{};
+    if (f.host >= 0 && fstat(f.host, &st) == 0) return uint64_t(st.st_size);
+    return 0;
+#endif
 }
 
 // NtQueryInformationFile(handle, IO_STATUS_BLOCK*, buffer, length, class)
@@ -668,12 +919,16 @@ IMPORT(NtSetInformationFile)
         break;
     case 20: // FileEndOfFileInformation
     case 19: // FileAllocationInformation
-        if (f->host != INVALID_HANDLE_VALUE)
+        if (f->IsOpen())
         {
+#ifdef _WIN32
             LARGE_INTEGER li;
             li.QuadPart = LONGLONG(Load64(in));
             SetFilePointerEx(f->host, li, nullptr, FILE_BEGIN);
             SetEndOfFile(f->host);
+#else
+            (void)ftruncate(f->host, off_t(Load64(in)));
+#endif
         }
         break;
     case 13: // FileDispositionInformation (delete on close): ignored for now

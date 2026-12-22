@@ -34,10 +34,12 @@
 #include <zlib.h>
 #endif
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include "platform.h"
+#ifdef _WIN32
 #include <mmsystem.h>
+#else
+extern void PlayWavMemoryAsync(const uint8_t* wav, size_t len, float gain);
+#endif
 
 namespace
 {
@@ -96,7 +98,7 @@ namespace
         {
             unsigned id = 0;
             long long t = 0;
-            if (sscanf_s(line.c_str(), "%u = %lld", &id, &t) == 2 && t != 0) g_allUnlocks[id] = t;
+            if (std::sscanf(line.c_str(), "%u = %lld", &id, &t) == 2 && t != 0) g_allUnlocks[id] = t;
         }
         for (auto& d : g_defs)
             if (auto it = g_allUnlocks.find(d.id); it != g_allUnlocks.end()) d.unlockedAt = it->second;
@@ -415,6 +417,7 @@ namespace
     {
         const Settings& s = GetSettings();
         if (s.popupVolume <= 0) return;
+#ifdef _WIN32
         static std::mutex soundLock;
         static std::vector<uint8_t> sound;   // must stay alive while it plays (SND_ASYNC)
         std::lock_guard<std::mutex> lk(soundLock);
@@ -427,6 +430,19 @@ namespace
         }
         if (sound.size() < 44) sound = Chime(s.popupVolume);
         PlaySoundW((LPCWSTR)sound.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+#else
+        std::vector<uint8_t> sound;
+        bool custom = false;
+        if (!s.popupSound.empty())
+        {
+            std::ifstream f(std::filesystem::u8path(s.popupSound), std::ios::binary);
+            sound.assign(std::istreambuf_iterator<char>(f), {});
+            custom = sound.size() >= 44;
+        }
+        if (!custom) sound = Chime(s.popupVolume);
+        float gain = custom ? (std::clamp(s.popupVolume, 0, 100) / 100.0f) : 1.0f;
+        ::PlayWavMemoryAsync(sound.data(), sound.size(), gain);
+#endif
     }
 }
 

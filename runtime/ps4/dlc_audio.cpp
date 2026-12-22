@@ -20,8 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 
 #ifdef PEGGLE2_HAVE_FFMPEG
 extern "C" {
@@ -1378,7 +1377,7 @@ bool AddPs4SoundAndMusic(const RsbArchive& x360,
             for (unsigned t = 0; t < nThreads; ++t)
             {
                 threads.emplace_back([&]() {
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    peggle2::plat::SetCurrentThreadBelowNormal();
                     while (true)
                     {
                         if (cb.cancel && cb.cancel->load(std::memory_order_relaxed)) return;
@@ -1534,7 +1533,7 @@ bool AddPs4SoundAndMusic(const RsbArchive& x360,
             for (unsigned t = 0; t < nThreads; ++t)
             {
                 threads.emplace_back([&]() {
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    peggle2::plat::SetCurrentThreadBelowNormal();
                     while (true)
                     {
                         if (cb.cancel && cb.cancel->load(std::memory_order_relaxed)) return;

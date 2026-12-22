@@ -1,0 +1,116 @@
+name: Build (Windows, Linux, macOS)
+
+on:
+  push:
+    branches: [ main, linux-macos-port ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build cmake pkg-config \
+            libsdl2-dev libvulkan-dev libavcodec-dev libavutil-dev zlib1g-dev
+
+      - name: Configure & Build
+        run: |
+          cmake -S runtime -B build/linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build/linux
+
+      - name: Package Linux artifact
+        run: |
+          mkdir -p dist/Peggle2-linux-x64
+          cp build/linux/Peggle2 dist/Peggle2-linux-x64/
+          cp build/linux/libdxcompiler.so dist/Peggle2-linux-x64/
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md dist/Peggle2-linux-x64/
+          tar -C dist -czf Peggle2-linux-x64.tar.gz Peggle2-linux-x64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Peggle2-linux-x64
+          path: Peggle2-linux-x64.tar.gz
+
+  macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies (Homebrew)
+        run: |
+          brew install ninja cmake pkg-config sdl2 molten-vk vulkan-headers vulkan-loader ffmpeg zlib dylibbundler
+
+      - name: Configure & Build
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}"
+          cmake -S runtime -B build/macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+            -DVulkan_INCLUDE_DIR="${BREW_PREFIX}/include" \
+            -DVulkan_LIBRARY="${BREW_PREFIX}/lib/libvulkan.dylib"
+          cmake --build build/macos
+
+      - name: Package macOS .app bundle
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          APP="dist/Peggle2.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources/vulkan/icd.d"
+          cp build/macos/Peggle2 "${APP}/Contents/MacOS/Peggle2-bin"
+          cp build/macos/libdxcompiler.dylib "${APP}/Contents/MacOS/"
+          cp "${BREW_PREFIX}/lib/libMoltenVK.dylib" "${APP}/Contents/Frameworks/"
+          dylibbundler -od -b -x "${APP}/Contents/MacOS/Peggle2-bin" \
+            -d "${APP}/Contents/Frameworks" \
+            -p "@executable_path/../Frameworks/"
+          cat > "${APP}/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
+          {
+            "file_format_version": "1.0.0",
+            "ICD": {
+              "library_path": "../../../Frameworks/libMoltenVK.dylib",
+              "api_version": "1.2.0",
+              "is_portability_driver": true
+            }
+          }
+          EOF
+          cat > "${APP}/Contents/MacOS/Peggle2" << 'EOF'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          export VK_ICD_FILENAMES="${DIR}/../Resources/vulkan/icd.d/MoltenVK_icd.json"
+          export VK_DRIVER_FILES="${DIR}/../Resources/vulkan/icd.d/MoltenVK_icd.json"
+          exec "${DIR}/Peggle2-bin" "$@"
+          EOF
+          chmod +x "${APP}/Contents/MacOS/Peggle2"
+          cat > "${APP}/Contents/Info.plist" << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>Peggle2</string>
+            <key>CFBundleIdentifier</key><string>com.peggle2recomp.peggle2</string>
+            <key>CFBundleName</key><string>Peggle 2</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleVersion</key><string>1.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "${APP}"
+          cp README.md LICENSE THIRD_PARTY_LICENSES.md dist/
+          (cd dist && zip -r ../Peggle2-macos-arm64.zip Peggle2.app README.md LICENSE THIRD_PARTY_LICENSES.md)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Peggle2-macos-arm64
+          path: Peggle2-macos-arm64.zip

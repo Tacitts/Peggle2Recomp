@@ -7,6 +7,7 @@
 #define _UNICODE
 #endif
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
 #include "achievements.h"
 #include "hd_pack.h"
@@ -22,10 +23,9 @@
 #include <thread>
 #include <vector>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifdef _WIN32
 #include <commdlg.h>
+#endif
 
 namespace
 {
@@ -216,11 +216,12 @@ namespace
 
 // Ask for the package file (the system's file picker). The settings overlay then installs it
 // with InstallGamePackageFrom and shows InstallProgress.
-bool PickGamePackage(HWND owner, std::filesystem::path& chosen)
+bool PickGamePackage(void* owner, std::filesystem::path& chosen)
 {
+#ifdef _WIN32
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn{ sizeof(ofn) };
-    ofn.hwndOwner = owner;
+    ofn.hwndOwner = static_cast<HWND>(owner);
     ofn.lpstrTitle = L"Choose your Peggle 2 package (Xbox 360 content folder 58411436\\000D0000)";
     ofn.lpstrFilter = L"Xbox 360 package (all files)\0*.*\0";
     ofn.lpstrFile = file;
@@ -229,6 +230,10 @@ bool PickGamePackage(HWND owner, std::filesystem::path& chosen)
     if (!GetOpenFileNameW(&ofn)) return false;
     chosen = file;
     return true;
+#else
+    (void)owner;
+    return peggle2::plat::PickFilePosix("Choose your Peggle 2 Xbox 360 package", chosen);
+#endif
 }
 
 // RecompLauncher's setup step: `Peggle2.exe --prepare --game=<package or folder>`. No window and
@@ -290,7 +295,7 @@ int PrepareInstall(const std::filesystem::path& input)
         uint64_t total = 0, done = 0;
         for (auto& e : fs::recursive_directory_iterator(input, ec)) if (e.is_regular_file(ec)) total += e.file_size(ec);
         PrintProgress(0, "Copying the game files");
-        auto last = GetTickCount64();
+        auto last = peggle2::plat::TickMs();
         for (auto& e : fs::recursive_directory_iterator(input, ec))
         {
             fs::path dst = out / fs::relative(e.path(), input, ec);
@@ -299,7 +304,7 @@ int PrepareInstall(const std::filesystem::path& input)
             if (!fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec))
                 return FailPrepare("Could not copy " + e.path().filename().string() + " into the game folder (" + ec.message() + ").");
             done += e.file_size(ec);
-            if (GetTickCount64() - last > 500) { PrintProgress(double(done) / std::max<uint64_t>(total, 1), "Copying the game files"); last = GetTickCount64(); }
+            if (peggle2::plat::TickMs() - last > 500) { PrintProgress(double(done) / std::max<uint64_t>(total, 1), "Copying the game files"); last = peggle2::plat::TickMs(); }
         }
     }
     else
@@ -312,7 +317,7 @@ int PrepareInstall(const std::filesystem::path& input)
         std::thread worker(Extract, input, out);
         while (!g_finished)
         {
-            Sleep(500);
+            peggle2::plat::SleepMs(500);
             PrintProgress(double(g_done.load()) / double(std::max<uint64_t>(g_total.load(), 1)), "Installing the game from your package");
         }
         worker.join();
@@ -383,12 +388,13 @@ bool IsPs4InstallRunning()
     return g_ps4Installing.load(std::memory_order_acquire);
 }
 
-bool PickPs4Package(HWND owner, std::filesystem::path& file)
+bool PickPs4Package(void* owner, std::filesystem::path& file)
 {
+#ifdef _WIN32
     wchar_t buf[MAX_PATH] = {};
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = owner;
+    ofn.hwndOwner = static_cast<HWND>(owner);
     ofn.lpstrFilter = L"PS4 fPKG or main.rsb (*.pkg;*.rsb)\0*.pkg;*.rsb\0All files (*.*)\0*.*\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
@@ -397,6 +403,10 @@ bool PickPs4Package(HWND owner, std::filesystem::path& file)
     if (!GetOpenFileNameW(&ofn)) return false;
     file = buf;
     return true;
+#else
+    (void)owner;
+    return peggle2::plat::PickFilePosix("Select PS4 Peggle 2 fPKG or main.rsb", file, "PS4 fPKG or main.rsb", "*.pkg *.rsb");
+#endif
 }
 
 double Ps4InstallProgress(std::string* outStatus)
@@ -412,7 +422,7 @@ double Ps4InstallProgress(std::string* outStatus)
 
 bool IsPs4PkgFile(const std::filesystem::path& file)
 {
-    std::FILE* fp = _wfopen(file.c_str(), L"rb");
+    std::FILE* fp = peggle2::plat::Fopen(file, "rb");
     if (!fp) return false;
     uint8_t magic[4]{};
     bool ok = std::fread(magic, 1, 4, fp) == 4 &&
@@ -439,12 +449,16 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
 
     g_ps4Cancel.store(false, std::memory_order_relaxed);
     g_ps4Installing.store(true, std::memory_order_release);
+#ifdef _WIN32
     const int prevPrio = GetThreadPriority(GetCurrentThread());
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     struct PrioGuard { int prev; ~PrioGuard() { SetThreadPriority(GetCurrentThread(), prev); } } prioGuard{ prevPrio };
+#else
+    peggle2::plat::SetCurrentThreadBelowNormal();
+#endif
     SetPs4Status(0.0, "Inspecting PS4 source...");
 
-    const uint64_t tStart = GetTickCount64();
+    const uint64_t tStart = peggle2::plat::TickMs();
     fs::path ps4Rsb;
     bool extractedTemp = false;
     fs::path tempRsb = gameDir / "hd_textures" / "_ps4_main_tmp.rsb";
@@ -484,7 +498,7 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
     {
         ps4Rsb = ps4Input;
     }
-    const uint64_t tExtracted = GetTickCount64();
+    const uint64_t tExtracted = peggle2::plat::TickMs();
 
     // 1. Optional Magical Masters DLC overlay (mods/magical_masters/main.rsb)
     fs::path modRsb = gameDir / "mods" / "magical_masters" / "main.rsb";
@@ -506,9 +520,13 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
             g_ps4Installing.store(false, std::memory_order_release);
             return false;
         }
+        {
+            std::ofstream vf(modRsb.parent_path() / "dlc_version.txt", std::ios::trunc);
+            if (vf) vf << kMagicalMastersDlcVersion << "\n";
+        }
         InvalidateMagicalMastersCache();
     }
-    const uint64_t tDlcDone = GetTickCount64();
+    const uint64_t tDlcDone = peggle2::plat::TickMs();
 
     // 2. Optional 1080p HD texture pack (builds against modded RSB if installed, else stock 360 RSB)
     peggle2::ps4::HdBuildStats hdStats{};
@@ -539,7 +557,7 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
 
     if (extractedTemp) fs::remove(tempRsb, ec);
     g_ps4Installing.store(false, std::memory_order_release);
-    const uint64_t tDone = GetTickCount64();
+    const uint64_t tDone = peggle2::plat::TickMs();
 
     char msg[384];
     if (wantDlc && wantHd)

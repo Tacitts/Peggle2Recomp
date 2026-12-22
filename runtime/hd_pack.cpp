@@ -17,8 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
@@ -132,7 +131,7 @@ void OpenLocked()
         g_openTried.store(true, std::memory_order_release);
         return;
     }
-    g_file = _wfopen(path.c_str(), L"rb");
+    g_file = peggle2::plat::Fopen(path, "rb");
     if (!g_file)
     {
         g_packAvailable.store(false, std::memory_order_release);
@@ -266,7 +265,7 @@ bool ReadLocked(const Entry& entry, uint8_t* out, size_t bytes)
     if (!g_file || bytes != entry.raw_bytes) return false;
     auto started = std::chrono::steady_clock::now();
     g_sizes.resize(entry.chunks);
-    if (_fseeki64(g_file, int64_t(entry.offset), SEEK_SET) != 0 ||
+    if (peggle2::plat::Fseek64(g_file, int64_t(entry.offset), SEEK_SET) != 0 ||
         std::fread(g_sizes.data(), 4, entry.chunks, g_file) != entry.chunks)
     {
         CloseLocked("failed reading chunk table");
@@ -320,7 +319,7 @@ bool ReadLocked(const Entry& entry, uint8_t* out, size_t bytes)
 
 void WorkerLoop()
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    peggle2::plat::SetCurrentThreadBelowNormal();
     std::vector<uint8_t> untileScratch;
     while (true)
     {

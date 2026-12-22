@@ -6,6 +6,7 @@
 // the calling; the frames of all clients for one tick are summed, downmixed to stereo and
 // played through WASAPI (shared mode, Windows converts the rate if the device isn't 48 kHz).
 #include "runtime.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,12 +19,13 @@
 #include <thread>
 #include <vector>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifdef _WIN32
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <wrl/client.h>
+#else
+#include <SDL.h>
+#endif
 
 // ---- Host output (WASAPI) ------------------------------------------------------------------------
 namespace
@@ -193,12 +195,12 @@ namespace
             return size_t(std::floor((maxPos - phase) / step)) + 1;
         }
 
-        UINT32 Process(float* dst, UINT32 maxOut, bool muted)
+        uint32_t Process(float* dst, uint32_t maxOut, bool muted)
         {
             if (outRate == kRate)
             {
                 std::lock_guard<std::mutex> g(g_outLock);
-                return static_cast<UINT32>(g_out.Pop(muted ? nullptr : dst, maxOut));
+                return static_cast<uint32_t>(g_out.Pop(muted ? nullptr : dst, maxOut));
             }
             size_t needTotal = size_t(std::ceil(phase + double(maxOut) * step)) + size_t(kHalf * 2) + 2;
             {
@@ -215,7 +217,7 @@ namespace
                 }
             }
             size_t totalFrames = buf.size() / 2;
-            UINT32 produced = 0;
+            uint32_t produced = 0;
             while (produced < maxOut)
             {
                 int iPhase = int(std::floor(phase));
@@ -253,6 +255,7 @@ namespace
         }
     };
 
+#ifdef _WIN32
     HRESULT WriteOutput(IAudioRenderClient* render, Resampler& resamp, UINT32 frames, UINT32& mixedFrames, bool muted)
     {
         BYTE* data = nullptr;
@@ -399,7 +402,208 @@ namespace
         }
         CoUninitialize();
     }
+#else
+    // POSIX (Linux PipeWire/PulseAudio/ALSA & macOS CoreAudio) output via SDL2 audio.
+    struct SfxMix
+    {
+        std::mutex lock;
+        std::vector<float> samples; // interleaved stereo at device rate
+        size_t pos = 0;
+        uint32_t deviceRate = kRate;
+    } g_sfx;
+
+    struct SdlAudioCtx
+    {
+        Resampler resamp;
+        bool muted = false;
+    };
+
+    void SdlAudioCallback(void* userdata, Uint8* stream, int len)
+    {
+        auto* ctx = static_cast<SdlAudioCtx*>(userdata);
+        auto* out = reinterpret_cast<float*>(stream);
+        const uint32_t frames = uint32_t(len) / (2 * sizeof(float));
+        const uint32_t mixed = ctx->resamp.Process(out, frames, ctx->muted);
+        if (ctx->muted || mixed == 0)
+        {
+            std::fill(out, out + frames * 2, 0.0f);
+        }
+        else if (mixed < frames)
+        {
+            std::fill(out + mixed * 2, out + frames * 2, 0.0f);
+            g_underrunFrames += frames - mixed;
+            g_underrunEvents++;
+        }
+        if (mixed) g_outputFramesWritten.fetch_add(mixed, std::memory_order_relaxed);
+        // Mix any active achievement popup WAV on top.
+        std::lock_guard<std::mutex> sl(g_sfx.lock);
+        if (g_sfx.pos < g_sfx.samples.size() / 2)
+        {
+            const size_t avail = g_sfx.samples.size() / 2 - g_sfx.pos;
+            const size_t n = std::min<size_t>(frames, avail);
+            for (size_t i = 0; i < n * 2; ++i)
+                out[i] = std::clamp(out[i] + g_sfx.samples[g_sfx.pos * 2 + i], -1.0f, 1.0f);
+            g_sfx.pos += n;
+        }
+    }
+
+    void WasapiThread(std::stop_token stop)
+    {
+        NameHostThread("sdl-audio");
+        if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO))
+        {
+            EndStartupWait();
+            Log("[audio] SDL2 audio subsystem not available (continuing muted)");
+            return;
+        }
+        SdlAudioCtx ctx;
+        ctx.muted = getenv("PEGGLE2_TEST_MUTE") != nullptr;
+        SDL_AudioSpec want{}, have{};
+        want.freq = kRate;
+        want.format = AUDIO_F32SYS;
+        want.channels = 2;
+        want.samples = 512;
+        want.callback = SdlAudioCallback;
+        want.userdata = &ctx;
+        SDL_AudioDeviceID dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, SDL_AUDIO_ALLOW_FREQUENCY_CHANGE);
+        if (dev == 0)
+        {
+            EndStartupWait();
+            Log("[audio] SDL_OpenAudioDevice failed: %s (continuing muted)", SDL_GetError());
+            return;
+        }
+        ctx.resamp.Init(have.freq > 0 ? uint32_t(have.freq) : kRate);
+        {
+            std::lock_guard<std::mutex> sl(g_sfx.lock);
+            g_sfx.deviceRate = have.freq > 0 ? uint32_t(have.freq) : kRate;
+        }
+        // Wait briefly for initial guest audio frames so playback starts smoothly.
+        {
+            std::unique_lock<std::mutex> lock(g_outLock);
+            g_outReady.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return g_out.Frames() >= kFrameSamples * 4; });
+        }
+        if (!stop.stop_requested())
+        {
+            SDL_PauseAudioDevice(dev, 0);
+            g_wasapiRunning = true;
+            EndStartupWait();
+            Log("[audio] SDL2 audio output started (%d Hz stereo, %u-sample buffer, driver %s)",
+                have.freq, unsigned(have.samples), SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "unknown");
+            std::unique_lock<std::mutex> lock(g_outLock);
+            g_outReady.wait(lock, stop, [] { return false; });
+        }
+        g_wasapiRunning = false;
+        EndStartupWait();
+        SDL_CloseAudioDevice(dev);
+    }
+#endif
 }
+
+#ifndef _WIN32
+// Decode a standard PCM / IEEE-float WAV (8/16/24-bit PCM or 32-bit float, mono/stereo)
+// for async achievement popup playback (works both during gameplay and on the start screen).
+void PlayWavMemoryAsync(const uint8_t* wav, size_t len, float gain)
+{
+    if (!wav || len < 44 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) return;
+    uint16_t audioFmt = 0, channels = 0, bitsPerSample = 0;
+    uint32_t sampleRate = 0;
+    const uint8_t* dataPtr = nullptr;
+    uint32_t dataSize = 0;
+    size_t pos = 12;
+    while (pos + 8 <= len)
+    {
+        uint32_t chunkSize = uint32_t(wav[pos + 4]) | (uint32_t(wav[pos + 5]) << 8) |
+                             (uint32_t(wav[pos + 6]) << 16) | (uint32_t(wav[pos + 7]) << 24);
+        if (pos + 8 + chunkSize > len) break;
+        if (memcmp(wav + pos, "fmt ", 4) == 0 && chunkSize >= 16)
+        {
+            const uint8_t* f = wav + pos + 8;
+            audioFmt = uint16_t(f[0] | (f[1] << 8));
+            channels = uint16_t(f[2] | (f[3] << 8));
+            sampleRate = uint32_t(f[4]) | (uint32_t(f[5]) << 8) | (uint32_t(f[6]) << 16) | (uint32_t(f[7]) << 24);
+            bitsPerSample = uint16_t(f[14] | (f[15] << 8));
+        }
+        else if (memcmp(wav + pos, "data", 4) == 0)
+        {
+            dataPtr = wav + pos + 8;
+            dataSize = chunkSize;
+        }
+        pos += 8 + chunkSize + (chunkSize & 1);
+    }
+    const bool validPcm = (audioFmt == 1) && (bitsPerSample == 8 || bitsPerSample == 16 || bitsPerSample == 24);
+    const bool validFlt = (audioFmt == 3) && (bitsPerSample == 32);
+    if (!dataPtr || (!validPcm && !validFlt) || (channels != 1 && channels != 2) || sampleRate == 0) return;
+
+    const size_t bytesPerSample = bitsPerSample / 8;
+    const size_t frameBytes = channels * bytesPerSample;
+    const size_t srcFrames = dataSize / frameBytes;
+    if (!srcFrames) return;
+
+    auto readSample = [&](const uint8_t* p) -> float {
+        if (audioFmt == 3)
+        {
+            float f = 0.0f;
+            memcpy(&f, p, 4);
+            return std::clamp(f, -1.0f, 1.0f);
+        }
+        if (bitsPerSample == 8) return (int(p[0]) - 128) / 128.0f;
+        if (bitsPerSample == 16)
+        {
+            int16_t s = 0;
+            memcpy(&s, p, 2);
+            return s / 32768.0f;
+        }
+        int32_t s = int32_t(p[0]) | (int32_t(p[1]) << 8) | (int32_t(int8_t(p[2])) << 16);
+        return s / 8388608.0f;
+    };
+
+    const uint32_t dstRate = g_wasapiRunning.load(std::memory_order_acquire)
+        ? (g_sfx.deviceRate ? g_sfx.deviceRate : kRate)
+        : kRate;
+    const size_t dstFrames = size_t(double(srcFrames) * double(dstRate) / double(sampleRate));
+    if (!dstFrames) return;
+
+    std::vector<float> pcm(dstFrames * 2);
+    for (size_t i = 0; i < dstFrames; ++i)
+    {
+        size_t si = std::min<size_t>(srcFrames - 1, size_t(double(i) * double(sampleRate) / double(dstRate)));
+        const uint8_t* f = dataPtr + si * frameBytes;
+        float l = readSample(f) * gain;
+        float r = (channels == 2 ? readSample(f + bytesPerSample) * gain : l);
+        pcm[i * 2 + 0] = std::clamp(l, -1.0f, 1.0f);
+        pcm[i * 2 + 1] = std::clamp(r, -1.0f, 1.0f);
+    }
+
+    if (g_wasapiRunning.load(std::memory_order_acquire))
+    {
+        std::lock_guard<std::mutex> sl(g_sfx.lock);
+        g_sfx.samples = std::move(pcm);
+        g_sfx.pos = 0;
+        return;
+    }
+
+    // Start screen (main audio stream hasn't started yet): play directly on a short-lived SDL2 device.
+    if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) return;
+    static std::atomic<uint64_t> s_previewGen{ 0 };
+    uint64_t myGen = ++s_previewGen;
+    std::thread([buf = std::move(pcm), dstRate, myGen]() {
+        SDL_AudioSpec want{}, have{};
+        want.freq = int(dstRate);
+        want.format = AUDIO_F32SYS;
+        want.channels = 2;
+        want.samples = 512;
+        SDL_AudioDeviceID dev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+        if (!dev) return;
+        if (SDL_QueueAudio(dev, buf.data(), Uint32(buf.size() * sizeof(float))) == 0)
+        {
+            SDL_PauseAudioDevice(dev, 0);
+            while (SDL_GetQueuedAudioSize(dev) > 0 && s_previewGen.load(std::memory_order_acquire) == myGen)
+                peggle2::plat::SleepMs(15);
+        }
+        SDL_CloseAudioDevice(dev);
+    }).detach();
+}
+#endif
 
 namespace
 {

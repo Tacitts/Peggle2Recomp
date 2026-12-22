@@ -1,5 +1,6 @@
 // Guest address space and simple allocators.
 #include "runtime.h"
+#include "platform.h"
 #include "xenos.h"
 
 #include <algorithm>
@@ -7,18 +8,96 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
+#endif
 
 uint8_t* g_base = nullptr;
+
+#ifndef _WIN32
+namespace
+{
+    constexpr uint32_t kLowGuestPages = 0xA0000000u / 0x1000u; // 655360 4 KB pages
+    std::atomic<uint64_t> g_commitBits[kLowGuestPages / 64]{};
+
+    void MarkPagesCommitted(uint64_t start, uint64_t end, bool committed)
+    {
+        if (end > 0xA0000000ull) end = 0xA0000000ull;
+        for (uint64_t p = start >> 12, pe = end >> 12; p < pe; ++p)
+        {
+            uint64_t mask = 1ull << (p & 63);
+            if (committed) g_commitBits[p >> 6].fetch_or(mask, std::memory_order_release);
+            else g_commitBits[p >> 6].fetch_and(~mask, std::memory_order_release);
+        }
+    }
+}
+#endif
+
+bool IsGuestPageCommitted(uint32_t addr)
+{
+    if (!g_base) return false;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION m{};
+    if (!VirtualQuery(g_base + addr, &m, sizeof(m)) || m.State != MEM_COMMIT || m.Protect == 0 ||
+        (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+        return false;
+    return true;
+#else
+    if (addr >= 0xA0000000u) return true;
+    uint32_t p = addr >> 12;
+    return (g_commitBits[p >> 6].load(std::memory_order_acquire) & (1ull << (p & 63))) != 0;
+#endif
+}
 
 bool CommitGuest(uint32_t addr, uint32_t size)
 {
     if (size == 0) return true;
+#ifdef _WIN32
     uint64_t start = addr & ~0xFFFull;
     uint64_t end = (uint64_t(addr) + size + 0xFFF) & ~0xFFFull;
     return VirtualAlloc(g_base + start, size_t(end - start), MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+    const uint64_t ps = peggle2::plat::HostPageSize();
+    uint64_t start = uint64_t(addr) & ~(ps - 1);
+    uint64_t end = (uint64_t(addr) + size + ps - 1) & ~(ps - 1);
+    if (end > 0xA0000000ull) end = std::min<uint64_t>(end, kGuestSpace);
+    if (mprotect(g_base + start, size_t(end - start), PROT_READ | PROT_WRITE) != 0)
+        return false;
+    MarkPagesCommitted(start, end, true);
+    return true;
+#endif
+}
+
+void DecommitGuest(uint32_t addr, uint32_t size)
+{
+    if (size == 0 || !g_base) return;
+#ifdef _WIN32
+    uint64_t start = addr & ~0xFFFull;
+    uint64_t end = (uint64_t(addr) + size + 0xFFF) & ~0xFFFull;
+    if (end > start) VirtualFree(g_base + start, size_t(end - start), MEM_DECOMMIT);
+#else
+    // On hosts with >4 KB pages (Apple Silicon 16 KB), only unmap/discard strictly interior
+    // host pages so adjacent 4 KB guest allocations sharing a boundary page are untouched.
+    const uint64_t ps = peggle2::plat::HostPageSize();
+    uint64_t rawStart = uint64_t(addr) & ~0xFFFull;
+    uint64_t rawEnd = (uint64_t(addr) + size + 0xFFFull) & ~0xFFFull;
+    if (rawEnd <= rawStart) return;
+    uint64_t pageStart = (rawStart + ps - 1) & ~(ps - 1);
+    uint64_t pageEnd = rawEnd & ~(ps - 1);
+    if (pageEnd > pageStart)
+    {
+        MarkPagesCommitted(pageStart, pageEnd, false);
+        madvise(g_base + pageStart, size_t(pageEnd - pageStart), MADV_DONTNEED);
+        mprotect(g_base + pageStart, size_t(pageEnd - pageStart), PROT_NONE);
+    }
+#endif
 }
 
 namespace
@@ -121,6 +200,11 @@ namespace
                         InsertFreeLocked(uint32_t(a), uint32_t(allocSize));
                         return 0;
                     }
+#ifndef _WIN32
+                    // Guarantee demand-zero semantics on hosts where partial 16 KB pages were not unmapped.
+                    if (commit && peggle2::plat::HostPageSize() > 0x1000)
+                        memset(g_base + a, 0, size_t(allocSize));
+#endif
                     return uint32_t(a);
                 }
             }
@@ -145,7 +229,7 @@ namespace
                 auto prev = std::prev(next);
                 if (uint64_t(prev->first) + prev->second > base) return;
             }
-            VirtualFree(g_base + base, freeSize, MEM_DECOMMIT);
+            DecommitGuest(base, freeSize);
             InsertFreeLocked(base, freeSize);
         }
     };
@@ -326,6 +410,7 @@ std::string LoadCString(uint32_t addr, size_t max)
 //   0xE0000000-0xFFFFFFFF  /  aliased with 64 KB, 16 MB and 4 KB pages (phys = addr & 0x1FFFFFFF)
 // Mapping views inside one reservation needs placeholders (VirtualAlloc2 / MapViewOfFile3,
 // Windows 10 1803+), resolved at runtime from kernelbase.dll.
+#ifdef _WIN32
 using VirtualAlloc2Fn = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, void*, ULONG);
 using MapViewOfFile3Fn = PVOID(WINAPI*)(HANDLE, HANDLE, PVOID, ULONG64, SIZE_T, ULONG, ULONG, void*, ULONG);
 
@@ -367,3 +452,80 @@ bool ReserveGuestSpace()
     Log("[mem] guest space at %p: physical RAM (512 MB) aliased at 0xA0000000, 0xC0000000, 0xE0000000", g_base);
     return true;
 }
+#elif defined(__APPLE__)
+bool ReserveGuestSpace()
+{
+    constexpr uint64_t kPhysStart = 0xA0000000ull, kPhysSize = 0x20000000ull;
+    // Reserve one contiguous 4 GB virtual region via Mach VM.
+    mach_vm_address_t base = 0;
+    kern_return_t kr = mach_vm_allocate(mach_task_self(), &base, kGuestSpace, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS)
+    {
+        Log("[mem] mach_vm_allocate(4GB) failed (%d)", int(kr));
+        return false;
+    }
+    g_base = reinterpret_cast<uint8_t*>(base);
+    // Guard the low 2.5 GB as PROT_NONE; CommitGuest enables PROT_READ|PROT_WRITE on demand.
+    if (mprotect(g_base, kPhysStart, PROT_NONE) != 0)
+    {
+        Log("[mem] mprotect low guest region failed (%d)", errno);
+        return false;
+    }
+    // 0xA0000000..0xBFFFFFFF is already RW anonymous memory; alias 0xC0000000 and 0xE0000000 to it.
+    for (uint64_t at = kPhysStart + kPhysSize; at < kGuestSpace; at += kPhysSize)
+    {
+        mach_vm_address_t dst = base + at;
+        vm_prot_t curProt = VM_PROT_NONE, maxProt = VM_PROT_NONE;
+        kr = mach_vm_remap(mach_task_self(), &dst, kPhysSize, 0,
+                           VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                           mach_task_self(), base + kPhysStart, FALSE,
+                           &curProt, &maxProt, VM_INHERIT_NONE);
+        if (kr != KERN_SUCCESS)
+        {
+            Log("[mem] mach_vm_remap at 0x%llX failed (%d)", (unsigned long long)at, int(kr));
+            return false;
+        }
+    }
+    Log("[mem] guest space at %p (macOS Mach VM, page %zu B): physical RAM aliased at 0xA0000000, 0xC0000000, 0xE0000000",
+        g_base, peggle2::plat::HostPageSize());
+    return true;
+}
+#else
+bool ReserveGuestSpace()
+{
+    constexpr uint64_t kPhysStart = 0xA0000000ull, kPhysSize = 0x20000000ull;
+    void* base = mmap(nullptr, kGuestSpace, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (base == MAP_FAILED)
+    {
+        Log("[mem] mmap(4GB) failed (%d)", errno);
+        return false;
+    }
+    g_base = static_cast<uint8_t*>(base);
+    int fd = memfd_create("peggle2_phys", MFD_CLOEXEC);
+    if (fd < 0)
+    {
+        Log("[mem] memfd_create failed (%d)", errno);
+        return false;
+    }
+    if (ftruncate(fd, off_t(kPhysSize)) != 0)
+    {
+        Log("[mem] ftruncate(512MB) failed (%d)", errno);
+        close(fd);
+        return false;
+    }
+    for (uint64_t at = kPhysStart; at < kGuestSpace; at += kPhysSize)
+    {
+        void* p = mmap(g_base + at, kPhysSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+        if (p == MAP_FAILED)
+        {
+            Log("[mem] mmap physical alias at 0x%llX failed (%d)", (unsigned long long)at, errno);
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    Log("[mem] guest space at %p (Linux memfd, page %zu B): physical RAM aliased at 0xA0000000, 0xC0000000, 0xE0000000",
+        g_base, peggle2::plat::HostPageSize());
+    return true;
+}
+#endif

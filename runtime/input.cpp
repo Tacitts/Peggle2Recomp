@@ -5,6 +5,7 @@
 //   - PEGGLE2_AUTOPRESS (debug pulses of A/Start).
 // Guest controllers 2-4 are not connected. Rumble goes to the host controller.
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
 #include "mouse_aim.h"
 #include "area_nav.h"
@@ -17,10 +18,11 @@ bool IntroSkipPressingA();   // skip_intro.cpp
 #include <cstdlib>
 #include <mutex>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifdef _WIN32
 #include <xinput.h>
+#else
+#include <SDL.h>
+#endif
 
 namespace
 {
@@ -53,6 +55,29 @@ namespace
     // Host controller in use (-1: none). Polling a disconnected slot is slow, so only re-scan
     // for a controller every 2 s.
     std::atomic<int> g_slot{ -1 };
+#ifndef _WIN32
+    std::mutex g_sdlPadLock;
+    SDL_GameController* g_sdlPad = nullptr;
+    SDL_JoystickID g_sdlPadId = -1;
+    XINPUT_GAMEPAD g_sdlCachedPad{};
+    bool g_sdlPadConnected = false;
+    std::atomic<uint32_t> g_sdlRumblePacked{ 0 };
+    std::atomic<bool> g_sdlRumbleDirty{ false };
+
+    int16_t ScaleAxis(int16_t v, bool invertY)
+    {
+        if (!invertY) return v;
+        return v == -32768 ? int16_t(32767) : int16_t(-v);
+    }
+
+    bool PollSdlController(XINPUT_GAMEPAD& pad)
+    {
+        std::lock_guard<std::mutex> lk(g_sdlPadLock);
+        if (!g_sdlPadConnected) return false;
+        pad = g_sdlCachedPad;
+        return true;
+    }
+#endif
 
     XINPUT_GAMEPAD ReadHostPad()
     {
@@ -61,21 +86,25 @@ namespace
         const Settings& set = GetSettings();
         if (!hiddenTest)   // never poll or vibrate a controller during background runs
         {
+#ifdef _WIN32
             int slot = g_slot.load();
-            static ULONGLONG nextScan = 0;
+            static uint64_t nextScan = 0;
             XINPUT_STATE st{};
             if (slot >= 0 && XInputGetState(slot, &st) == ERROR_SUCCESS)
                 pad = st.Gamepad;
-            else if (GetTickCount64() >= nextScan)
+            else if (peggle2::plat::TickMs() >= nextScan)
             {
                 int prev = slot;
                 slot = -1;
-                nextScan = GetTickCount64() + 2000;
+                nextScan = peggle2::plat::TickMs() + 2000;
                 for (int i = 0; i < 4; i++)
                     if (XInputGetState(i, &st) == ERROR_SUCCESS) { slot = i; pad = st.Gamepad; break; }
                 if (slot != prev) Log("[input] host controller %s", slot >= 0 ? "connected" : "not found");
                 g_slot = slot;
             }
+#else
+            PollSdlController(pad);
+#endif
 
             // Controller: remap buttons (game button i is driven by host buttons buttonMap[i]),
             // deadzone, inversion.
@@ -129,8 +158,8 @@ namespace
         if (aim && ms >= 38000)
         {
             const double angle = 0.95 * std::sin(ms * 0.003);
-            pad.sThumbLX = SHORT(32000 * std::sin(angle));
-            pad.sThumbLY = SHORT(-32000 * std::cos(angle));
+            pad.sThumbLX = int16_t(32000 * std::sin(angle));
+            pad.sThumbLY = int16_t(-32000 * std::cos(angle));
         }
         if (ms % 1500 >= 150)
             return 0;
@@ -218,10 +247,17 @@ IMPORT(XamInputSetState)
     int slot = g_slot.load();
     if (vib && slot >= 0)
     {
+        uint16_t left = Load16(vib + 0);
+        uint16_t right = Load16(vib + 2);
+#ifdef _WIN32
         XINPUT_VIBRATION v{};
-        v.wLeftMotorSpeed = Load16(vib + 0);
-        v.wRightMotorSpeed = Load16(vib + 2);
+        v.wLeftMotorSpeed = left;
+        v.wRightMotorSpeed = right;
         XInputSetState(DWORD(slot), &v);
+#else
+        g_sdlRumblePacked.store((uint32_t(left) << 16) | uint32_t(right), std::memory_order_relaxed);
+        g_sdlRumbleDirty.store(true, std::memory_order_release);
+#endif
     }
     ctx.r3.u64 = 0;
 }
@@ -246,3 +282,77 @@ IMPORT(XamInputGetCapabilities)
     }
     ctx.r3.u64 = 0;
 }
+
+#ifndef _WIN32
+// Main-thread SDL2 controller poller (called from render_vk.cpp's SDL event loop).
+void UpdateHostSdlController()
+{
+    if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) return;
+    if (g_sdlPad && !SDL_GameControllerGetAttached(g_sdlPad))
+    {
+        SDL_GameControllerClose(g_sdlPad);
+        g_sdlPad = nullptr;
+        g_sdlPadId = -1;
+        g_slot = -1;
+        std::lock_guard<std::mutex> lk(g_sdlPadLock);
+        g_sdlPadConnected = false;
+        g_sdlCachedPad = {};
+        Log("[input] host controller disconnected");
+    }
+    static uint64_t nextScan = 0;
+    if (!g_sdlPad && peggle2::plat::TickMs() >= nextScan)
+    {
+        nextScan = peggle2::plat::TickMs() + 1000;
+        int n = SDL_NumJoysticks();
+        for (int i = 0; i < n; ++i)
+        {
+            if (SDL_IsGameController(i))
+            {
+                g_sdlPad = SDL_GameControllerOpen(i);
+                if (g_sdlPad)
+                {
+                    g_sdlPadId = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_sdlPad));
+                    g_slot = i;
+                    Log("[input] host controller connected: %s", SDL_GameControllerName(g_sdlPad));
+                    break;
+                }
+            }
+        }
+    }
+    if (!g_sdlPad) return;
+    if (g_sdlRumbleDirty.exchange(false, std::memory_order_acquire))
+    {
+        uint32_t packed = g_sdlRumblePacked.load(std::memory_order_relaxed);
+        SDL_GameControllerRumble(g_sdlPad, uint16_t(packed >> 16), uint16_t(packed & 0xFFFF), 1000);
+    }
+    XINPUT_GAMEPAD pad{};
+    auto btn = [&](SDL_GameControllerButton b, uint16_t mask) {
+        if (SDL_GameControllerGetButton(g_sdlPad, b)) pad.wButtons |= mask;
+    };
+    btn(SDL_CONTROLLER_BUTTON_DPAD_UP, XINPUT_GAMEPAD_DPAD_UP);
+    btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_DOWN);
+    btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_LEFT);
+    btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT);
+    btn(SDL_CONTROLLER_BUTTON_START, XINPUT_GAMEPAD_START);
+    btn(SDL_CONTROLLER_BUTTON_BACK, XINPUT_GAMEPAD_BACK);
+    btn(SDL_CONTROLLER_BUTTON_LEFTSTICK, XINPUT_GAMEPAD_LEFT_THUMB);
+    btn(SDL_CONTROLLER_BUTTON_RIGHTSTICK, XINPUT_GAMEPAD_RIGHT_THUMB);
+    btn(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER);
+    btn(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER);
+    btn(SDL_CONTROLLER_BUTTON_A, XINPUT_GAMEPAD_A);
+    btn(SDL_CONTROLLER_BUTTON_B, XINPUT_GAMEPAD_B);
+    btn(SDL_CONTROLLER_BUTTON_X, XINPUT_GAMEPAD_X);
+    btn(SDL_CONTROLLER_BUTTON_Y, XINPUT_GAMEPAD_Y);
+    pad.sThumbLX = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPad, SDL_CONTROLLER_AXIS_LEFTX), false);
+    pad.sThumbLY = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPad, SDL_CONTROLLER_AXIS_LEFTY), true);
+    pad.sThumbRX = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPad, SDL_CONTROLLER_AXIS_RIGHTX), false);
+    pad.sThumbRY = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPad, SDL_CONTROLLER_AXIS_RIGHTY), true);
+    int lt = SDL_GameControllerGetAxis(g_sdlPad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    int rt = SDL_GameControllerGetAxis(g_sdlPad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    pad.bLeftTrigger = uint8_t(std::clamp(lt * 255 / 32767, 0, 255));
+    pad.bRightTrigger = uint8_t(std::clamp(rt * 255 / 32767, 0, 255));
+    std::lock_guard<std::mutex> lk(g_sdlPadLock);
+    g_sdlCachedPad = pad;
+    g_sdlPadConnected = true;
+}
+#endif

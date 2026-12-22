@@ -99,7 +99,8 @@ void RendererSubmitDraws(DrawList&& draws, uint32_t frontBuffer);
 // The title flipped to its next queued frame (hooks.cpp, from its vblank / flip handlers).
 void RendererGuestFlip();
 
-// Host draw execution (draw.cpp), called from the render thread (render.cpp).
+// Host draw execution: D3D12 (draw.cpp on Windows) or Vulkan (draw_vk.cpp on Linux/macOS).
+#ifdef _WIN32
 struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
 bool DrawInit(ID3D12Device* device, uint32_t framesInFlight);
@@ -111,6 +112,23 @@ bool DrawInit(ID3D12Device* device, uint32_t framesInFlight);
 // (the back buffer, state RENDER_TARGET) at `gameArea` = {x, y, width, height}.
 uint32_t DrawFrame(ID3D12GraphicsCommandList* list, size_t rtvHandle, uint32_t rtWidth, uint32_t rtHeight,
                    const float gameArea[4], const DrawList& draws, uint32_t frontBuffer, uint32_t frameSlot);
+#else
+struct VkPhysicalDevice_T;
+struct VkDevice_T;
+struct VkQueue_T;
+struct VkCommandBuffer_T;
+struct VkRenderPass_T;
+struct VkFramebuffer_T;
+bool DrawInitVk(VkPhysicalDevice_T* physDevice, VkDevice_T* device, uint32_t queueFamily, VkQueue_T* queue,
+                VkRenderPass_T* swapRenderPass, uint32_t framesInFlight);
+void DrawShutdownVk();
+// Record Xenos offscreen EDRAM draws + resolves into `cmd` BEFORE the swapchain render pass begins,
+// then call DrawBlitVk inside the swapchain render pass (before ImGui overlay) to present the front buffer.
+uint32_t DrawRecordOffscreenVk(VkCommandBuffer_T* cmd, const float gameArea[4], const DrawList& draws,
+                               uint32_t frontBuffer, uint32_t frameSlot);
+void DrawBlitVk(VkCommandBuffer_T* cmd, uint32_t rtWidth, uint32_t rtHeight, const float gameArea[4],
+                uint32_t frontBuffer, uint32_t frameSlot);
+#endif
 
 // Texture decoding shared with the preview (render.cpp): mip 0 to BGRA8.
 struct GuestTextureInfo;

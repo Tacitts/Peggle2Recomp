@@ -19,6 +19,9 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #include "xenos.h"
 
@@ -149,13 +152,30 @@ namespace
     std::string RuntimeInclude()
     {
         std::string inc = kShaderCommon;
-        // Extra shared constants (D3D12 branch of DEFINE_SHARED_CONSTANTS; see draw.cpp).
+        // Extra shared constants (D3D12 / Vulkan UBO branch of DEFINE_SHARED_CONSTANTS).
         ReplaceAll(inc, "float g_AlphaThreshold : packoffset(c17.x);",
                    "float g_AlphaThreshold : packoffset(c17.x); \\\n"
                    "    uint g_SpecConstantsValue : packoffset(c17.y); \\\n"
                    "    uint g_VteFlags : packoffset(c17.z); \\\n"
                    "    float4 g_ViewportScaleOffset : packoffset(c18); \\\n"
                    "    float4 g_ScreenToNdc : packoffset(c19);");
+#ifndef _WIN32
+        // Vulkan / MoltenVK path: use standard UBOs + fixed-size 32-slot descriptor arrays
+        // (core Vulkan 1.0/1.1 — no VK_KHR_buffer_device_address or unbounded descriptor indexing).
+        ReplaceAll(inc, "#ifdef __spirv__", "#if 0");
+        ReplaceAll(inc,
+                   "Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);",
+                   "[[vk::binding(0, 1)]] Texture2D<float4> g_Texture2DDescriptorHeap[32];");
+        ReplaceAll(inc,
+                   "Texture3D<float4> g_Texture3DDescriptorHeap[] : register(t0, space1);",
+                   "[[vk::binding(2, 1)]] Texture3D<float4> g_Texture3DDescriptorHeap[1];");
+        ReplaceAll(inc,
+                   "TextureCube<float4> g_TextureCubeDescriptorHeap[] : register(t0, space2);",
+                   "[[vk::binding(3, 1)]] TextureCube<float4> g_TextureCubeDescriptorHeap[1];");
+        ReplaceAll(inc,
+                   "SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);",
+                   "[[vk::binding(1, 1)]] SamplerState g_SamplerDescriptorHeap[32];");
+#endif
         return inc;
     }
 
@@ -173,16 +193,59 @@ namespace
                        "{ float2 xenosScreen = ((g_VteFlags & 0x100) != 0 ? oPos.xy : oPos.xy / oPos.w) * g_ViewportScaleOffset.xy + g_ViewportScaleOffset.zw;"
                        " oPos.xy = (xenosScreen * g_ScreenToNdc.xy + g_ScreenToNdc.zw) * oPos.w; oPos.z = 0.0; }");
         }
+#ifndef _WIN32
+        // Use the clean cbuffer branch (not vk::RawBufferLoad) while preserving `in bool iFace : SV_IsFrontFace` for SPIR-V.
+        ReplaceAll(hlsl, "#ifdef __spirv__\n\tin bool iFace : SV_IsFrontFace\n#else\n\tin uint iFace : SV_IsFrontFace\n#endif",
+                   "\tin bool iFace : SV_IsFrontFace");
+        ReplaceAll(hlsl, "#ifdef __spirv__", "#if 0");
+        ReplaceAll(hlsl, "#ifndef __spirv__\n[shader(\"pixel\")]\n#endif\n", "");
+        ReplaceAll(hlsl, "#ifndef __spirv__\n[shader(\"vertex\")]\n#endif\n", "");
+        ReplaceAll(hlsl, "#ifndef __spirv__", "#if 1");
+        ReplaceAll(hlsl, "cbuffer SharedConstants : register(b2, space4)",
+                   "[[vk::binding(0, 0)]] cbuffer SharedConstants");
+        ReplaceAll(hlsl, "cbuffer RawShaderConstants : register(b3, space4)",
+                   pixel ? "[[vk::binding(2, 0)]] cbuffer RawShaderConstants"
+                         : "[[vk::binding(1, 0)]] cbuffer RawShaderConstants");
+        ReplaceAll(hlsl, "cbuffer VertexShaderConstants : register(b0, space4)",
+                   "[[vk::binding(3, 0)]] cbuffer VertexShaderConstants");
+        ReplaceAll(hlsl, "cbuffer PixelShaderConstants : register(b1, space4)",
+                   "[[vk::binding(4, 0)]] cbuffer PixelShaderConstants");
+        if (!pixel)
+        {
+            // Normalize VS input locations so TEXCOORD<N> is always [[vk::location(N)]] (0..15).
+            for (int loc = 0; loc < 16; ++loc)
+                ReplaceAll(hlsl, "[[vk::location(" + std::to_string(loc) + ")]] ", "");
+            for (int idx = 0; idx < 16; ++idx)
+            {
+                std::string from = "\tin float4 iTexCoord" + std::to_string(idx) + " : TEXCOORD" + std::to_string(idx) + ",";
+                std::string to = "\t[[vk::location(" + std::to_string(idx) + ")]] in float4 iTexCoord" + std::to_string(idx) + " : TEXCOORD" + std::to_string(idx) + ",";
+                ReplaceAll(hlsl, from, to);
+            }
+        }
+#endif
         return hlsl;
     }
 
-    // ---- DXC (dxcompiler.dll next to the executable) ----------------------------------------
+    // ---- DXC (dxcompiler.dll / libdxcompiler.so / libdxcompiler.dylib next to the executable) --
     IDxcCompiler3* Dxc()
     {
         static IDxcCompiler3* compiler = [] () -> IDxcCompiler3* {
+#ifdef _WIN32
             HMODULE dll = LoadLibraryW((UserDataDir().parent_path() / "dxcompiler.dll").wstring().c_str());
             if (!dll) { Log("[shader] dxcompiler.dll not found next to the executable"); return nullptr; }
             auto create = (DxcCreateInstanceProc)GetProcAddress(dll, "DxcCreateInstance");
+#else
+#if defined(__APPLE__)
+            const char* libName = "libdxcompiler.dylib";
+#else
+            const char* libName = "libdxcompiler.so";
+#endif
+            std::filesystem::path localLib = UserDataDir().parent_path() / libName;
+            void* dll = dlopen(localLib.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!dll) dll = dlopen(libName, RTLD_NOW | RTLD_LOCAL);
+            if (!dll) { Log("[shader] %s not found (%s)", libName, dlerror()); return nullptr; }
+            auto create = (DxcCreateInstanceProc)dlsym(dll, "DxcCreateInstance");
+#endif
             IDxcCompiler3* c = nullptr;
             if (!create || FAILED(create(CLSID_DxcCompiler, IID_PPV_ARGS(&c)))) { Log("[shader] DxcCreateInstance failed"); return nullptr; }
             return c;
@@ -195,10 +258,16 @@ namespace
         IDxcCompiler3* dxc = Dxc();
         if (!dxc) { errors = "no DXC"; return false; }
         DxcBuffer src{ hlsl.data(), hlsl.size(), DXC_CP_UTF8 };
+#ifdef _WIN32
         const wchar_t* args[] = { L"-T", target, L"-HV", L"2021", L"-all-resources-bound",
                                   L"-Wno-ignored-attributes", L"-Qstrip_debug", L"-O3" };
+#else
+        const wchar_t* args[] = { L"-T", target, L"-E", L"main", L"-HV", L"2021", L"-spirv",
+                                  L"-fspv-target-env=vulkan1.1", L"-fvk-use-dx-layout",
+                                  L"-Wno-ignored-attributes", L"-O3" };
+#endif
         IDxcResult* result = nullptr;
-        if (FAILED(dxc->Compile(&src, args, UINT32(std::size(args)), nullptr, IID_PPV_ARGS(&result))) || !result)
+        if (FAILED(dxc->Compile(&src, args, uint32_t(std::size(args)), nullptr, IID_PPV_ARGS(&result))) || !result)
         {
             errors = "Compile call failed";
             return false;
@@ -290,7 +359,11 @@ static std::shared_ptr<const TranslatedShader> TranslateShaderNow(uint64_t hash,
         key ^= pixel ? 0x9E3779B97F4A7C15ull : 0;
         auto cacheDir = UserDataDir().parent_path() / "shadercache";
         char cacheName[40];
+#ifdef _WIN32
         snprintf(cacheName, sizeof(cacheName), "%016llX.dxil", (unsigned long long)key);
+#else
+        snprintf(cacheName, sizeof(cacheName), "%016llX.spv", (unsigned long long)key);
+#endif
         auto cachePath = cacheDir / cacheName;
         if (FILE* f = fopen(cachePath.string().c_str(), "rb"))
         {
@@ -403,7 +476,11 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* target, std::vector<uin
         for (const wchar_t* p = target; *p; ++p) { key ^= uint64_t(*p); key *= 1099511628211ull; }
     auto cacheDir = UserDataDir().parent_path() / "shadercache";
     char cacheName[48];
+#ifdef _WIN32
     snprintf(cacheName, sizeof(cacheName), "hlsl_%016llX.dxil", (unsigned long long)key);
+#else
+    snprintf(cacheName, sizeof(cacheName), "hlsl_%016llX.spv", (unsigned long long)key);
+#endif
     auto cachePath = cacheDir / cacheName;
     if (FILE* f = fopen(cachePath.string().c_str(), "rb"))
     {

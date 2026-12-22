@@ -755,16 +755,126 @@ public:
                     return true;
                 };
 
+                // PS4 speech-bubble strings are authored for 1080p auto-wrapping (up to ~46 chars/line)
+                // and often end with trailing CR/LF. Xbox 360 renders each literal \n line verbatim
+                // inside a ~32-char bubble, so strip trailing CR/LF and balanced-wrap long DLC lines.
+                auto formatSpeechBubble = [](const std::string& raw) -> std::string {
+                    std::string s = raw;
+                    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t'))
+                        s.pop_back();
+                    // Strip raw CR/LF inside XML text; literal \n sequences control line breaks.
+                    s.erase(std::remove(s.begin(), s.end(), '\r'), s.end());
+                    std::replace(s.begin(), s.end(), '\n', ' ');
+
+                    auto visibleLen = [](const std::string& str) -> size_t {
+                        size_t n = 0;
+                        for (size_t i = 0; i < str.size();)
+                        {
+                            if (str[i] == '^')
+                            {
+                                size_t close = str.find('^', i + 1);
+                                if (close != std::string::npos && close - i <= 16) { i = close + 1; continue; }
+                            }
+                            unsigned char c = static_cast<unsigned char>(str[i++]);
+                            if ((c & 0xC0u) != 0x80u) ++n; // count UTF-8 codepoints
+                        }
+                        return n;
+                    };
+
+                    std::vector<std::string> origLines;
+                    for (size_t pos = 0;;)
+                    {
+                        size_t nl = s.find("\\n", pos);
+                        if (nl == std::string::npos) { origLines.push_back(s.substr(pos)); break; }
+                        origLines.push_back(s.substr(pos, nl - pos));
+                        pos = nl + 2;
+                    }
+
+                    constexpr size_t kMaxChars = 34;
+                    std::vector<std::string> outLines;
+                    for (const auto& line : origLines)
+                    {
+                        size_t totalVis = visibleLen(line);
+                        if (totalVis <= kMaxChars)
+                        {
+                            outLines.push_back(line);
+                            continue;
+                        }
+                        // Split into space-delimited tokens (keeping ^tag^ attached to words).
+                        std::vector<std::string> words;
+                        std::vector<size_t> wlens;
+                        size_t i = 0;
+                        while (i < line.size())
+                        {
+                            while (i < line.size() && line[i] == ' ') ++i;
+                            if (i >= line.size()) break;
+                            size_t j = i;
+                            while (j < line.size() && line[j] != ' ')
+                            {
+                                if (line[j] == '^')
+                                {
+                                    size_t close = line.find('^', j + 1);
+                                    if (close != std::string::npos && close - j <= 16) { j = close + 1; continue; }
+                                }
+                                ++j;
+                            }
+                            std::string w = line.substr(i, j - i);
+                            wlens.push_back(visibleLen(w));
+                            words.push_back(std::move(w));
+                            i = j;
+                        }
+                        if (words.size() <= 1) { outLines.push_back(line); continue; }
+
+                        size_t numLines = (totalVis + kMaxChars - 1) / kMaxChars;
+                        size_t target = (totalVis + numLines - 1) / numLines;
+                        std::string cur = words[0];
+                        size_t curLen = wlens[0];
+                        for (size_t wi = 1; wi < words.size(); ++wi)
+                        {
+                            size_t nextLen = curLen + 1 + wlens[wi];
+                            // Break when adding the next word would exceed max, or exceeds target
+                            // more than breaking here would undershoot target (for balanced lines).
+                            bool tooLong = nextLen > kMaxChars + 2;
+                            bool betterBreak = curLen >= target ||
+                                               (nextLen > target && (nextLen - target) > (target - curLen));
+                            if (tooLong || betterBreak)
+                            {
+                                outLines.push_back(std::move(cur));
+                                cur = words[wi];
+                                curLen = wlens[wi];
+                            }
+                            else
+                            {
+                                cur.push_back(' ');
+                                cur += words[wi];
+                                curLen = nextLen;
+                            }
+                        }
+                        if (!cur.empty()) outLines.push_back(std::move(cur));
+                    }
+
+                    std::string result;
+                    for (size_t idx = 0; idx < outLines.size(); ++idx)
+                    {
+                        if (idx) result += "\\n";
+                        result += outLines[idx];
+                    }
+                    return result;
+                };
+
                 std::string added;
                 for (auto it = std::sregex_iterator(theirs.begin(), theirs.end(), rx); it != std::sregex_iterator(); ++it)
                 {
                     std::string k = (*it)[1].str(), v = (*it)[2].str();
+                    if (k.rfind("SpeechBubble", 0) == 0) v = formatSpeechBubble(v);
+                    std::string ku = UpperAscii(k);
+                    bool isDlcKey = (ku.find("_DLC2") != std::string::npos || ku.find("_DLC3") != std::string::npos);
                     auto hit = have.find(k);
                     if (hit == have.end())
                     {
                         added += "  <string id=\"" + k + "\">" + v + "</string>\r\n";
                     }
-                    else if (isBlank(hit->second) && !isBlank(v))
+                    else if ((isBlank(hit->second) || (isDlcKey && hit->second != v)) && !isBlank(v))
                     {
                         std::string oldTag = "<string id=\"" + k + "\">" + hit->second + "</string>";
                         std::string newTag = "<string id=\"" + k + "\">" + v + "</string>";
