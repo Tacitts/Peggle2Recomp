@@ -11,10 +11,7 @@
 // Note: a hooked function's original body (__imp__sub_X) may be attributed in call chains
 // to the guest function that precedes it, because the function table points at the hook.
 #include "runtime.h"
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <intrin.h>
+#include "platform.h"
 #include "xenos.h"
 #include "mouse_aim.h"
 #include <algorithm>
@@ -116,9 +113,7 @@ PPC_FUNC(sub_8261EF88)
     }
     if (g_flipLog)
     {
-        LARGE_INTEGER q;
-        QueryPerformanceCounter(&q);
-        g_vblankQpc = q.QuadPart;
+        g_vblankQpc = peggle2::plat::QpcNow();
     }
     __imp__sub_8261EF88(ctx, base);
     NoteFlips();
@@ -192,7 +187,7 @@ PPC_FUNC(sub_8261D378)
         {
             if (t_d3dWaitSpins == 0) t_d3dWaitSeq = GpuProgressSeq();
             ++t_d3dWaitSpins;
-            _mm_pause();
+            peggle2::plat::CpuPause();
         }
         else
         {
@@ -240,10 +235,8 @@ PPC_FUNC(sub_8261F0B8)
     if (g_flipLog && dev)
     {
         static int n = 0;
-        LARGE_INTEGER q, f;
-        QueryPerformanceCounter(&q);
-        QueryPerformanceFrequency(&f);
-        double into = g_vblankQpc ? double(q.QuadPart - g_vblankQpc) * 1000.0 / double(f.QuadPart) : -1;
+        int64_t q = peggle2::plat::QpcNow(), f = peggle2::plat::QpcFreq();
+        double into = g_vblankQpc ? double(q - g_vblankQpc) * 1000.0 / double(f) : -1;
         uint32_t target = Load32(dev + 16960), flips = Load32(dev + 16976);
         if (n++ < 600)
             Log("[flip] req %d: vblank %u, last target %u, interval %u -> target %u (%+d), %.1f ms into the vblank, %s%s", n, vb, lastTarget,

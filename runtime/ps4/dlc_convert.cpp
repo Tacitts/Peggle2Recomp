@@ -14,8 +14,7 @@
 #include <thread>
 #include <unordered_set>
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 
 namespace peggle2::ps4
 {
@@ -51,7 +50,7 @@ void ParallelForPolite(size_t count, Fn&& fn)
     for (unsigned t = 0; t < nThreads; ++t)
     {
         threads.emplace_back([&]() {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            peggle2::plat::SetCurrentThreadBelowNormal();
             while (true)
             {
                 size_t i = next.fetch_add(1, std::memory_order_relaxed);

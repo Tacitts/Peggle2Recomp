@@ -36,8 +36,10 @@ inline void Store64(uint32_t a, uint64_t v) { *(volatile uint64_t*)(g_base + a) 
 
 std::string LoadCString(uint32_t addr, size_t max = 4096);
 
-// Commit host pages backing [addr, addr+size). Idempotent.
+// Commit / decommit host pages backing [addr, addr+size). Idempotent.
 bool CommitGuest(uint32_t addr, uint32_t size);
+void DecommitGuest(uint32_t addr, uint32_t size);
+bool IsGuestPageCommitted(uint32_t addr);
 
 // Allocators over guest regions:
 //   virtual:  0x40000000 - 0x7BFFFFFF  (NtAllocateVirtualMemory, XamAlloc, stacks)
@@ -65,9 +67,20 @@ inline PPCFunc*& FuncSlot(uint32_t guest)
 void CallGuest(PPCContext& ctx, uint32_t guestFunc);
 // Allocate a synthetic guest function address backed by a host PPCFunc (for DLC vtables).
 uint32_t AllocateHostThunk(PPCFunc* fn);
+// Magical Masters DLC builder version: bump kMagicalMastersDlcVersion when a rebuild gives fixes
+// (soft recommendation banner); bump kMinMagicalMastersDlcVersion only if older main.rsb files
+// would crash or corrupt (hard gate that falls back to vanilla until reinstalled).
+constexpr uint32_t kMagicalMastersDlcVersion    = 2;
+constexpr uint32_t kMinMagicalMastersDlcVersion = 1;
 // True when the optional Magical Masters DLC overlay (mods/magical_masters/main.rsb) exists on disk.
 bool MagicalMastersInstalled(const std::filesystem::path& hintDir = {});
-// True when the Magical Masters DLC is both installed and enabled in settings (for start screen / UI).
+// Installed DLC builder version: 0 = not installed, 1 = pre-versioning (v0.5.0), 2+ = from dlc_version.txt.
+uint32_t MagicalMastersDlcVersion(const std::filesystem::path& hintDir = {});
+// True when an installed DLC was built with an older builder version and a rebuild is recommended.
+bool MagicalMastersDlcNeedsUpdate(const std::filesystem::path& hintDir = {});
+// True when an installed DLC is below kMinMagicalMastersDlcVersion and must be rebuilt before loading.
+bool MagicalMastersDlcIncompatible(const std::filesystem::path& hintDir = {});
+// True when the Magical Masters DLC is installed, compatible, and enabled in settings (for start screen / UI).
 bool MagicalMastersActive(const std::filesystem::path& hintDir = {});
 // Session-latched DLC state (decided once when main.rsb or DLC hooks first run so mid-session toggles never mismatch).
 bool MagicalMastersSessionActive();

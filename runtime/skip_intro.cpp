@@ -10,11 +10,8 @@
 //   - on the title, A is pulsed (input.cpp) until the title exits;
 //   - until then the renderer shows black (render.cpp), so the first screen is the main menu.
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 #include <atomic>
 
@@ -22,8 +19,8 @@ namespace
 {
     enum class Boot { Starting, Skipping, Done };
     std::atomic<Boot> g_boot{ Boot::Starting };
-    std::atomic<ULONGLONG> g_skipStart{ 0 }, g_titleStart{ 0 };
-    std::atomic<ULONGLONG> g_titleEntered{ 0 };   // when the title screen came up (title-art capture)
+    std::atomic<uint64_t> g_skipStart{ 0 }, g_titleStart{ 0 };
+    std::atomic<uint64_t> g_titleEntered{ 0 };   // when the title screen came up (title-art capture)
     std::atomic<uint8_t> g_savedPlayVideos{ 1 };  // app+2254 gates ALL videos/cutscenes; restore after Init
     constexpr uint32_t kAppGlobal = 0x82D8D748;   // the app object (also read by 0x821EE1B0)
 }
@@ -35,7 +32,7 @@ PPC_FUNC(sub_82242FE0)   // Init: enter
     if (g_boot.load() == Boot::Starting && GetSettings().skipIntro && !getenv("PEGGLE2_CAPTURE_TITLE"))
     {
         g_boot = Boot::Skipping;
-        g_skipStart = GetTickCount64();
+        g_skipStart = peggle2::plat::TickMs();
         if (uint32_t app = Load32(kAppGlobal))
         {
             g_savedPlayVideos = Load8(app + 2254);
@@ -68,9 +65,9 @@ PPC_FUNC(sub_822574D8)   // Title: enter
     if (g_boot.load() == Boot::Skipping)
     {
         if (uint32_t app = Load32(kAppGlobal)) Store8(app + 2254, g_savedPlayVideos.load());
-        g_titleStart = GetTickCount64();
+        g_titleStart = peggle2::plat::TickMs();
     }
-    g_titleEntered = GetTickCount64();
+    g_titleEntered = peggle2::plat::TickMs();
     Log("[intro] title screen");
     __imp__sub_822574D8(ctx, base);
 }
@@ -79,14 +76,14 @@ PPC_FUNC_IMPL(__imp__sub_82257780);
 PPC_FUNC(sub_82257780)   // Title: exit
 {
     if (g_boot.exchange(Boot::Done) == Boot::Skipping)
-        Log("[intro] main menu reached after %llu ms", (unsigned long long)(GetTickCount64() - g_skipStart.load()));
+        Log("[intro] main menu reached after %llu ms", (unsigned long long)(peggle2::plat::TickMs() - g_skipStart.load()));
     __imp__sub_82257780(ctx, base);
 }
 
 static bool StillSkipping()
 {
     if (g_boot.load() != Boot::Skipping) return false;
-    if (GetTickCount64() - g_skipStart.load() > 60000) { g_boot = Boot::Done; Log("[intro] skip gave up after 60 s"); return false; }
+    if (peggle2::plat::TickMs() - g_skipStart.load() > 60000) { g_boot = Boot::Done; Log("[intro] skip gave up after 60 s"); return false; }
     return true;
 }
 
@@ -95,10 +92,10 @@ static bool StillSkipping()
 bool IntroSkipPressingA()
 {
     if (!StillSkipping() || !g_titleStart.load()) return false;
-    return (GetTickCount64() - g_titleStart.load()) % 50 < 25;
+    return (peggle2::plat::TickMs() - g_titleStart.load()) % 50 < 25;
 }
 
-// GetTickCount64() when the title screen came up, 0 before (render.cpp: the title-art capture).
+// peggle2::plat::TickMs() when the title screen came up, 0 before (render.cpp: the title-art capture).
 uint64_t TitleScreenSince() { return g_titleEntered.load(); }
 
 // Show black instead of the boot screens (render.cpp).

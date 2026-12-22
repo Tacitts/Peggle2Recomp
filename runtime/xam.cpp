@@ -1,6 +1,7 @@
 // XAM (system services) imports: notifications, the signed-in profile, profile settings,
 // licensing.
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
 #include "settings_overlay.h"
 
@@ -9,10 +10,6 @@
 #include <map>
 #include <mutex>
 #include <unordered_map>
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 uint32_t CompleteOverlapped(uint32_t ov, uint32_t result, uint32_t length)
 {
@@ -219,9 +216,7 @@ namespace
 
     std::filesystem::path SettingsPath()
     {
-        char exe[MAX_PATH];
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        return std::filesystem::path(exe).parent_path() / "userdata" / "profile" / "settings.bin";
+        return peggle2::plat::ExecutableDir() / "userdata" / "profile" / "settings.bin";
     }
 
     void LoadSettings()

@@ -2,12 +2,14 @@
 //
 // Usage: Peggle2.exe [path\to\game]   (default: .\game next to the exe, then ..\game)
 #include "runtime.h"
+#include "platform.h"
 #include "settings_overlay.h"
 #include "settings.h"
 #include "achievements.h"
 
 #include <algorithm>
 #include <cstdarg>
+#include <ctime>
 #include <filesystem>
 #include <mutex>
 #include <vector>
@@ -15,16 +17,22 @@
 #include <file.h>
 #include <image.h>
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#include <cstdlib>
+#include <thread>
+#include <unordered_map>
+
+#ifdef _WIN32
 #include <dbghelp.h>
 #include <tlhelp32.h>
 #include <timeapi.h>
-#include <cstdlib>
-#include <thread>
 #include <xmmintrin.h>
-#include <unordered_map>
+#else
+#include <csignal>
+#include <execinfo.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 PPC_EXTERN_FUNC(_xstart);
 
@@ -32,6 +40,7 @@ bool ReserveGuestSpace();
 thread_local const char* g_lastImport = "(none)";
 
 static FILE* g_logFile = nullptr;
+static std::filesystem::path g_logPath;
 #ifdef PEGGLE2_PGO_GENERATE
 extern "C" int __llvm_profile_write_file();
 #endif
@@ -113,6 +122,7 @@ static uint32_t GuestFuncForHost(uintptr_t rip)
     return std::prev(it)->second;
 }
 
+#ifdef _WIN32
 // ---- Host address -> generated source line -> guest instruction (needs the PDB) ------------
 // XenonRecomp writes "// XXXXXXXX mnemonic operands" above every translated instruction, so
 // the nearest such comment at or above the line is the guest instruction being executed.
@@ -349,10 +359,77 @@ static LONG CALLBACK CrashHandler(PEXCEPTION_POINTERS ep)
     LogFlush();
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#else
+void LogGuestBacktrace()
+{
+    void* frames[32];
+    int n = backtrace(frames, 32);
+    for (int i = 1; i < n; i++)
+    {
+        uint32_t g = GuestFuncForHost(uintptr_t(frames[i]));
+        if (g) Log("     #%-2d guest 0x%08X  (host %p)", i - 1, g, frames[i]);
+    }
+}
+void SampleThreadStack(void*) {}
+void WatchGuestWrite(uint32_t) {}
+void UnwatchGuestWrite() {}
+
+static const char* SignalName(int sig)
+{
+    switch (sig)
+    {
+    case SIGSEGV: return "SIGSEGV";
+    case SIGBUS:  return "SIGBUS";
+    case SIGILL:  return "SIGILL";
+    case SIGFPE:  return "SIGFPE";
+    case SIGABRT: return "SIGABRT";
+    default:      return "SIG";
+    }
+}
+
+static void PosixCrashHandler(int sig, siginfo_t* info, void* /*uctx*/)
+{
+    static std::atomic<bool> inCrash{ false };
+    if (inCrash.exchange(true)) { _exit(128 + sig); }
+
+    Log("==== CRASH: %s (%d)", SignalName(sig), sig);
+    if (info && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE))
+    {
+        uintptr_t addr = reinterpret_cast<uintptr_t>(info->si_addr);
+        if (g_base && addr >= reinterpret_cast<uintptr_t>(g_base) && addr < reinterpret_cast<uintptr_t>(g_base) + kGuestSpace)
+            Log("     fault at guest address 0x%08X", uint32_t(addr - reinterpret_cast<uintptr_t>(g_base)));
+        else
+            Log("     fault at host address %p", info->si_addr);
+    }
+    Log("     guest thread: KTHREAD 0x%08X id %u; last import: %s",
+        t_kthread, t_kthread ? Load32(t_kthread + 0x14C) : 0, g_lastImport);
+    LogGuestBacktrace();
+    LogFlush();
+
+    std::error_code ec;
+    auto dir = PortDir() / "crashes";
+    std::filesystem::create_directories(dir, ec);
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    char stamp[64];
+    strftime(stamp, sizeof(stamp), "crash-%Y%m%d-%H%M%S", &tm);
+    auto outPath = dir / (std::string(stamp) + ".txt");
+    if (!g_logPath.empty() && std::filesystem::exists(g_logPath, ec))
+    {
+        std::filesystem::copy_file(g_logPath, outPath, std::filesystem::copy_options::overwrite_existing, ec);
+        Log("     crash report: %s", outPath.string().c_str());
+        LogFlush();
+    }
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+#endif
 
 // Installed in every function-table slot that has no recompiled function.
 static void MissingFunctionTrap(PPCContext& ctx, uint8_t* base)
 {
+    (void)base;
 #ifdef PPC_CONFIG_CTR_AS_LOCAL
     // CTR lives in the calling function's locals: the target isn't recorded in the context.
     Log("==== indirect call to an address that is not a recompiled function start (lr 0x%08llX)",
@@ -362,7 +439,12 @@ static void MissingFunctionTrap(PPCContext& ctx, uint8_t* base)
         ctx.ctr.u32, (unsigned long long)ctx.lr);
 #endif
     Log("     add it as a function in config/peggle2.base.toml if it is real code");
+    LogFlush();
+#ifdef _WIN32
     __debugbreak(); // reported by CrashHandler with the guest call chain
+#else
+    __builtin_trap();
+#endif
 }
 
 // ---- Startup ------------------------------------------------------------------------------
@@ -372,9 +454,7 @@ static std::filesystem::path FindGameDir(int argc, char** argv)
     std::vector<std::filesystem::path> candidates;
     for (int i = 1; i < argc; i++)
         if (argv[i][0] != '-') { candidates.emplace_back(argv[i]); break; }
-    char exe[MAX_PATH];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    auto dir = std::filesystem::path(exe).parent_path();
+    auto dir = peggle2::plat::ExecutableDir();
     candidates.push_back(dir / "game");
     for (auto d = dir; d.has_parent_path() && d != d.parent_path(); d = d.parent_path())
         candidates.push_back(d / "game");
@@ -390,18 +470,37 @@ static void RotateLogs()
 {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::exists("peggle2_runtime.log", ec)) return;
-    fs::create_directories("logs", ec);
-    auto written = fs::last_write_time("peggle2_runtime.log", ec);
-    auto sys = std::chrono::clock_cast<std::chrono::system_clock>(written);
-    std::time_t t = std::chrono::system_clock::to_time_t(sys);
+#ifdef _WIN32
+    fs::path logFile = "peggle2_runtime.log";
+    fs::path logsDir = "logs";
+#else
+    fs::path baseDir = peggle2::plat::ExecutableDir();
+    fs::path logFile = baseDir / "peggle2_runtime.log";
+    fs::path logsDir = baseDir / "logs";
+#endif
+    if (!fs::exists(logFile, ec)) return;
+    fs::create_directories(logsDir, ec);
+    std::time_t t = std::time(nullptr);
+#ifdef _WIN32
+    auto written = fs::last_write_time(logFile, ec);
+    if (!ec)
+    {
+        auto sys = std::chrono::clock_cast<std::chrono::system_clock>(written);
+        t = std::chrono::system_clock::to_time_t(sys);
+    }
     std::tm tm{};
     localtime_s(&tm, &t);
+#else
+    struct stat st{};
+    if (stat(logFile.string().c_str(), &st) == 0) t = st.st_mtime;
+    std::tm tm{};
+    localtime_r(&t, &tm);
+#endif
     char name[64];
-    strftime(name, sizeof(name), "logs/peggle2_%Y%m%d-%H%M%S.log", &tm);
-    fs::rename("peggle2_runtime.log", name, ec);
+    strftime(name, sizeof(name), "peggle2_%Y%m%d-%H%M%S.log", &tm);
+    fs::rename(logFile, logsDir / name, ec);
     std::vector<fs::path> old;
-    for (auto& e : fs::directory_iterator("logs", ec))
+    for (auto& e : fs::directory_iterator(logsDir, ec))
         if (e.path().extension() == ".log") old.push_back(e.path());
     std::sort(old.begin(), old.end());
     for (size_t i = 0; i + 10 < old.size(); i++) fs::remove(old[i], ec);
@@ -412,10 +511,19 @@ void NameHostThread(const char* fmt, ...)
 {
     char buf[128];
     va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+#ifdef _WIN32
     wchar_t w[128];
     MultiByteToWideChar(CP_UTF8, 0, buf, -1, w, 128);
     SetThreadDescription(GetCurrentThread(), w);
+#elif defined(__APPLE__)
+    pthread_setname_np(buf);
+#else
+    buf[15] = '\0';
+    pthread_setname_np(pthread_self(), buf);
+#endif
 }
+
+#ifdef _WIN32
 
 // Samples every thread of the process about once a millisecond (suspend, read RIP, resume) and
 // logs, per thread, the share of samples per function: guest functions show as sub_XXXXXXXX,
@@ -779,9 +887,13 @@ static void SpikeProfilerThread()
         Sleep(1);
     }
 }
+#else
+void ProfilerReportSpike(int64_t, int64_t) {}
+#endif
 
 static int RunMain(int argc, char** argv)
 {
+#ifdef _WIN32
     // Built as a Windows program, so there is no console; PEGGLE2_CONSOLE=1 opens one and shows
     // the log there too (stdout redirected by a script, as tools/run.ps1 does, works either way).
     if (const char* c = getenv("PEGGLE2_CONSOLE"); c && *c && *c != '0' && AllocConsole())
@@ -790,6 +902,7 @@ static int RunMain(int argc, char** argv)
         freopen_s(&f, "CONOUT$", "w", stdout);
         freopen_s(&f, "CONOUT$", "w", stderr);
     }
+#endif
     // RecompLauncher's setup step (no window): --prepare [--game=<package or folder>], see install.cpp.
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "--prepare") == 0)
@@ -819,24 +932,52 @@ static int RunMain(int argc, char** argv)
             fprintf(stderr, "ERROR: %s\n", error.c_str());
             return 1;
         }
-    // Under RecompLauncher, keep the log, logs\ and crash reports in the game's folder whichever
+    // Under RecompLauncher, keep the log, logs/ and crash reports in the game's folder whichever
     // folder it was started from (the hidden title-art run keeps its own folder).
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0 && !getenv("PEGGLE2_CAPTURE_TITLE"))
     {
-        wchar_t self[MAX_PATH];
-        GetModuleFileNameW(nullptr, self, MAX_PATH);
-        SetCurrentDirectoryW(std::filesystem::path(self).parent_path().wstring().c_str());
+        std::error_code ec;
+        std::filesystem::current_path(peggle2::plat::ExecutableDir(), ec);
     }
+#ifdef _WIN32
     // 1 ms timer resolution for the whole run: the GPU thread's idle wait, the audio tick and
     // the guest's own Sleep()s otherwise last a 15.6 ms timer tick, which made frames late.
     timeBeginPeriod(1);
+#endif
     RotateLogs();
+#ifdef _WIN32
+    g_logPath = "peggle2_runtime.log";
     g_logFile = fopen("peggle2_runtime.log", "w");
+#else
+    {
+        g_logPath = peggle2::plat::ExecutableDir() / "peggle2_runtime.log";
+        g_logFile = fopen(g_logPath.string().c_str(), "w");
+        if (!g_logFile)
+        {
+            g_logPath = "peggle2_runtime.log";
+            g_logFile = fopen("peggle2_runtime.log", "w");
+        }
+    }
+#endif
     if (g_logFile) setvbuf(g_logFile, nullptr, _IOFBF, 1 << 16);
     setvbuf(stdout, nullptr, _IOFBF, 1 << 16);
     std::thread(LogFlushThread).detach();
     atexit(LogFlush);
+#ifdef _WIN32
     AddVectoredExceptionHandler(1, CrashHandler);
+#else
+    {
+        struct sigaction sa{};
+        sa.sa_sigaction = PosixCrashHandler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+        sigaction(SIGSEGV, &sa, nullptr);
+        sigaction(SIGBUS,  &sa, nullptr);
+        sigaction(SIGILL,  &sa, nullptr);
+        sigaction(SIGFPE,  &sa, nullptr);
+        sigaction(SIGABRT, &sa, nullptr);
+    }
+#endif
 
     g_gameDir = FindGameDir(argc, argv);
     LoadPortSettings();
@@ -844,7 +985,13 @@ static int RunMain(int argc, char** argv)
     // (settings_overlay.cpp), which also installs the game from the player's package when it isn't
     // there yet. launcher.skip goes straight to an installed game (F1 opens the settings later);
     // automated runs (scripts, the title-art capture, PEGGLE2_NO_LAUNCHER) skip it too.
-    bool forceLauncher = getenv("PEGGLE2_LAUNCHER") != nullptr || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+    bool forceLauncher = getenv("PEGGLE2_LAUNCHER") != nullptr;
+#ifdef _WIN32
+    forceLauncher = forceLauncher || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+#else
+    extern bool HostShiftHeld();
+    forceLauncher = forceLauncher || HostShiftHeld();
+#endif
     for (int i = 1; i < argc; i++)
         if (strcmp(argv[i], "--launcher") == 0 || strcmp(argv[i], "--settings") == 0) forceLauncher = true;
     bool automated = (getenv("PEGGLE2_NO_LAUNCHER") || getenv("PEGGLE2_AUTOPRESS") || getenv("PEGGLE2_CAPTURE_TITLE")) && !forceLauncher;
@@ -863,7 +1010,7 @@ static int RunMain(int argc, char** argv)
     ApplySettingsToEnvironment();
     if (g_gameDir.empty())
     {
-        Log("Could not find game\\Default.xex. Pass the extracted game folder as the first argument.");
+        Log("Could not find game/Default.xex. Pass the extracted game folder as the first argument.");
         return 1;
     }
     Log("[boot] game folder: %s", g_gameDir.string().c_str());
@@ -894,7 +1041,7 @@ static int RunMain(int argc, char** argv)
     // Indirect-call table: 8 bytes per guest instruction, right after the image, plus host thunks.
     uint64_t tableStart = PPC_IMAGE_BASE + PPC_IMAGE_SIZE;
     uint64_t tableSize = (PPC_CODE_SIZE + kHostThunkReserve) * 2;
-    if (!VirtualAlloc(g_base + tableStart, size_t(tableSize), MEM_COMMIT, PAGE_READWRITE))
+    if (!CommitGuest(uint32_t(tableStart), uint32_t(tableSize)))
     {
         Log("[boot] cannot commit function table");
         return 1;
@@ -912,11 +1059,12 @@ static int RunMain(int argc, char** argv)
 #ifdef PEGGLE2_PGO_GENERATE
     // Automated benchmarks and the game both terminate without running CRT exit handlers.
     std::thread([] {
-        Sleep(120000);
+        peggle2::plat::SleepMs(120000);
         Log("[pgo] profile write result %d", __llvm_profile_write_file());
         LogFlush();
     }).detach();
 #endif
+#ifdef _WIN32
     if (const char* p = getenv("PEGGLE2_PROFILE"); p && strcmp(p, "spikes") == 0)
         std::thread(SpikeProfilerThread).detach();
     else if (p)   // "start,seconds": sample all threads
@@ -924,6 +1072,7 @@ static int RunMain(int argc, char** argv)
         double start = atof(p), secs = strchr(p, ',') ? atof(strchr(p, ',') + 1) : 20;
         std::thread(ProfilerThread, start, secs).detach();
     }
+#endif
 
     // Hardware register windows (GPU at 0x7FC80000, XMA at 0x7FEA0000, ...). D3D and the
     // audio driver touch these directly. For now they are plain zeroed memory: no hardware
@@ -954,7 +1103,36 @@ static int RunMain(int argc, char** argv)
     return 0;
 }
 
+#ifdef _WIN32
 int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int)
 {
     return RunMain(__argc, __argv);
 }
+#else
+extern bool InitHostSdl();
+extern int RunRendererMainLoop();
+extern void StopRendererMainLoop(int exitCode);
+
+int main(int argc, char** argv)
+{
+    // CLI-only setup commands run synchronously without opening a window.
+    for (int i = 1; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--prepare") == 0 || strcmp(argv[i], "--build-hd") == 0 ||
+            strcmp(argv[i], "--build-dlc") == 0 || strcmp(argv[i], "--build-hd-only") == 0)
+            return RunMain(argc, argv);
+    }
+    // Initialize SDL2 once on the main thread before spawning any worker threads (macOS Cocoa
+    // and Linux Wayland/X11 require SDL_Init + window/event pumping on the main thread).
+    InitHostSdl();
+    std::thread guestThread([argc, argv] {
+        NameHostThread("guest-main");
+        int rc = RunMain(argc, argv);
+        StopRendererMainLoop(rc);
+    });
+    int rc = RunRendererMainLoop();
+    if (guestThread.joinable()) guestThread.detach();
+    LogFlush();
+    return rc;
+}
+#endif

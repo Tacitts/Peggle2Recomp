@@ -26,15 +26,18 @@
 //   sub_822653F0  AreaSelectState::Update
 #include "area_nav.h"
 #include "runtime.h"
+#include "platform.h"
+#ifndef _WIN32
+#include <SDL.h>
+#endif
 #include "settings.h"
 #include "settings_overlay.h"
 
 #include "imgui.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifdef _WIN32
 #include <xinput.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -107,7 +110,7 @@ namespace
     std::mutex g_snapLock;
     std::vector<AreaItem> g_items;
     int g_currentArea = 0;
-    ULONGLONG g_lastJumpMs = 0;
+    uint64_t g_lastJumpMs = 0;
     int g_lastJumpFrom = -1;
 
     // Pending jump request (drained on the game thread in AreaSelectState::Update).
@@ -127,7 +130,7 @@ namespace
 
     // Mouse wheel accumulator & stationary-mouse hover suppression after a quick-jump.
     int g_wheelAccum = 0;
-    std::atomic<ULONGLONG> g_suppressUntilMs{ 0 };
+    std::atomic<uint64_t> g_suppressUntilMs{ 0 };
     std::atomic<uint64_t> g_suppressMoveSeq{ 0 };
     std::atomic<uint64_t> g_lastMouseMoves{ 0 };
 
@@ -204,14 +207,41 @@ namespace
         if (size == 0 || size > 256) return {};
         uint32_t ptr = (cap >= 8) ? Load32(obj) : obj;
         if (!PlausibleGuest(ptr)) return {};
-        std::wstring ws;
-        ws.reserve(size);
+        std::string utf8;
+        utf8.reserve(size);
         for (uint32_t i = 0; i < size; ++i)
-            ws.push_back(wchar_t(Load16(ptr + i * 2)));
-        int needed = WideCharToMultiByte(CP_UTF8, 0, ws.data(), int(ws.size()), nullptr, 0, nullptr, nullptr);
-        if (needed <= 0) return {};
-        std::string utf8(size_t(needed), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, ws.data(), int(ws.size()), utf8.data(), needed, nullptr, nullptr);
+        {
+            uint32_t cp = Load16(ptr + i * 2);
+            if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < size)
+            {
+                uint32_t lo = Load16(ptr + (i + 1) * 2);
+                if (lo >= 0xDC00u && lo <= 0xDFFFu)
+                {
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    ++i;
+                }
+            }
+            if (cp < 0x80u)
+                utf8.push_back(char(cp));
+            else if (cp < 0x800u)
+            {
+                utf8.push_back(char(0xC0u | (cp >> 6)));
+                utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+            }
+            else if (cp < 0x10000u)
+            {
+                utf8.push_back(char(0xE0u | (cp >> 12)));
+                utf8.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+                utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+            }
+            else
+            {
+                utf8.push_back(char(0xF0u | (cp >> 18)));
+                utf8.push_back(char(0x80u | ((cp >> 12) & 0x3Fu)));
+                utf8.push_back(char(0x80u | ((cp >> 6) & 0x3Fu)));
+                utf8.push_back(char(0x80u | (cp & 0x3Fu)));
+            }
+        }
         return utf8;
     }
 
@@ -472,7 +502,7 @@ namespace
         }
         ParkOffscreenWidgets(state, uint32_t(targetArea));
 
-        ULONGLONG now = GetTickCount64();
+        uint64_t now = peggle2::plat::TickMs();
         {
             std::lock_guard<std::mutex> g(g_snapLock);
             g_lastJumpFrom = int(oldArea);
@@ -796,22 +826,22 @@ bool AreaNavConsumeWheel(int delta)
 bool AreaNavSuppressHover(uint64_t mouseMoves)
 {
     g_lastMouseMoves.store(mouseMoves, std::memory_order_relaxed);
-    ULONGLONG until = g_suppressUntilMs.load(std::memory_order_relaxed);
+    uint64_t until = g_suppressUntilMs.load(std::memory_order_relaxed);
     if (!until) return false;
     if (mouseMoves != g_suppressMoveSeq.load(std::memory_order_relaxed))
     {
         g_suppressUntilMs.store(0, std::memory_order_relaxed);
         return false;
     }
-    return GetTickCount64() < until;
+    return peggle2::plat::TickMs() < until;
 }
 
 bool AreaNavFeedPad(uint16_t buttons, int16_t thumbLX, int16_t thumbLY)
 {
     static int heldBumperDir = 0;
-    static ULONGLONG bumperNextRepeatMs = 0;
+    static uint64_t bumperNextRepeatMs = 0;
     static int heldNavDir = 0;
-    static ULONGLONG navNextRepeatMs = 0;
+    static uint64_t navNextRepeatMs = 0;
 
     if (!AreaNavActive())
     {
@@ -822,7 +852,7 @@ bool AreaNavFeedPad(uint16_t buttons, int16_t thumbLX, int16_t thumbLY)
         return false;
     }
 
-    ULONGLONG now = GetTickCount64();
+    uint64_t now = peggle2::plat::TickMs();
 
     // 1. LB / RB (and mapped keyboard Q / E): immediate jump + auto-repeat.
     bool lb = (buttons & XINPUT_GAMEPAD_LEFT_SHOULDER) != 0;
@@ -881,7 +911,11 @@ bool AreaNavFeedPad(uint16_t buttons, int16_t thumbLX, int16_t thumbLY)
 bool AreaNavHandleKeyDown(int vk, bool repeat)
 {
     if (!AreaNavActive()) return false;
+#ifdef _WIN32
     if ((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000)) return false;
+#else
+    if (SDL_GetModState() & (KMOD_CTRL | KMOD_ALT)) return false;
+#endif
     if (KeyBoundInSettings(vk)) return false;
 
     int count = 0;
@@ -918,7 +952,7 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
 
     std::vector<AreaItem> items;
     int curArea = 0;
-    ULONGLONG lastJumpMs = 0;
+    uint64_t lastJumpMs = 0;
     {
         std::lock_guard<std::mutex> g(g_snapLock);
         items = g_items;
@@ -1092,8 +1126,8 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
     }
     else if (lastJumpMs != 0)
     {
-        ULONGLONG age = GetTickCount64() - lastJumpMs;
-        constexpr ULONGLONG kHoldMs = 1350, kFadeMs = 450;
+        uint64_t age = peggle2::plat::TickMs() - lastJumpMs;
+        constexpr uint64_t kHoldMs = 1350, kFadeMs = 450;
         if (age < kHoldMs + kFadeMs)
         {
             captionIdx = curArea;

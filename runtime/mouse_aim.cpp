@@ -22,14 +22,11 @@
 // exact to 4 digits at two angles). With mouse_aim_trajectory (default) the angle is chosen so
 // the ball's path passes through the pointer; otherwise the barrel points at it.
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
 #include "mouse_aim.h"
 #include "area_nav.h"
 #include "settings_overlay.h"
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 #include <atomic>
 #include <algorithm>
@@ -46,7 +43,7 @@ namespace
     constexpr uint32_t kAbsoluteAimReturn = 0x8223BE9C;   // return address of the query in 0x8223BD10
 
     std::atomic<float> g_x{ 640.0f }, g_y{ 360.0f };      // pointer in the 1280x720 frame
-    std::atomic<ULONGLONG> g_mouseTime{ 0 }, g_padTime{ 0 };
+    std::atomic<uint64_t> g_mouseTime{ 0 }, g_padTime{ 0 };
     std::atomic<bool> g_helpBackHovered{ false };
     std::atomic<bool> g_rightButton{ false }, g_rightTapped{ false };
     std::atomic<int> g_wheelDelta{ 0 };                   // accumulated WM_MOUSEWHEEL delta (120 = 1 notch)
@@ -56,9 +53,9 @@ namespace
     constexpr double kWheelStepRad = 0.0015;              // ~0.086 deg per notch (fine-aim)
     std::atomic<uint64_t> g_moves{ 0 }, g_leftPresses{ 0 }, g_leftReleases{ 0 };
     std::atomic<bool> g_clickAsA{ false }, g_clickTap{ false };
-    std::atomic<ULONGLONG> g_aimQueryTime{ 0 };
+    std::atomic<uint64_t> g_aimQueryTime{ 0 };
     std::atomic<uint32_t> g_mainWidget{ 0 };
-    std::atomic<ULONGLONG> g_launcherTime{ 0 };
+    std::atomic<uint64_t> g_launcherTime{ 0 };
     // Set by the handlers that actually received the current pointer move.
     thread_local bool t_settingsMenu = false, t_howToPlay = false;
     thread_local bool t_adventure = false, t_dialogOK = false;
@@ -130,7 +127,7 @@ void MouseAimPointer(float gx, float gy)
         if (dx * dx + dy * dy < 9.0f) return;   // ignore < 3 px bump while fine-aiming
         g_wheelMode.store(false, std::memory_order_relaxed);
     }
-    g_mouseTime = GetTickCount64();
+    g_mouseTime = peggle2::plat::TickMs();
     g_moves++;
 }
 
@@ -143,7 +140,7 @@ void MouseAimWheel(int delta)
 {
     if (!delta || !GetSettings().mouseAim) return;
     g_wheelDelta.fetch_add(delta, std::memory_order_relaxed);
-    g_mouseTime = GetTickCount64();
+    g_mouseTime = peggle2::plat::TickMs();
 }
 
 void MouseAimButton(int button, bool down)
@@ -154,7 +151,7 @@ void MouseAimButton(int button, bool down)
         if (down) g_rightTapped = true;
         return;
     }
-    if (down) { g_leftPresses++; g_mouseTime = GetTickCount64(); }
+    if (down) { g_leftPresses++; g_mouseTime = peggle2::plat::TickMs(); }
     else g_leftReleases++;
 }
 
@@ -162,7 +159,7 @@ void MouseAimPadUsed()
 {
     g_wheelMode.store(false, std::memory_order_relaxed);
     g_wheelDelta.store(0, std::memory_order_relaxed);
-    g_padTime = GetTickCount64();
+    g_padTime = peggle2::plat::TickMs();
 }
 
 bool MouseAimOwnsAim()
@@ -172,7 +169,7 @@ bool MouseAimOwnsAim()
 
 // The aim controller asked for an absolute aim while the launcher had an active aim preview
 // (a shot is being aimed, not during Bjorn/Master dialogue or ball flight).
-static bool Aiming() { return GetTickCount64() - g_aimQueryTime.load() < 60; }
+static bool Aiming() { return peggle2::plat::TickMs() - g_aimQueryTime.load() < 60; }
 
 // A left click becomes A (decided by MouseMenuUpdate) while aiming, on "press A" prompts and
 // whenever the pointer isn't on a button. g_clickTap makes even a click shorter than a poll count.
@@ -494,11 +491,17 @@ PPC_FUNC(sub_8225C9D0)
 // stale pointer reads as 0 instead of faulting.
 static bool GuestReadable(uint32_t a)
 {
+#ifdef _WIN32
     uintptr_t h = uintptr_t(g_base) + a;
     MEMORY_BASIC_INFORMATION m{};
     if (!VirtualQuery((void*)h, &m, sizeof(m)) || m.State != MEM_COMMIT || m.Protect == 0 || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
         return false;
     return h + 4 <= uintptr_t(m.BaseAddress) + m.RegionSize;
+#else
+    if (!IsGuestPageCommitted(a)) return false;
+    if ((a & 0xFFFu) > 0xFFCu) return IsGuestPageCommitted(a + 4);
+    return true;
+#endif
 }
 // Remember checked values within a read-only tree traversal. Guest calls can free UI nodes.
 struct TargetReads
@@ -759,14 +762,14 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     static bool pointerClick = false;   // the click in progress went to the menu as a pointer press
     static int sentX = -1, sentY = -1;  // where the game last saw the pointer
     static bool wasAiming = false;
-    static ULONGLONG lastProbeTime = 0, transitionUntil = 0;
-    static ULONGLONG nextStep = 0, adventureUntil = 0;
+    static uint64_t lastProbeTime = 0, transitionUntil = 0;
+    static uint64_t nextStep = 0, adventureUntil = 0;
     static uint64_t stepMove = 0;
     static uint64_t waitingPress = 0;
     static float waitingX = 0, waitingY = 0;
     uint64_t moves = g_moves.load(), presses = g_leftPresses.load(), releases = g_leftReleases.load();
     float px = g_x.load(), py = g_y.load();
-    ULONGLONG now = GetTickCount64();
+    uint64_t now = peggle2::plat::TickMs();
     bool aiming = Aiming();
     bool pressPending = presses != sentPresses;
     if (aiming || !widget || now >= transitionUntil) transitionUntil = 0;
@@ -800,7 +803,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
 
     // Recheck when the pointer is still so a newly opened or animated menu can
     // highlight the button underneath it. A pending click always refreshes hover first.
-    constexpr ULONGLONG kHoverRefreshMs = 32;
+    constexpr uint64_t kHoverRefreshMs = 32;
     bool needProbe = !aiming && widget && (moves != sentMove || wasAiming || pressPending || transitionUntil ||
                                            now - lastProbeTime >= kHoverRefreshMs);
     sentMove = moves;
@@ -948,13 +951,13 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
 PPC_FUNC_IMPL(__imp__sub_82155858);
 PPC_FUNC(sub_82155858)
 {
-    ULONGLONG now = GetTickCount64();
+    uint64_t now = peggle2::plat::TickMs();
     if (now - g_launcherTime.load() > 250) g_menuTargets = false;   // back in play
     g_launcherTime = now;
     __imp__sub_82155858(ctx, base);
 }
 
-bool MouseGameplayActive() { return GetTickCount64() - g_launcherTime.load() < 250; }
+bool MouseGameplayActive() { return peggle2::plat::TickMs() - g_launcherTime.load() < 250; }
 
 // The tutorial's "aim with the left stick" step (AimInputListener, message handler 0x8229C100):
 // stick-aim input events set its byte +8 ("aiming") and clear it on release; while it is set,
@@ -966,7 +969,7 @@ PPC_FUNC(sub_8229C100)
 {
     static uint32_t forced = 0;
     uint32_t self = ctx.r3.u32;
-    bool moving = GetSettings().mouseAim && Aiming() && MouseAimOwnsAim() && GetTickCount64() - g_mouseTime.load() < 150;
+    bool moving = GetSettings().mouseAim && Aiming() && MouseAimOwnsAim() && peggle2::plat::TickMs() - g_mouseTime.load() < 150;
     if (moving) { Store8(self + 8, 1); forced = self; }
     else if (forced == self) { Store8(self + 8, 0); forced = 0; }
     __imp__sub_8229C100(ctx, base);
@@ -975,7 +978,7 @@ PPC_FUNC(sub_8229C100)
 bool MouseCursorHiddenForGameplay()
 {
     if (!GetSettings().hideCursorInGameplay) return false;
-    return GetTickCount64() - g_launcherTime.load() < 250 && !g_menuTargets.load();
+    return peggle2::plat::TickMs() - g_launcherTime.load() < 250 && !g_menuTargets.load();
 }
 
 // The shared "return 0" function: also the local input source's absolute-aim query.
@@ -993,7 +996,7 @@ PPC_FUNC(sub_823C2A78)
         // the Try Again screen and blocks menu hit-testing.
         bool hasAimDots = shooter && Load32(shooter + 1800) != Load32(shooter + 1804);
         bool readyToFire = hasAimDots && Load32(shooter + 528) == 3 && Load32(shooter + 1528) != 0;
-        if (readyToFire) g_aimQueryTime = GetTickCount64();
+        if (readyToFire) g_aimQueryTime = peggle2::plat::TickMs();
         if (hasAimDots && (readyToFire || !g_menuTargets.load()) && MouseAimOwnsAim())
         {
             uint32_t out = ctx.r4.u32;

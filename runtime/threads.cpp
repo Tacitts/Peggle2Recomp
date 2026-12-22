@@ -11,6 +11,7 @@
 //        6 thread, 8 notification timer, 9 synchronization timer.
 // KMUTANT: +0x18 OwnerThread.  KSEMAPHORE: +0x10 Limit.
 #include "runtime.h"
+#include "platform.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -18,11 +19,9 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <intrin.h>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
 using Clock = std::chrono::steady_clock;
 
@@ -147,9 +146,7 @@ static bool Deadline(uint32_t timeoutPtr, Clock::time_point& deadline)
     }
     else
     {
-        FILETIME ft;
-        GetSystemTimeAsFileTime(&ft);
-        int64_t now = int64_t((uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime);
+        int64_t now = int64_t(peggle2::plat::HostFileTime100ns());
         deadline = Clock::now() + std::chrono::microseconds(std::max<int64_t>(0, t - now) / 10);
     }
     return true;
@@ -594,7 +591,11 @@ IMPORT(ExTerminateThread)
     Log("[thread] ExTerminateThread(0x%08X)", ctx.r3.u32);
     UnregisterGuestThread();
     if (t_kthread) SetEventState(t_kthread, 1);
+#ifdef _WIN32
     ExitThread(ctx.r3.u32);
+#else
+    pthread_exit(nullptr);
+#endif
 }
 
 IMPORT(KeSetAffinityThread) { ctx.r3.u64 = 0; }
@@ -656,18 +657,21 @@ IMPORT(NtDuplicateObject)
 // guest word, so title code that also touches it with lwarx/stwcx stays coherent.
 static void SpinAcquire(uint32_t lock)
 {
-    auto* p = (volatile long*)GuestPtr(lock);
-    long owner = long(__builtin_bswap32(t_kthread ? t_kthread : 1));
+    auto* p = reinterpret_cast<uint32_t*>(GuestPtr(lock));
+    uint32_t owner = __builtin_bswap32(t_kthread ? t_kthread : 1);
     for (int spins = 0;; spins++)
     {
-        if (*p == 0 && _InterlockedCompareExchange(p, owner, 0) == 0) return;
+        uint32_t expected = 0;
+        if (__atomic_load_n(p, __ATOMIC_RELAXED) == 0 &&
+            __atomic_compare_exchange_n(p, &expected, owner, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
         if (spins > 64) std::this_thread::yield();
-        else _mm_pause();
+        else peggle2::plat::CpuPause();
     }
 }
 static void SpinRelease(uint32_t lock)
 {
-    _InterlockedExchange((volatile long*)GuestPtr(lock), 0);
+    __atomic_exchange_n(reinterpret_cast<uint32_t*>(GuestPtr(lock)), 0u, __ATOMIC_RELEASE);
 }
 
 // u32 KfAcquireSpinLock(KSPIN_LOCK*) -> previous IRQL ; KfReleaseSpinLock(KSPIN_LOCK*, irql)

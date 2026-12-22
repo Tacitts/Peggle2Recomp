@@ -10,11 +10,10 @@
 // (the physical allocator's range). Command buffers are big-endian dwords. Memory writes
 // carry an endian-swap mode in the low 2 address bits (0 none, 1 8in16, 2 8in32, 3 16in32).
 #include "runtime.h"
+#include "platform.h"
 
 bool IntroSkipHidingScreen();   // skip_intro.cpp
 #include "frame_stats.h"
-#include <windows.h>
-#include <intrin.h>
 #include "xenos.h"
 
 #include <algorithm>
@@ -598,7 +597,29 @@ namespace
     std::atomic<uint64_t> g_hostVblanks{ 0 };
     std::atomic<bool> g_hostVblankMode{ false };
     uint64_t g_hostVblanksSeen = 0;
+#ifdef _WIN32
     HANDLE g_gpuWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // host vblank or kickoff arrived
+    inline void SignalGpuWake() { SetEvent(g_gpuWake); }
+    inline void WaitGpuWake(uint32_t ms) { WaitForSingleObject(g_gpuWake, ms); }
+#else
+    std::mutex g_gpuWakeLock;
+    std::condition_variable g_gpuWakeCv;
+    bool g_gpuWakeSignaled = false;
+    inline void SignalGpuWake()
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_gpuWakeLock);
+            g_gpuWakeSignaled = true;
+        }
+        g_gpuWakeCv.notify_one();
+    }
+    inline void WaitGpuWake(uint32_t ms)
+    {
+        std::unique_lock<std::mutex> lk(g_gpuWakeLock);
+        g_gpuWakeCv.wait_for(lk, std::chrono::milliseconds(ms), [] { return g_gpuWakeSignaled; });
+        g_gpuWakeSignaled = false;
+    }
+#endif
     std::mutex g_drainLock;
     std::condition_variable g_drainCv;
     std::atomic<uint32_t> g_readPtrAtomic{ 0 };
@@ -898,10 +919,10 @@ namespace
                 if (spins < 2)
                 {
                     ++spins;
-                    _mm_pause();
+                    peggle2::plat::CpuPause();
                     continue;
                 }
-                DWORD waitMs = 1;
+                uint32_t waitMs = 1;
                 if (!IntroSkipHidingScreen())
                 {
                     if (g_hostVblankMode.load(std::memory_order_relaxed))
@@ -911,10 +932,10 @@ namespace
                     else
                     {
                         auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(g_nextVblank - std::chrono::steady_clock::now()).count();
-                        waitMs = DWORD(std::clamp<long long>(rem, 1, 2));
+                        waitMs = uint32_t(std::clamp<long long>(rem, 1, 2));
                     }
                 }
-                WaitForSingleObject(g_gpuWake, waitMs);
+                WaitGpuWake(waitMs);
                 if (!warned && std::chrono::steady_clock::now() - start > std::chrono::seconds(2))
                 {
                     Log("[gpu] WAIT_REG_MEM still waiting: %s 0x%08X & 0x%X func %u ref 0x%X (value 0x%X)",
@@ -1133,7 +1154,7 @@ namespace
             uint32_t wptrAfter = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % (g_ringDwords ? g_ringDwords : 1);
             if (g_ringDwords && wptrAfter != g_readPtr) continue;
             // Idle: wake at once for a host vblank or ring kickoff.
-            DWORD idleMs = 1;
+            uint32_t idleMs = 1;
             if (!IntroSkipHidingScreen())
             {
                 if (g_hostVblankMode.load(std::memory_order_relaxed))
@@ -1143,10 +1164,10 @@ namespace
                 else
                 {
                     auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(g_nextVblank - std::chrono::steady_clock::now()).count();
-                    idleMs = DWORD(std::clamp<long long>(rem, 1, 4));
+                    idleMs = uint32_t(std::clamp<long long>(rem, 1, 4));
                 }
             }
-            WaitForSingleObject(g_gpuWake, idleMs);
+            WaitGpuWake(idleMs);
         }
     }
 
@@ -1171,17 +1192,17 @@ void GpuHostVblank()
 {
     g_hostVblanks.fetch_add(1, std::memory_order_release);
     g_hostVblankMode.store(true, std::memory_order_relaxed);
-    SetEvent(g_gpuWake);
+    SignalGpuWake();
 }
 void GpuHostVblankLost() { g_hostVblankMode.store(false, std::memory_order_relaxed); }
-void GpuWake() { SetEvent(g_gpuWake); }
+void GpuWake() { SignalGpuWake(); }
 void GpuDrainRing()
 {
     if (t_onGpuThread || !g_ringDwords) return;
     uint32_t wptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
     if (g_readPtrAtomic.load(std::memory_order_acquire) == wptr && !g_ringBusy.load(std::memory_order_acquire))
         return;
-    SetEvent(g_gpuWake);
+    SignalGpuWake();
     std::unique_lock<std::mutex> lk(g_drainLock);
     g_drainCv.wait_for(lk, std::chrono::milliseconds(25), [] {
         uint32_t curWptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
@@ -1199,7 +1220,7 @@ void GpuWaitForProgress(uint64_t& lastSeq)
     {
         uint32_t wptr = Load32(kGpuRegisterBase + REG_CP_RB_WPTR * 4) % g_ringDwords;
         if (wptr != g_readPtrAtomic.load(std::memory_order_acquire))
-            SetEvent(g_gpuWake);
+            SignalGpuWake();
     }
     g_progressWaiters.fetch_add(1, std::memory_order_seq_cst);
     {
@@ -1302,15 +1323,16 @@ IMPORT(VdGetSystemCommandBuffer)
 // signature: (flags & 0xFFFFFF00) == 0x102A1100, fields 0x1C/0x20 zero) once the game has
 // loaded them, and write each unique container to build/runtime/shaders/<hash>.bin.
 // XenosRecomp then converts that directory to HLSL/DXIL.
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 #include <set>
 
 // Save one shader container (header at guest `addr`) if it looks valid and is new.
 // Returns true if it was a container. Used by the shader-creation hooks (hooks.cpp).
 bool SaveShaderContainer(uint32_t addr, const char* source)
 {
+#ifndef _WIN32
+    (void)addr; (void)source;
+    return false;
+#else
     static std::mutex lock;
     static std::set<uint64_t> saved;
     auto committed = [](uint32_t a, uint32_t n) {
@@ -1328,9 +1350,7 @@ bool SaveShaderContainer(uint32_t addr, const char* source)
     for (uint32_t i = 0; i < size; i++) { h ^= bytes[i]; h *= 1099511628211ull; }
     std::lock_guard<std::mutex> g(lock);
     if (!saved.insert(h).second) return true;
-    char exe[MAX_PATH];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    auto dir = std::filesystem::path(exe).parent_path() / "shaders";
+    auto dir = peggle2::plat::ExecutableDir() / "shaders";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     char name[32];
@@ -1339,16 +1359,13 @@ bool SaveShaderContainer(uint32_t addr, const char* source)
     Log("[gpu] shader container #%zu %s captured from %s (%s shader, %u bytes)", saved.size(), name, source,
         (flags & 0x1) == 0 ? "pixel" : "vertex", size);
     return true;
+#endif
 }
 
 static void DumpShaderContainers()
 {
-    char exe[MAX_PATH];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    // Separate from shaders/: a header found by scanning may outlive its microcode (the
-    // physical part is copied to GPU memory and the source buffer reused), which decodes as
-    // garbage. Only the creation hooks (SaveShaderContainer) feed the conversion.
-    auto dir = std::filesystem::path(exe).parent_path() / "shaders_scan";
+#ifdef _WIN32
+    auto dir = peggle2::plat::ExecutableDir() / "shaders_scan";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
 
@@ -1391,6 +1408,7 @@ static void DumpShaderContainers()
         }
     }
     Log("[gpu] shader capture: %u containers in memory, %u unique written to %s", found, written, dir.string().c_str());
+#endif
 }
 
 FrameHist g_swapHist;
@@ -1401,14 +1419,13 @@ static std::atomic<uint32_t> g_swaps{ 0 };
 IMPORT(VdSwap)
 {
     {   // Slow game frames (time between swaps) for the spike profiler.
-        static LARGE_INTEGER last{};
-        LARGE_INTEGER now, f;
-        QueryPerformanceCounter(&now);
-        QueryPerformanceFrequency(&f);
-        if (last.QuadPart && now.QuadPart - last.QuadPart > f.QuadPart / 25) ProfilerReportSpike(last.QuadPart, now.QuadPart);
-        if (last.QuadPart)
+        static int64_t last = 0;
+        int64_t now = peggle2::plat::QpcNow();
+        int64_t f = peggle2::plat::QpcFreq();
+        if (last && now - last > f / 25) ProfilerReportSpike(last, now);
+        if (last)
         {
-            double ms = double(now.QuadPart - last.QuadPart) * 1000.0 / double(f.QuadPart);
+            double ms = double(now - last) * 1000.0 / double(f);
             g_swapHist.Add(ms);
             static int lateLogged = 0;
             static const bool lateLog = getenv("PEGGLE2_LATE_LOG") != nullptr;
@@ -1443,7 +1460,7 @@ IMPORT(VdSwap)
         g_frameBestArea = 0;
     }
     RendererPresent(best.address ? &best : nullptr);
-    SetEvent(g_gpuWake);   // wake the GPU thread immediately instead of waiting for its 1 ms poll
+    SignalGpuWake();   // wake the GPU thread immediately instead of waiting for its 1 ms poll
     if (n <= 3 || (n % 600) == 0)
         Log("[gpu] VdSwap #%u: %u draws this frame (%llu total); main texture %ux%u fmt %u endian %u %s at 0x%08X",
             n, frameDraws, (unsigned long long)g_draws.load(), best.width, best.height, best.format, best.endian,

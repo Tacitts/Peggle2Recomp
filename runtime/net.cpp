@@ -13,10 +13,19 @@
 #include <mutex>
 #include <unordered_map>
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+constexpr uint32_t WSAEINVAL = 10022;
+constexpr uint32_t WSAENETDOWN = 10050;
+#endif
 
 constexpr uint32_t XNET_GET_XNADDR_NONE = 0x00000001;
 constexpr uint32_t kSocketError = 0xFFFFFFFF;
@@ -27,7 +36,8 @@ namespace
 
     struct GuestSocket
     {
-        sockaddr_in address{};
+        uint16_t portBe = 0;
+        uint8_t raw[16]{};
         bool bound = false;
     };
 
@@ -113,10 +123,10 @@ IMPORT(NetDll_bind)
         return;
     }
     auto& socket = it->second;
-    memcpy(&socket.address, GuestPtr(addr), sizeof(socket.address));
-    socket.address.sin_family = AF_INET;
+    memcpy(socket.raw, GuestPtr(addr), 16);
+    memcpy(&socket.portBe, socket.raw + 2, 2);
     socket.bound = true;
-    Log("[net] offline socket 0x%X, guest port %u (no host socket)", id, unsigned(ntohs(socket.address.sin_port)));
+    Log("[net] offline socket 0x%X, guest port %u (no host socket)", id, unsigned(ntohs(socket.portBe)));
     ctx.r3.u64 = 0;
 }
 
@@ -130,9 +140,9 @@ IMPORT(NetDll_getsockname)
         ctx.r3.u64 = kSocketError;
         return;
     }
-    memcpy(GuestPtr(addr), &it->second.address, sizeof(sockaddr_in));
+    memcpy(GuestPtr(addr), it->second.raw, 16);
     Store16(addr, AF_INET);
-    if (len) Store32(len, sizeof(sockaddr_in));
+    if (len) Store32(len, 16);
     ctx.r3.u64 = 0;
 }
 

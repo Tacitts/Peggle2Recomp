@@ -81,8 +81,9 @@ See https://zlib.net/zlib_license.html for license terms.
 
 ## DirectX Shader Compiler (University of Illinois Open Source License)
 
-`dxcompiler.dll` and `dxil.dll` are redistributed to compile translated HLSL shaders to DXIL at
-runtime. See https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENSE.TXT.
+`dxcompiler.dll` / `dxil.dll` (Windows) and `libdxcompiler.so` / `libdxcompiler.dylib` (Linux/macOS)
+are redistributed to compile translated HLSL shaders to DXIL/SPIR-V at runtime.
+See https://github.com/microsoft/DirectXShaderCompiler/blob/main/LICENSE.TXT.
 
 ---
 
@@ -113,3 +114,11 @@ the PS4 DLC archive builder (`runtime/ps4/dlc_builder.cpp`).
 
 Fast non-cryptographic hashing (`third_party/XenosRecomp/thirdparty/xxHash`) used for 1080p HD atlas
 matching (`runtime/hd_pack.cpp`, `runtime/ps4/hd_builder.cpp`).
+
+---
+
+## SDL2 (zlib License)
+
+Used for windowing, Vulkan surface creation, audio output, and controller input on Linux and macOS
+builds (`runtime/render_vk.cpp`, `runtime/audio.cpp`, `runtime/input.cpp`).
+See https://www.libsdl.org/license.php.

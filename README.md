@@ -3,11 +3,11 @@
 <h1 align="center">Peggle 2 Recompiled</h1>
 
 <p align="center">
-  <b>Peggle 2 (Xbox 360 XBLA) recompiled to run natively on Windows.</b>
+  <b>Peggle 2 (Xbox 360 XBLA) recompiled to run natively on Windows and Linux (Experimental).</b>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Tacitts/Peggle2Recomp/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87_Download-latest_for_Windows-0078d6?style=for-the-badge&labelColor=1b2740" alt="Download the latest release for Windows"></a>
+  <a href="https://github.com/Tacitts/Peggle2Recomp/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87_Download-latest_release-0078d6?style=for-the-badge&labelColor=1b2740" alt="Download the latest release"></a>
 </p>
 
 <p align="center">
@@ -17,8 +17,7 @@
   <a href="LICENSE">License</a>
 </p>
 
-A lightweight native Windows port of the Xbox 360 (XBLA) version of Peggle 2. The game's
-code was statically recompiled to run as a native Windows program, with no emulator.
+A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windows** (DirectX 12) and **Linux (Experimental)** (Vulkan + SDL2). The game's code was statically recompiled to run natively, with no emulator.
 
 **You need your own copy of the game.** No game files are included.
 
@@ -26,8 +25,8 @@ code was statically recompiled to run as a native Windows program, with no emula
 
 - The full game: intro, menus, levels, saves, profile and achievements
 - **Optional Magical Masters DLC & 1080p HD texture pack** (built natively in-app from your own PS4 copy — zero external tools or Python):
-  - Windy the Fairy & Jimmy Lightning with full powers, overlays, style shots, voices, music, and intro/trial videos
-  - Areas 7 & 8 (Hallelujah Hollow & Jimmy's Jammin' Jaunt: 20 levels + 20 trials), Garden & Spooky costumes for all 7 masters, and 6 DLC achievements (+450G)
+  - Windy the Fairy & Jimmy Lightning with full powers, overlays, style shots, voices, music, and properly scaled 1080p intro/trial videos
+  - Areas 7 & 8 (Hallelujah Hollow & Jimmy's Jammin' Jaunt: 20 levels + 20 trials), Garden & Spooky costumes for all 7 masters, 25 restored PS4 background animations, 5 restored Peg Party levels, and 6 DLC achievements (+450G)
   - 1080p HD texture pack (works with both vanilla and DLC, streamed asynchronously to maintain 60 fps)
   - Both DLC and 1080p HD textures are completely optional and can be toggled in Settings (F1)
 - Lightweight and self-contained: ~24 MB download, low CPU and VRAM usage (~150–200 MB VRAM), and no external runtimes or background services
@@ -43,9 +42,9 @@ code was statically recompiled to run as a native Windows program, with no emula
 
 ## Getting started
 
-1. Download the zip from [Releases](https://github.com/Tacitts/Peggle2Recomp/releases/latest)
-   and extract it anywhere you can write to (not Program Files).
-2. Run `Peggle2.exe`: it opens on its start screen.
+1. Download the archive for your platform from [Releases](https://github.com/Tacitts/Peggle2Recomp/releases/latest)
+   and extract it anywhere you can write to (on Windows, not Program Files).
+2. Run `Peggle2.exe` (Windows) or `./Peggle2` (Linux): it opens on its start screen.
 3. **Install the base game (required):** install from your own **Peggle 2 (Xbox 360 XBLA)** package
    (`Title ID 58411436`, full game or trial) using the **Install from package...** button, or drag
    the package onto the start screen.
@@ -59,7 +58,9 @@ code was statically recompiled to run as a native Windows program, with no emula
      delta update/patch `.pkg` files cannot be decrypted or used on their own.
 5. Press **Play**.
 
-**Requirements:** Windows 10 or 11 (64-bit) and a DirectX 12 graphics card.
+**Requirements:**
+- **Windows:** Windows 10 or 11 (64-bit) and a DirectX 12 graphics card.
+- **Linux (Experimental):** 64-bit x86_64 Linux with a Vulkan 1.1+ GPU driver and SDL2 (`sudo apt install libsdl2-2.0-0 libvulkan1` on Ubuntu/Debian; FFmpeg is statically linked so no system FFmpeg package is required). The Linux Vulkan build is **experimental** — please report any Linux-specific rendering or desktop issues with your `peggle2_runtime.log`.
 
 **While playing:** F1 opens settings, F11 or Alt+Enter toggles fullscreen, F2 shows the frame counter, F3 shows the performance overlay, and F12 takes a screenshot (all F-key shortcuts can be rebound or disabled under **Controls > Shortcuts**).
 
@@ -67,7 +68,7 @@ code was statically recompiled to run as a native Windows program, with no emula
 
 [Open an issue](https://github.com/Tacitts/Peggle2Recomp/issues/new/choose) and attach:
 
-- `peggle2_runtime.log` from next to `Peggle2.exe` (older runs are in the `logs` folder)
+- `peggle2_runtime.log` from next to `Peggle2.exe` / `Peggle2` (older runs are in the `logs` folder)
 - For a crash, also the files from the `crashes` folder, zipped
 
 ## Building from source

@@ -12,6 +12,7 @@
 // FXAA); fullscreen and the F2/F3 overlays when it closes; the rest is marked as applying at the
 // next start. Settings are saved to peggle2_settings.ini when it closes.
 #include "runtime.h"
+#include "platform.h"
 #include "settings.h"
 #include "settings_overlay.h"
 #include "mouse_aim.h"
@@ -19,17 +20,33 @@
 #include "achievements.h"
 #include "hd_pack.h"
 
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
+#ifdef _WIN32
 #include <d3d12.h>
 #include <xinput.h>
+#include <wincodec.h>
+#include <shellapi.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#else
+#include <SDL.h>
+#include <vulkan/vulkan.h>
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef PEGGLE2_HAVE_ZLIB
+#include <zlib.h>
+#endif
+#endif
 
 #include "imgui.h"
+#ifdef _WIN32
 #include "backends/imgui_impl_dx12.h"
 #include "backends/imgui_impl_win32.h"
+#else
+#include "backends/imgui_impl_sdl2.h"
+#include "backends/imgui_impl_vulkan.h"
+#endif
 
-#include <wincodec.h>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
@@ -47,26 +64,25 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
-#include <shellapi.h>
-#include <commdlg.h>
-#include <shlobj.h>
 #include <fstream>
 
 void ClearHostKeys();   // input.cpp
-bool PickGamePackage(HWND owner, std::filesystem::path& file);              // install.cpp
+bool PickGamePackage(void* owner, std::filesystem::path& file);                       // install.cpp
 bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& error);   // install.cpp
-double InstallProgress();                                                  // install.cpp: 0..1 while installing
-bool PickPs4Package(HWND owner, std::filesystem::path& file);              // install.cpp
-bool IsPs4PkgFile(const std::filesystem::path& file);                      // install.cpp
+double InstallProgress();                                                             // install.cpp: 0..1 while installing
+bool PickPs4Package(void* owner, std::filesystem::path& file);                        // install.cpp
+bool IsPs4PkgFile(const std::filesystem::path& file);                                 // install.cpp
 bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::filesystem::path& gameDir,
                            int mode, std::string& summary, std::string& error);       // install.cpp
-double Ps4InstallProgress(std::string* outStatus = nullptr);               // install.cpp
-void CancelPs4Install();                                                   // install.cpp
-bool IsPs4InstallRunning();                                                // install.cpp
-void CheckForUpdates(bool interactive);                                    // updater.cpp
-void CheckForUpdatesBackground();                                          // updater.cpp
-const char* PortVersion();                                                 // updater.cpp
+double Ps4InstallProgress(std::string* outStatus = nullptr);                          // install.cpp
+void CancelPs4Install();                                                              // install.cpp
+bool IsPs4InstallRunning();                                                           // install.cpp
+void CheckForUpdates(bool interactive);                                               // updater.cpp
+void CheckForUpdatesBackground();                                                     // updater.cpp
+const char* PortVersion();                                                            // updater.cpp
+#ifdef _WIN32
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
+#endif
 
 #include "font_roboto_medium.inc"
 
@@ -81,8 +97,8 @@ namespace
     std::mutex g_updateLock;
     std::string g_availableUpdate;       // latest newer tag found by background check
     bool g_updateToastPending = false;
-    ULONGLONG g_updateToastStart = 0;
-    constexpr ULONGLONG kUpdateToastMs = 7000;
+    uint64_t g_updateToastStart = 0;
+    constexpr uint64_t kUpdateToastMs = 7000;
 }
 
 static int ShowDialog(const std::string& title, const std::string& text, bool question);
@@ -105,8 +121,38 @@ namespace
     constexpr uint32_t kXnSysUi = 0x00000009;     // XN_SYS_UI: 1 = system UI shown, 0 = hidden
     int g_achFilter = 0;                          // 0 = All, 1 = Unlocked, 2 = Locked
     bool g_achResetScroll = false;
+#ifdef _WIN32
+    using OverlayTex = D3D12_GPU_DESCRIPTOR_HANDLE;
     HWND g_hwnd = nullptr;
     ID3D12DescriptorHeap* g_srvHeap = nullptr;
+    ID3D12Resource* g_art = nullptr;       // userdata/launcher_title.png, the start screen's backdrop
+    ID3D12Device* g_device = nullptr;
+    ID3D12CommandQueue* g_queue = nullptr;
+    std::vector<ID3D12Resource*> g_textures;   // kept alive while the process runs (art, icons)
+    HANDLE g_capture = nullptr;            // the hidden run that captures the title art
+#else
+    struct OverlayTex { uint64_t ptr = 0; };
+    struct VkOverlayTex
+    {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+    };
+    void* g_hwnd = nullptr;
+    SDL_Window* g_sdlWin = nullptr;
+    VkPhysicalDevice g_vkPhys = VK_NULL_HANDLE;
+    VkDevice g_vkDev = VK_NULL_HANDLE;
+    uint32_t g_vkQueueFamily = 0;
+    VkQueue g_vkQueue = VK_NULL_HANDLE;
+    VkDescriptorPool g_vkPool = VK_NULL_HANDLE;
+    VkCommandPool g_vkCmdPool = VK_NULL_HANDLE;
+    VkSampler g_vkSampler = VK_NULL_HANDLE;
+    std::vector<VkOverlayTex> g_vkTextures;
+    bool g_art = false;
+    pid_t g_capturePid = -1;
+    void* g_capture = nullptr;
+#endif
     ImFont* g_titleFont = nullptr;
     float g_fontScale = 0;                 // window height / 720 the font atlas was built for
     int g_captureRow = -1, g_captureSlot = 0;   // keyboard binding waiting for a key
@@ -114,16 +160,12 @@ namespace
     std::atomic<bool> g_boot{ false };     // the start screen (before the game runs)
     std::atomic<bool> g_starting{ false }; // after Play on the start screen, until the first visible game frame
     std::atomic<int> g_bootResult{ 0 };    // 1 = Play, 2 = Quit
-    ID3D12Resource* g_art = nullptr;       // userdata/launcher_title.png, the start screen's backdrop
-    D3D12_GPU_DESCRIPTOR_HANDLE g_artSrv{};
+    OverlayTex g_artSrv{};
     float g_artW = 0, g_artH = 0;
-    ID3D12Device* g_device = nullptr;
-    ID3D12CommandQueue* g_queue = nullptr;
-    constexpr UINT kHeapSlots = 128;       // 0 font, 1 title art, 2.. achievement icons
-    std::vector<ID3D12Resource*> g_textures;   // kept alive while the process runs (art, icons)
-    std::vector<D3D12_GPU_DESCRIPTOR_HANDLE> g_icons;   // per achievement (ptr 0: none)
-    std::unordered_map<uint32_t, D3D12_GPU_DESCRIPTOR_HANDLE> g_iconCache;   // imageId -> cached SRV
-    UINT g_nextIconSlot = 2;
+    constexpr uint32_t kHeapSlots = 128;       // 0 font, 1 title art, 2.. achievement icons
+    std::vector<OverlayTex> g_icons;           // per achievement (ptr 0: none)
+    std::unordered_map<uint32_t, OverlayTex> g_iconCache;   // imageId -> cached texture handle
+    uint32_t g_nextIconSlot = 2;
     bool g_iconsLoaded = false;
     std::filesystem::path g_startGameDir;       // the installed game (start screen)
     std::atomic<bool> g_gameFound{ false };
@@ -131,8 +173,7 @@ namespace
     std::atomic<bool> g_installed{ false };    // set by the install worker: refresh on the render thread
     std::atomic<bool> g_dlcAchDirty{ false };  // refresh DLC achievement list & icons on main UI thread
     std::atomic<bool> g_dlcIconsReload{ false }; // reload DLC icon PNGs after a fresh PS4 DLC install
-    HANDLE g_capture = nullptr;            // the hidden run that captures the title art
-    ULONGLONG g_captureStart = 0;
+    uint64_t g_captureStart = 0;
     bool g_confirmReset = false;
     bool g_focusFirst = false;
 
@@ -151,9 +192,23 @@ namespace
         case VK_PRIOR: return "Page Up"; case VK_NEXT: return "Page Down";
         case VK_SNAPSHOT: return "Print Screen"; case VK_PAUSE: return "Pause";
         }
+#ifdef _WIN32
         UINT sc = MapVirtualKeyW(UINT(vk), MAPVK_VK_TO_VSC);
         char buf[64] = "";
         if (sc && GetKeyNameTextA(LONG(sc << 16), buf, sizeof(buf)) > 0) return buf;
+#else
+        if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return std::string(1, char(vk));
+        if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return "Num " + std::to_string(vk - VK_NUMPAD0);
+        switch (vk)
+        {
+        case VK_OEM_MINUS: return "-"; case VK_OEM_PLUS: return "=";
+        case VK_OEM_4: return "["; case VK_OEM_6: return "]";
+        case VK_OEM_1: return ";"; case VK_OEM_7: return "'";
+        case VK_OEM_COMMA: return ","; case VK_OEM_PERIOD: return ".";
+        case VK_OEM_2: return "/"; case VK_OEM_5: return "\\";
+        case VK_OEM_3: return "`";
+        }
+#endif
         return "Key " + std::to_string(vk);
     }
 
@@ -236,7 +291,15 @@ namespace
 
         st.ScaleAllSizes(scale);
         g_fontScale = scale;
+#ifdef _WIN32
         ImGui_ImplDX12_InvalidateDeviceObjects();   // the font texture is rebuilt by the next NewFrame
+#else
+        if (g_vkDev != VK_NULL_HANDLE)
+        {
+            ImGui_ImplVulkan_DestroyFontsTexture();
+            ImGui_ImplVulkan_CreateFontsTexture();
+        }
+#endif
     }
 
     bool Combo(const char* label, int* value, const std::initializer_list<std::pair<const char*, int>>& items)
@@ -487,6 +550,24 @@ namespace
         if (ImGui::Checkbox("Enable Magical Masters DLC (when installed)", &s.magicalMastersDlc))
             g_dlcAchDirty = true;
         RestartNote();
+        if (MagicalMastersDlcIncompatible(g_startGameDir))
+        {
+            ImGui::Indent();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f),
+                "Your installed Magical Masters DLC is incompatible with this version and was disabled. Reinstall the DLC from your PS4 package on the start screen.");
+            ImGui::PopTextWrapPos();
+            ImGui::Unindent();
+        }
+        else if (MagicalMastersDlcNeedsUpdate(g_startGameDir))
+        {
+            ImGui::Indent();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f),
+                "Your Magical Masters DLC was built with an older version. Reinstall Magical Masters DLC only from your PS4 package on the start screen for restored PS4 background animations, 5 Peg Party levels, and fixed Jimmy/Windy talkbox text.");
+            ImGui::PopTextWrapPos();
+            ImGui::Unindent();
+        }
         static const std::pair<const char*, const char*> langs[] = { { "System default", "auto" }, { "English", "en" }, { "French", "fr" },
                                                                     { "German", "de" }, { "Spanish", "es" }, { "Italian", "it" }, { "Portuguese", "pt" } };
         const char* cur = s.language.c_str();
@@ -572,7 +653,7 @@ namespace
                     {
                         time_t t = time_t(a.unlockedAt);
                         tm lt{};
-                        localtime_s(&lt, &t);
+                        peggle2::plat::LocalTimeSafe(t, lt);
                         char when[32];
                         strftime(when, sizeof(when), "%Y-%m-%d", &lt);
                         ImGui::TextUnformatted(when);
@@ -595,6 +676,7 @@ namespace
         ImGui::BeginDisabled(g_busy.load());
         if (ImGui::Button("Choose .wav..."))
             RunAsync([] {
+#ifdef _WIN32
                 wchar_t file[MAX_PATH] = L"";
                 OPENFILENAMEW ofn{ sizeof(ofn) };
                 ofn.hwndOwner = g_hwnd;
@@ -607,6 +689,11 @@ namespace
                 std::string u(size_t(n - 1), '\0');
                 WideCharToMultiByte(CP_UTF8, 0, file, -1, u.data(), n, nullptr, nullptr);
                 GetSettings().popupSound = u;
+#else
+                std::filesystem::path file;
+                if (peggle2::plat::PickFilePosix("Select WAV sound", file, "WAV sound", "*.wav"))
+                    GetSettings().popupSound = file.string();
+#endif
             });
         ImGui::EndDisabled();
         ImGui::SameLine();
@@ -660,7 +747,11 @@ namespace
         if (ImGui::Button("Settings file"))
         {
             SavePortSettings();
+#ifdef _WIN32
             ShellExecuteW(nullptr, L"open", L"notepad.exe", SettingsPath().wstring().c_str(), nullptr, SW_SHOWNORMAL);
+#else
+            peggle2::plat::OpenExternal(SettingsPath());
+#endif
         }
         ImGui::SeparatorText("Maintenance");
         if (g_boot.load())
@@ -725,49 +816,55 @@ namespace
             ImGui::BeginDisabled(g_busy.load());
             if (found)
             {
+                auto pickAndInstall = [](int mode) {
+                    RunAsync([mode] {
+                        std::filesystem::path file;
+                        if (PickPs4Package(g_hwnd, file))
+                        {
+                            std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
+                            std::string summary, error;
+                            if (InstallPs4ContentFrom(file, gameDir, mode, summary, error))
+                            {
+                                g_dlcIconsReload = true;
+                                g_dlcAchDirty = true;
+                                OverlayMessage("PS4 content installed", summary);
+                            }
+                            else
+                            {
+                                OverlayMessage("PS4 install failed", error);
+                            }
+                        }
+                    });
+                };
                 if (ImGui::Button(hdLabel, ImVec2(hdW, 0)))
                     ImGui::OpenPopup("ps4_install_mode");
                 if (ImGui::BeginPopup("ps4_install_mode"))
                 {
                     const bool hasDlc = MagicalMastersInstalled(g_startGameDir);
+                    const bool dlcIncompat = MagicalMastersDlcIncompatible(g_startGameDir);
+                    const bool dlcOld = MagicalMastersDlcNeedsUpdate(g_startGameDir);
                     const bool hasHd  = peggle2::hd::PackExists();
                     const bool dlcOn  = GetSettings().magicalMastersDlc;
                     const bool hdOn   = GetSettings().hdTextures;
 
-                    auto statusLine = [](const char* label, bool installed, bool enabled) {
+                    auto statusLine = [](const char* label, bool installed, bool enabled, bool incompat, bool outdated) {
                         ImGui::TextUnformatted(label);
                         ImGui::SameLine();
                         if (!installed)
                             ImGui::TextColored(ImVec4(0.62f, 0.65f, 0.70f, 1.0f), "Not installed");
+                        else if (incompat)
+                            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "Installed (reinstall required)");
+                        else if (outdated)
+                            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f), enabled ? "Installed (update recommended)" : "Installed (disabled, update recommended)");
                         else if (enabled)
                             ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.62f, 1.0f), "Installed");
                         else
                             ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f), "Installed (disabled in Settings)");
                     };
-                    statusLine("Magical Masters DLC:", hasDlc, dlcOn);
-                    statusLine("1080p HD Textures:  ", hasHd, hdOn);
+                    statusLine("Magical Masters DLC:", hasDlc, dlcOn, dlcIncompat, dlcOld);
+                    statusLine("1080p HD Textures:  ", hasHd, hdOn, false, false);
                     ImGui::Separator();
 
-                    auto pickAndInstall = [](int mode) {
-                        RunAsync([mode] {
-                            std::filesystem::path file;
-                            if (PickPs4Package(g_hwnd, file))
-                            {
-                                std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
-                                std::string summary, error;
-                                if (InstallPs4ContentFrom(file, gameDir, mode, summary, error))
-                                {
-                                    g_dlcIconsReload = true;
-                                    g_dlcAchDirty = true;
-                                    OverlayMessage("PS4 content installed", summary);
-                                }
-                                else
-                                {
-                                    OverlayMessage("PS4 install failed", error);
-                                }
-                            }
-                        });
-                    };
                     const char* bothLbl = (hasDlc && hasHd)
                         ? "Reinstall Magical Masters DLC + 1080p HD"
                         : "Install Magical Masters DLC + 1080p HD (Recommended)";
@@ -794,6 +891,40 @@ namespace
             ImGui::EndDisabled();
             if (!found)
                 Hint("Pick or drop the long hex file under Content\\...\\58411436\\000D0000 onto this window.");
+            else if (MagicalMastersDlcIncompatible(g_startGameDir) || MagicalMastersDlcNeedsUpdate(g_startGameDir))
+            {
+                const bool incompat = MagicalMastersDlcIncompatible(g_startGameDir);
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_Text, incompat ? ImVec4(1.0f, 0.45f, 0.40f, 1.0f) : ImVec4(0.95f, 0.78f, 0.42f, 1.0f));
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextWrapped("%s", incompat
+                    ? "Magical Masters DLC must be reinstalled from your PS4 package to work with this version."
+                    : "Magical Masters DLC update available: reinstall DLC from your PS4 package for restored PS4 background animations, 5 Peg Party levels, and fixed talkbox text.");
+                ImGui::PopStyleColor();
+                ImGui::BeginDisabled(g_busy.load());
+                if (ImGui::SmallButton(incompat ? "Reinstall DLC now..." : "Reinstall DLC only..."))
+                {
+                    RunAsync([] {
+                        std::filesystem::path file;
+                        if (PickPs4Package(g_hwnd, file))
+                        {
+                            std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
+                            std::string summary, error;
+                            if (InstallPs4ContentFrom(file, gameDir, 1, summary, error))
+                            {
+                                g_dlcIconsReload = true;
+                                g_dlcAchDirty = true;
+                                OverlayMessage("PS4 content installed", summary);
+                            }
+                            else
+                            {
+                                OverlayMessage("PS4 install failed", error);
+                            }
+                        }
+                    });
+                }
+                ImGui::EndDisabled();
+            }
         }
         ImGui::Spacing();
     }
@@ -962,7 +1093,9 @@ namespace
         {
             g_achFilter = 0;
             g_achResetScroll = true;
+#ifdef _WIN32
             if (GetCapture() == g_hwnd) ReleaseCapture();
+#endif
             ImGui::SetNextWindowFocus();
         }
         ImGui::Begin("Achievements##ach_modal", nullptr,
@@ -1174,7 +1307,7 @@ namespace
                     {
                         time_t t = time_t(a.unlockedAt);
                         tm lt{};
-                        localtime_s(&lt, &t);
+                        peggle2::plat::LocalTimeSafe(t, lt);
                         strftime(dateBuf, sizeof(dateBuf), "%Y-%m-%d", &lt);
                     }
                     ImVec2 dateSz = ImGui::CalcTextSize(dateBuf);
@@ -1214,9 +1347,10 @@ namespace
     }
 }
 
-// PNG (file or bytes) -> RGBA8 with Windows' own decoder (WIC).
-static bool DecodePng(const std::filesystem::path* file, const std::vector<uint8_t>* bytes, std::vector<uint8_t>& px, UINT& w, UINT& h)
+// PNG (file or bytes) -> RGBA8.
+static bool DecodePng(const std::filesystem::path* file, const std::vector<uint8_t>* bytes, std::vector<uint8_t>& px, uint32_t& w, uint32_t& h)
 {
+#ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IWICImagingFactory* f = nullptr;
     IWICStream* stream = nullptr;
@@ -1240,10 +1374,123 @@ static bool DecodePng(const std::filesystem::path* file, const std::vector<uint8
     }
     for (IUnknown* u : { (IUnknown*)conv, (IUnknown*)frame, (IUnknown*)dec, (IUnknown*)stream, (IUnknown*)f }) if (u) u->Release();
     return ok;
+#elif defined(PEGGLE2_HAVE_ZLIB)
+    w = h = 0;
+    px.clear();
+    std::vector<uint8_t> buf;
+    const uint8_t* src = nullptr;
+    size_t srcLen = 0;
+    if (file)
+    {
+        std::ifstream f(*file, std::ios::binary);
+        if (!f) return false;
+        buf.assign(std::istreambuf_iterator<char>(f), {});
+        src = buf.data(); srcLen = buf.size();
+    }
+    else if (bytes) { src = bytes->data(); srcLen = bytes->size(); }
+    static const uint8_t kSig[8] = { 0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A };
+    if (!src || srcLen < 33 || memcmp(src, kSig, 8) != 0) return false;
+    auto be32 = [](const uint8_t* p) -> uint32_t {
+        return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+    };
+    uint8_t bitDepth = 0, colorType = 0, interlace = 0;
+    std::vector<uint8_t> idat, plte, trns;
+    size_t pos = 8;
+    while (pos + 12 <= srcLen)
+    {
+        uint32_t len = be32(src + pos);
+        const char* type = reinterpret_cast<const char*>(src + pos + 4);
+        if (pos + 12 + len > srcLen) break;
+        const uint8_t* data = src + pos + 8;
+        if (memcmp(type, "IHDR", 4) == 0 && len >= 13)
+        {
+            w = be32(data); h = be32(data + 4);
+            bitDepth = data[8]; colorType = data[9]; interlace = data[12];
+        }
+        else if (memcmp(type, "PLTE", 4) == 0) plte.assign(data, data + len);
+        else if (memcmp(type, "tRNS", 4) == 0) trns.assign(data, data + len);
+        else if (memcmp(type, "IDAT", 4) == 0) idat.insert(idat.end(), data, data + len);
+        else if (memcmp(type, "IEND", 4) == 0) break;
+        pos += 12 + len;
+    }
+    if (!w || !h || w > 8192 || h > 8192 || bitDepth != 8 || interlace != 0 || idat.empty()) return false;
+    uint32_t bpp = 0;
+    switch (colorType)
+    {
+    case 0: bpp = 1; break; // Gray
+    case 2: bpp = 3; break; // RGB
+    case 3: bpp = 1; break; // Indexed
+    case 4: bpp = 2; break; // Gray+Alpha
+    case 6: bpp = 4; break; // RGBA
+    default: return false;
+    }
+    const size_t stride = size_t(w) * bpp;
+    const size_t rawSize = (stride + 1) * h;
+    std::vector<uint8_t> raw(rawSize);
+    uLongf dstLen = uLongf(rawSize);
+    if (uncompress(raw.data(), &dstLen, idat.data(), uLong(idat.size())) != Z_OK || dstLen != rawSize) return false;
+    std::vector<uint8_t> recon(stride * h);
+    auto paeth = [](int a, int b, int c) -> uint8_t {
+        int p = a + b - c;
+        int pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+        if (pa <= pb && pa <= pc) return uint8_t(a);
+        return uint8_t(pb <= pc ? b : c);
+    };
+    for (uint32_t y = 0; y < h; ++y)
+    {
+        uint8_t filt = raw[y * (stride + 1)];
+        const uint8_t* in = raw.data() + y * (stride + 1) + 1;
+        uint8_t* out = recon.data() + y * stride;
+        const uint8_t* prev = y > 0 ? recon.data() + (y - 1) * stride : nullptr;
+        for (size_t x = 0; x < stride; ++x)
+        {
+            uint8_t a = x >= bpp ? out[x - bpp] : 0;
+            uint8_t b = prev ? prev[x] : 0;
+            uint8_t c = (prev && x >= bpp) ? prev[x - bpp] : 0;
+            uint8_t v = in[x];
+            switch (filt)
+            {
+            case 0: out[x] = v; break;
+            case 1: out[x] = uint8_t(v + a); break;
+            case 2: out[x] = uint8_t(v + b); break;
+            case 3: out[x] = uint8_t(v + ((int(a) + int(b)) >> 1)); break;
+            case 4: out[x] = uint8_t(v + paeth(a, b, c)); break;
+            default: return false;
+            }
+        }
+    }
+    px.resize(size_t(w) * h * 4);
+    for (size_t i = 0; i < size_t(w) * h; ++i)
+    {
+        uint8_t* d = px.data() + i * 4;
+        if (colorType == 6) memcpy(d, recon.data() + i * 4, 4);
+        else if (colorType == 2) { d[0] = recon[i*3]; d[1] = recon[i*3+1]; d[2] = recon[i*3+2]; d[3] = 255; }
+        else if (colorType == 0) { d[0] = d[1] = d[2] = recon[i]; d[3] = 255; }
+        else if (colorType == 4) { d[0] = d[1] = d[2] = recon[i*2]; d[3] = recon[i*2+1]; }
+        else if (colorType == 3)
+        {
+            size_t idx = recon[i];
+            if (idx * 3 + 2 < plte.size()) { d[0] = plte[idx*3]; d[1] = plte[idx*3+1]; d[2] = plte[idx*3+2]; }
+            else d[0] = d[1] = d[2] = 0;
+            d[3] = idx < trns.size() ? trns[idx] : 255;
+        }
+    }
+    return true;
+#else
+    (void)file; (void)bytes; px.clear(); w = h = 0; return false;
+#endif
 }
 
+#ifndef _WIN32
+bool DecodePngFile(const std::filesystem::path& path, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h)
+{
+    return DecodePng(&path, nullptr, rgba, w, h);
+}
+#endif
+
+#ifdef _WIN32
 // RGBA8 pixels -> a texture with its SRV in descriptor slot `slot` of the overlay's heap.
-static D3D12_GPU_DESCRIPTOR_HANDLE MakeTexture(const std::vector<uint8_t>& px, UINT w, UINT h, UINT slot)
+static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h, uint32_t slot)
 {
     D3D12_GPU_DESCRIPTOR_HANDLE result{};
     if (px.empty() || slot >= kHeapSlots) return result;
@@ -1312,6 +1559,133 @@ static D3D12_GPU_DESCRIPTOR_HANDLE MakeTexture(const std::vector<uint8_t>& px, U
     for (IUnknown* u : { (IUnknown*)fence, (IUnknown*)list, (IUnknown*)alloc, (IUnknown*)upload, (IUnknown*)tex }) if (u) u->Release();
     return result;
 }
+#else
+static uint32_t FindVkMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props)
+{
+    VkPhysicalDeviceMemoryProperties mp{};
+    vkGetPhysicalDeviceMemoryProperties(g_vkPhys, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+        if ((typeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props)
+            return i;
+    return 0;
+}
+
+static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h, uint32_t slot)
+{
+    (void)slot;
+    OverlayTex result{};
+    if (px.empty() || !w || !h || g_vkDev == VK_NULL_HANDLE || g_vkCmdPool == VK_NULL_HANDLE) return result;
+    const VkDeviceSize size = VkDeviceSize(w) * h * 4;
+
+    VkBuffer stageBuf = VK_NULL_HANDLE;
+    VkDeviceMemory stageMem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(g_vkDev, &bci, nullptr, &stageBuf) != VK_SUCCESS) return result;
+    VkMemoryRequirements sreq{};
+    vkGetBufferMemoryRequirements(g_vkDev, stageBuf, &sreq);
+    VkMemoryAllocateInfo sai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    sai.allocationSize = sreq.size;
+    sai.memoryTypeIndex = FindVkMemoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (vkAllocateMemory(g_vkDev, &sai, nullptr, &stageMem) != VK_SUCCESS)
+    {
+        vkDestroyBuffer(g_vkDev, stageBuf, nullptr);
+        return result;
+    }
+    vkBindBufferMemory(g_vkDev, stageBuf, stageMem, 0);
+    void* mapped = nullptr;
+    vkMapMemory(g_vkDev, stageMem, 0, size, 0, &mapped);
+    memcpy(mapped, px.data(), size_t(size));
+    vkUnmapMemory(g_vkDev, stageMem);
+
+    VkOverlayTex tex{};
+    VkImageCreateInfo ici{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = { w, h, 1 };
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool ok = vkCreateImage(g_vkDev, &ici, nullptr, &tex.image) == VK_SUCCESS;
+    if (ok)
+    {
+        VkMemoryRequirements ireq{};
+        vkGetImageMemoryRequirements(g_vkDev, tex.image, &ireq);
+        VkMemoryAllocateInfo iai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        iai.allocationSize = ireq.size;
+        iai.memoryTypeIndex = FindVkMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        ok = vkAllocateMemory(g_vkDev, &iai, nullptr, &tex.mem) == VK_SUCCESS;
+        if (ok) vkBindImageMemory(g_vkDev, tex.image, tex.mem, 0);
+    }
+    if (ok)
+    {
+        VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vci.image = tex.image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        ok = vkCreateImageView(g_vkDev, &vci, nullptr, &tex.view) == VK_SUCCESS;
+    }
+    if (ok)
+    {
+        VkCommandBufferAllocateInfo cbai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cbai.commandPool = g_vkCmdPool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(g_vkDev, &cbai, &cmd) == VK_SUCCESS)
+        {
+            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(cmd, &bi);
+            VkImageMemoryBarrier b1{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+            b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b1.image = tex.image;
+            b1.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b1);
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            reg.imageExtent = { w, h, 1 };
+            vkCmdCopyBufferToImage(cmd, stageBuf, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+            VkImageMemoryBarrier b2 = b1;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b2);
+            vkEndCommandBuffer(cmd);
+            VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            vkQueueSubmit(g_vkQueue, 1, &si, VK_NULL_HANDLE);
+            vkQueueWaitIdle(g_vkQueue);
+            vkFreeCommandBuffers(g_vkDev, g_vkCmdPool, 1, &cmd);
+            tex.ds = ImGui_ImplVulkan_AddTexture(g_vkSampler, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            result.ptr = reinterpret_cast<uint64_t>(tex.ds);
+            g_vkTextures.push_back(tex);
+        }
+        else ok = false;
+    }
+    if (!ok)
+    {
+        if (tex.view) vkDestroyImageView(g_vkDev, tex.view, nullptr);
+        if (tex.image) vkDestroyImage(g_vkDev, tex.image, nullptr);
+        if (tex.mem) vkFreeMemory(g_vkDev, tex.mem, nullptr);
+    }
+    vkDestroyBuffer(g_vkDev, stageBuf, nullptr);
+    vkFreeMemory(g_vkDev, stageMem, nullptr);
+    return result;
+}
+#endif
 
 static std::filesystem::path TitleArtPath() { return PortDir() / "userdata" / "launcher_title.png"; }
 
@@ -1323,29 +1697,39 @@ static void LoadArt()
     std::error_code ec;
     if (!std::filesystem::exists(path, ec)) return;
     std::vector<uint8_t> px;
-    UINT w, h;
+    uint32_t w, h;
     if (!DecodePng(&path, nullptr, px, w, h)) return;
-    D3D12_GPU_DESCRIPTOR_HANDLE srv = MakeTexture(px, w, h, 1);
+    OverlayTex srv = MakeTexture(px, w, h, 1);
     if (!srv.ptr) return;
     g_artSrv = srv;
+#ifdef _WIN32
     g_art = g_textures.back();
+#else
+    g_art = true;
+#endif
     g_artW = float(w);
     g_artH = float(h);
     Log("[overlay] title art %ux%u", w, h);
 }
 
-// Batch-upload multiple RGBA8 icons in a single D3D12 submission + single fence wait,
-// caching each unique imageId into its own persistent SRV slot so toggling DLC never
-// overwrites live descriptors or leaks textures.
+// Batch-upload multiple RGBA8 icons, caching each unique imageId into its own persistent handle.
 struct PendingIconUpload
 {
     uint32_t imageId = 0;
-    UINT slot = 0, w = 0, h = 0;
+    uint32_t slot = 0, w = 0, h = 0;
     std::vector<uint8_t> px;
 };
 
 static void UploadIconsBatch(const std::vector<PendingIconUpload>& items)
 {
+#ifndef _WIN32
+    for (const auto& it : items)
+    {
+        OverlayTex h = MakeTexture(it.px, it.w, it.h, it.slot);
+        if (h.ptr) g_iconCache[it.imageId] = h;
+    }
+    return;
+#else
     if (items.empty() || !g_device || !g_queue || !g_srvHeap) return;
     ID3D12CommandAllocator* alloc = nullptr;
     ID3D12GraphicsCommandList* list = nullptr;
@@ -1441,9 +1825,10 @@ static void UploadIconsBatch(const std::vector<PendingIconUpload>& items)
     fence->Release();
     list->Release();
     alloc->Release();
+#endif
 }
 
-static D3D12_GPU_DESCRIPTOR_HANDLE EnsureIcon(uint32_t imageId)
+static OverlayTex EnsureIcon(uint32_t imageId)
 {
     if (auto it = g_iconCache.find(imageId); it != g_iconCache.end()) return it->second;
     if (g_nextIconSlot >= kHeapSlots) return {};
@@ -1485,7 +1870,7 @@ static void LoadIcons()
         }
     }
     if (!batch.empty()) UploadIconsBatch(batch);
-    g_icons.assign(list.size(), D3D12_GPU_DESCRIPTOR_HANDLE{});
+    g_icons.assign(list.size(), OverlayTex{});
     for (size_t i = 0; i < list.size(); i++)
         if (auto it = g_iconCache.find(list[i].imageId); it != g_iconCache.end())
             g_icons[i] = it->second;
@@ -1496,6 +1881,7 @@ static void LoadIcons()
 // installing, or on request.
 static void StartTitleCapture(bool force)
 {
+#ifdef _WIN32
     std::error_code ec;
     if (!g_gameFound.load() || g_capture || (!force && std::filesystem::exists(TitleArtPath(), ec))) return;
     auto work = PortDir() / "userdata" / "capture";   // its own log and shader cache
@@ -1511,28 +1897,82 @@ static void StartTitleCapture(bool force)
     {
         CloseHandle(pi.hThread);
         g_capture = pi.hProcess;
-        g_captureStart = GetTickCount64();
+        g_captureStart = peggle2::plat::TickMs();
         Log("[overlay] capturing the title screen for the start screen");
     }
     SetEnvironmentVariableW(L"PEGGLE2_CAPTURE_TITLE", nullptr);
+#else
+    std::error_code ec;
+    if (!g_gameFound.load() || g_capturePid > 0 || (!force && std::filesystem::exists(TitleArtPath(), ec))) return;
+    auto work = PortDir() / "userdata" / "capture";
+    std::filesystem::create_directories(work, ec);
+    if (force) std::filesystem::remove(TitleArtPath(), ec);
+    std::string selfStr = peggle2::plat::ExecutablePath().string();
+    std::string gameStr = g_startGameDir.string();
+    std::string outStr = TitleArtPath().string();
+    std::string workStr = work.string();
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        (void)chdir(workStr.c_str());
+        setenv("PEGGLE2_CAPTURE_TITLE", outStr.c_str(), 1);
+        setenv("PEGGLE2_TEST_HIDDEN", "1", 1);
+        setenv("SDL_AUDIODRIVER", "dummy", 1);
+        char* args[3] = { selfStr.data(), gameStr.data(), nullptr };
+        execv(selfStr.c_str(), args);
+        _exit(127);
+    }
+    if (pid > 0)
+    {
+        g_capturePid = pid;
+        g_capture = reinterpret_cast<void*>(intptr_t(pid));
+        g_captureStart = peggle2::plat::TickMs();
+        Log("[overlay] capturing the title screen for the start screen (pid %d)", int(pid));
+    }
+#endif
 }
 
 // Render thread, every frame: finish a capture (reload the art), react to an install.
 static void PollBackground()
 {
-    if (g_capture && (WaitForSingleObject(g_capture, 0) == WAIT_OBJECT_0 || GetTickCount64() - g_captureStart > 90000))
+#ifdef _WIN32
+    if (g_capture && (WaitForSingleObject(g_capture, 0) == WAIT_OBJECT_0 || peggle2::plat::TickMs() - g_captureStart > 90000))
     {
         if (WaitForSingleObject(g_capture, 0) != WAIT_OBJECT_0) { TerminateProcess(g_capture, 1); Log("[overlay] title capture took too long: ended"); }
         CloseHandle(g_capture);
         g_capture = nullptr;
         LoadArt();
     }
+#else
+    if (g_capturePid > 0)
+    {
+        int status = 0;
+        pid_t r = waitpid(g_capturePid, &status, WNOHANG);
+        bool timedOut = (r == 0) && (peggle2::plat::TickMs() - g_captureStart > 90000);
+        if (timedOut)
+        {
+            kill(g_capturePid, SIGKILL);
+            waitpid(g_capturePid, &status, 0);
+            Log("[overlay] title capture took too long: ended");
+            r = g_capturePid;
+        }
+        if (r == g_capturePid || r < 0)
+        {
+            g_capturePid = -1;
+            g_capture = nullptr;
+            LoadArt();
+        }
+    }
+#endif
     if (g_installed.exchange(false))
     {
         g_startGameDir = PortDir() / "game";
         g_gameFound = true;
         LoadAchievements(g_startGameDir, XboxLanguageId());
         g_iconsLoaded = false;
+#ifndef _WIN32
+        ApplyHostWindowIcon();
+#endif
         StartTitleCapture(true);   // fresh art from the newly installed game
     }
     if ((g_boot.load() || g_starting.load()) && g_dlcAchDirty.exchange(false))
@@ -1556,6 +1996,7 @@ static void PollBackground()
 // can be in every frame, so an earlier frame may still be drawing with it).
 static void WaitGpuIdle()
 {
+#ifdef _WIN32
     static ID3D12Fence* fence = nullptr;
     static HANDLE ev = nullptr;
     static UINT64 value = 0;
@@ -1567,6 +2008,9 @@ static void WaitGpuIdle()
     g_queue->Signal(fence, ++value);
     fence->SetEventOnCompletion(value, ev);
     WaitForSingleObject(ev, 2000);
+#else
+    if (g_vkDev != VK_NULL_HANDLE) vkDeviceWaitIdle(g_vkDev);
+#endif
 }
 
 static constexpr ImGuiWindowFlags kHudFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize |
@@ -1617,7 +2061,7 @@ static void DrawPopup(const std::string& title, const std::string& detail, uint3
         {
             if (a.id == achievementId)
             {
-                D3D12_GPU_DESCRIPTOR_HANDLE h = EnsureIcon(a.imageId);
+                OverlayTex h = EnsureIcon(a.imageId);
                 if (h.ptr) icon = ImTextureID(h.ptr);
                 break;
             }
@@ -1703,7 +2147,7 @@ static bool CurrentUpdateToast(std::string& title, std::string& detail, bool sta
 {
     std::lock_guard<std::mutex> lk(g_updateLock);
     if (!g_updateToastPending || g_availableUpdate.empty()) return false;
-    ULONGLONG now = GetTickCount64();
+    uint64_t now = peggle2::plat::TickMs();
     if (g_updateToastStart == 0)
     {
         if (startTimer) g_updateToastStart = now;
@@ -1772,9 +2216,10 @@ static void OpenFolder(const std::filesystem::path& p)
 {
     std::error_code ec;
     std::filesystem::create_directories(p, ec);
-    ShellExecuteW(nullptr, L"open", p.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    peggle2::plat::OpenExternal(p);
 }
 
+#ifdef _WIN32
 // Wrap a PNG (e.g. game/SmallLogo.png) into a Vista+ .ico file (ICONDIR + ICONDIRENTRY + PNG bytes).
 static bool BuildIcoFromPng(const std::filesystem::path& pngPath, const std::filesystem::path& icoPath)
 {
@@ -1876,6 +2321,249 @@ bool OverlayInit(HWND hwnd, ID3D12Device* device, ID3D12CommandQueue* queue, int
     Log("[overlay] ready (%s)", settingsVk > 0 ? KeyName(settingsVk).c_str() : "disabled");
     return true;
 }
+#else
+static void CreateDesktopShortcut()
+{
+#if defined(__linux__)
+    const char* home = getenv("HOME");
+    if (!home || !*home) { OverlayMessage("Desktop shortcut", "Could not locate HOME."); return; }
+
+    auto shellSingleQuote = [](const std::string& s) {
+        std::string out = "'";
+        for (char c : s)
+        {
+            if (c == '\'') out += "'\\''";
+            else out.push_back(c);
+        }
+        out.push_back('\'');
+        return out;
+    };
+
+    // Resolve the user's actual Desktop directory (handles localized Ubuntu installs via xdg-user-dir).
+    std::filesystem::path desktopDir;
+    if (FILE* p = popen("xdg-user-dir DESKTOP 2>/dev/null", "r"))
+    {
+        char buf[1024]{};
+        if (fgets(buf, sizeof(buf), p))
+        {
+            std::string line(buf);
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+            if (!line.empty()) desktopDir = line;
+        }
+        pclose(p);
+    }
+    std::error_code ec;
+    if (desktopDir.empty() || !std::filesystem::is_directory(desktopDir, ec))
+        desktopDir = std::filesystem::path(home) / "Desktop";
+
+    std::filesystem::path appsDir = std::filesystem::path(home) / ".local" / "share" / "applications";
+    std::filesystem::create_directories(appsDir, ec);
+
+    std::filesystem::path self = peggle2::plat::ExecutablePath();
+    std::filesystem::path workDir = PortDir();
+    std::filesystem::path icon = (!g_startGameDir.empty() ? g_startGameDir : (workDir / "game")) / "SmallLogo.png";
+
+    // Escape special characters inside quoted Exec= per FreeDesktop Desktop Entry spec.
+    std::string execQuoted = "\"";
+    for (char c : self.string())
+    {
+        if (c == '"' || c == '`' || c == '$' || c == '\\') execQuoted.push_back('\\');
+        execQuoted.push_back(c);
+    }
+    execQuoted.push_back('"');
+
+    std::string desktopEntry =
+        "[Desktop Entry]\n"
+        "Version=1.0\n"
+        "Type=Application\n"
+        "Name=Peggle 2\n"
+        "Comment=Peggle 2 Recompiled\n"
+        "Exec=" + execQuoted + "\n"
+        "Path=" + workDir.string() + "\n"
+        "Terminal=false\n"
+        "StartupNotify=true\n"
+        "Categories=Game;\n";
+    if (std::filesystem::exists(icon, ec))
+        desktopEntry += "Icon=" + icon.string() + "\n";
+
+    auto writeDesktopFile = [&](const std::filesystem::path& target, bool markTrusted) -> bool {
+        std::ofstream out(target, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(desktopEntry.data(), std::streamsize(desktopEntry.size()));
+        out.close();
+        if (!out) return false;
+        std::filesystem::permissions(target,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec |
+            std::filesystem::perms::group_read | std::filesystem::perms::group_exec |
+            std::filesystem::perms::others_read | std::filesystem::perms::others_exec,
+            std::filesystem::perm_options::replace, ec);
+        if (markTrusted)
+        {
+            // Ubuntu GNOME Desktop Icons (DING) requires metadata::trusted=true to allow double-click launch.
+            std::string cmd = "gio set " + shellSingleQuote(target.string()) + " metadata::trusted true >/dev/null 2>&1";
+            (void)std::system(cmd.c_str());
+        }
+        return true;
+    };
+
+    bool wroteApp = writeDesktopFile(appsDir / "Peggle2.desktop", false);
+    if (wroteApp)
+    {
+        std::string upd = "update-desktop-database " + shellSingleQuote(appsDir.string()) + " >/dev/null 2>&1";
+        (void)std::system(upd.c_str());
+    }
+    bool wroteDesk = false;
+    std::filesystem::path deskFile = desktopDir / "Peggle2.desktop";
+    if (std::filesystem::is_directory(desktopDir, ec))
+        wroteDesk = writeDesktopFile(deskFile, true);
+
+    if (wroteDesk && wroteApp)
+        OverlayMessage("Desktop shortcut",
+                       "Created Desktop shortcut (" + deskFile.string() + ") and added Peggle 2 to your application menu.\n\n"
+                       "Note: If Ubuntu asks on first click, right-click the Desktop icon and choose \"Allow Launching\".");
+    else if (wroteDesk)
+        OverlayMessage("Desktop shortcut", "Created " + deskFile.string());
+    else if (wroteApp)
+        OverlayMessage("Desktop shortcut", "Added Peggle 2 to your application menu (" + (appsDir / "Peggle2.desktop").string() + ").");
+    else
+        OverlayMessage("Desktop shortcut", "Could not write desktop entry.");
+#elif defined(__APPLE__)
+    const char* home = getenv("HOME");
+    if (!home || !*home) { OverlayMessage("Desktop shortcut", "Could not locate HOME."); return; }
+    std::error_code ec;
+    std::filesystem::path desktopDir = std::filesystem::path(home) / "Desktop";
+    std::filesystem::path self = peggle2::plat::ExecutablePath();
+    std::filesystem::path appBundle;
+    for (auto p = self; p.has_parent_path() && p != p.parent_path(); p = p.parent_path())
+        if (p.extension() == ".app") { appBundle = p; break; }
+
+    if (!appBundle.empty())
+    {
+        std::filesystem::path linkPath = desktopDir / "Peggle 2.app";
+        std::filesystem::remove(linkPath, ec);
+        std::filesystem::create_directory_symlink(appBundle, linkPath, ec);
+        if (!ec) OverlayMessage("Desktop shortcut", "Created \"Peggle 2.app\" shortcut on your Desktop.");
+        else OverlayMessage("Desktop shortcut", "Could not create Desktop shortcut (" + ec.message() + ").");
+    }
+    else
+    {
+        std::filesystem::path cmdFile = desktopDir / "Peggle 2.command";
+        std::ofstream out(cmdFile, std::ios::binary | std::ios::trunc);
+        if (out)
+        {
+            out << "#!/bin/bash\ncd " << peggle2::plat::ShellSingleQuote(PortDir().string())
+                << " && exec " << peggle2::plat::ShellSingleQuote(self.string()) << " \"$@\"\n";
+            out.close();
+            std::filesystem::permissions(cmdFile,
+                std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec |
+                std::filesystem::perms::group_read | std::filesystem::perms::group_exec |
+                std::filesystem::perms::others_read | std::filesystem::perms::others_exec,
+                std::filesystem::perm_options::replace, ec);
+            OverlayMessage("Desktop shortcut", "Created \"Peggle 2.command\" shortcut on your Desktop.");
+        }
+        else OverlayMessage("Desktop shortcut", "Could not write Desktop shortcut.");
+    }
+#else
+    OverlayMessage("Desktop shortcut", "Desktop shortcuts are not supported on this platform.");
+#endif
+}
+
+bool OverlayInitVk(SDL_Window* window, VkInstance_T* instance, VkPhysicalDevice_T* physDevice,
+                   VkDevice_T* device, uint32_t queueFamily, VkQueue_T* queue,
+                   VkRenderPass_T* renderPass, uint32_t minImageCount, uint32_t imageCount)
+{
+    g_sdlWin = window;
+    g_vkPhys = physDevice;
+    g_vkDev = device;
+    g_vkQueueFamily = queueFamily;
+    g_vkQueue = queue;
+
+    VkDescriptorPoolSize poolSizes[] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256 },
+    };
+    VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dpci.maxSets = 256;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = poolSizes;
+    if (vkCreateDescriptorPool(g_vkDev, &dpci, nullptr, &g_vkPool) != VK_SUCCESS) return false;
+
+    VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    cpci.queueFamilyIndex = queueFamily;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    if (vkCreateCommandPool(g_vkDev, &cpci, nullptr, &g_vkCmdPool) != VK_SUCCESS) return false;
+
+    VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+    sci.magFilter = VK_FILTER_LINEAR;
+    sci.minFilter = VK_FILTER_LINEAR;
+    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (vkCreateSampler(g_vkDev, &sci, nullptr, &g_vkSampler) != VK_SUCCESS) return false;
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    ImGui_ImplSDL2_InitForVulkan(window);
+    ImGui_ImplVulkan_InitInfo init{};
+    init.Instance = instance;
+    init.PhysicalDevice = physDevice;
+    init.Device = device;
+    init.QueueFamily = queueFamily;
+    init.Queue = queue;
+    init.DescriptorPool = g_vkPool;
+    init.RenderPass = renderPass;
+    init.MinImageCount = minImageCount;
+    init.ImageCount = imageCount;
+    init.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    if (!ImGui_ImplVulkan_Init(&init)) return false;
+
+    int ww = 1280, wh = 720;
+    SDL_GetWindowSize(window, &ww, &wh);
+    float initScale = wh > 0 ? std::clamp(float(wh) / 720.0f, 0.75f, 3.0f) : 1.0f;
+    BuildFonts(initScale);
+    LoadArt();
+    g_ready = true;
+    RendererWake();
+    int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+    Log("[overlay] Vulkan/SDL2 overlay ready (%s)", settingsVk > 0 ? KeyName(settingsVk).c_str() : "disabled");
+    return true;
+}
+
+void OverlaySetSwapchainImageCountVk(uint32_t minImageCount)
+{
+    if (g_ready && minImageCount >= 2)
+        ImGui_ImplVulkan_SetMinImageCount(minImageCount);
+}
+
+void OverlayShutdownVk()
+{
+    if (!g_ready || g_vkDev == VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(g_vkDev);
+    for (auto& t : g_vkTextures)
+    {
+        if (t.ds) ImGui_ImplVulkan_RemoveTexture(t.ds);
+        if (t.view) vkDestroyImageView(g_vkDev, t.view, nullptr);
+        if (t.image) vkDestroyImage(g_vkDev, t.image, nullptr);
+        if (t.mem) vkFreeMemory(g_vkDev, t.mem, nullptr);
+    }
+    g_vkTextures.clear();
+    g_icons.clear();
+    g_iconCache.clear();
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext();
+    if (g_vkSampler) { vkDestroySampler(g_vkDev, g_vkSampler, nullptr); g_vkSampler = VK_NULL_HANDLE; }
+    if (g_vkCmdPool) { vkDestroyCommandPool(g_vkDev, g_vkCmdPool, nullptr); g_vkCmdPool = VK_NULL_HANDLE; }
+    if (g_vkPool) { vkDestroyDescriptorPool(g_vkDev, g_vkPool, nullptr); g_vkPool = VK_NULL_HANDLE; }
+    g_vkDev = VK_NULL_HANDLE;
+    g_ready = false;
+}
+#endif
 
 bool OverlayOpen() { return g_open.load() || g_achOpen.load(); }
 
@@ -1905,7 +2593,9 @@ void OverlayToggle()
         ClearHostKeys();
         MouseAimButton(0, false);
         MouseAimButton(1, false);
+#ifdef _WIN32
         if (GetCapture() == g_hwnd) ReleaseCapture();
+#endif
         g_open = true;
         Log("[overlay] opened");
     }
@@ -1930,11 +2620,13 @@ void OverlayClearStartingGame() { g_starting.store(false); }
 
 bool RunBootSettings(const std::filesystem::path& gameDir)
 {
-    for (int i = 0; i < 10000 && !g_ready; i++) Sleep(1);   // the renderer creates the overlay
+    for (int i = 0; i < 10000 && !g_ready; i++) peggle2::plat::SleepMs(1);   // the renderer creates the overlay
     if (!g_ready) { Log("[overlay] not available: starting the game"); return !gameDir.empty(); }
     g_startGameDir = gameDir;
     g_gameFound = !gameDir.empty();
+#ifdef _WIN32
     DragAcceptFiles(g_hwnd, TRUE);   // a package dropped onto the window installs it
+#endif
     g_captureRow = -1;
     g_captureShortcut = -1;
     g_bootResult = 0;
@@ -1947,13 +2639,15 @@ bool RunBootSettings(const std::filesystem::path& gameDir)
         std::thread([gameDir] { LoadAchievements(gameDir, XboxLanguageId()); }).detach();
     if (!getenv("PEGGLE2_TEST_HIDDEN") && GetSettings().updateMode != "off") RunAsync([] { CheckForUpdates(false); });
     StartTitleCapture(false);        // first start after installing: the backdrop
-    while (g_bootResult.load() == 0) Sleep(10);
+    while (g_bootResult.load() == 0) peggle2::plat::SleepMs(10);
     if (g_bootResult.load() != 1 && IsPs4InstallRunning())
     {
         CancelPs4Install();
-        for (int i = 0; i < 300 && IsPs4InstallRunning(); ++i) Sleep(10);
+        for (int i = 0; i < 300 && IsPs4InstallRunning(); ++i) peggle2::plat::SleepMs(10);
     }
+#ifdef _WIN32
     DragAcceptFiles(g_hwnd, FALSE);
+#endif
     if (g_bootResult.load() == 1) g_starting = true;   // keep title art + "Loading..." until first game frame
     g_open = false;
     g_boot = false;
@@ -1975,6 +2669,7 @@ void OverlayFilterPad(XINPUT_GAMEPAD& p)
     }
 }
 
+#ifdef _WIN32
 bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* out)
 {
     if (!OverlayOpen()) return false;
@@ -2043,6 +2738,71 @@ bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t
     }
     return false;
 }
+#else
+bool OverlaySdlEvent(const SDL_Event* ev, int vk)
+{
+    if (!g_ready || !ev) return false;
+    if (ev->type == SDL_DROPFILE && g_boot.load() && ev->drop.file)
+    {
+        std::filesystem::path f(ev->drop.file);
+        SDL_free(ev->drop.file);
+        RunAsync([f] { InstallFrom(f); });
+        return true;
+    }
+    if (!OverlayOpen()) return false;
+    bool achOnly = !g_open.load() && g_achOpen.load();
+    if (ev->type == SDL_KEYDOWN && vk > 0)
+    {
+        bool repeat = ev->key.repeat != 0;
+        if (achOnly)
+        {
+            if (vk == VK_ESCAPE && !repeat) { CloseAchievementsOverlay(); return true; }
+            int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+            if (settingsVk && vk == settingsVk && !repeat) { OverlayToggle(); return true; }
+        }
+        else if (g_captureRow >= 0 || g_captureShortcut >= 0)
+        {
+            if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
+            if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
+            if (vk == VK_LMENU || vk == VK_RMENU) vk = VK_MENU;
+            int& target = g_captureRow >= 0 ? GetSettings().keys[g_captureRow][g_captureSlot]
+                                            : GetSettings().shortcuts[g_captureShortcut];
+            if (vk == VK_DELETE)
+            {
+                target = 0;
+                if (g_captureShortcut == kShortcutSettings) GetSettings().skipLauncher = false;
+            }
+            else if (vk != VK_ESCAPE) target = vk;
+            g_captureRow = -1;
+            g_captureShortcut = -1;
+            return true;
+        }
+        else
+        {
+            int settingsVk = GetSettings().shortcuts[kShortcutSettings];
+            if (((settingsVk && vk == settingsVk) || vk == VK_ESCAPE) && !repeat && !g_boot.load())
+            {
+                if (vk == VK_ESCAPE && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+                {
+                    ImGui_ImplSDL2_ProcessEvent(ev);
+                    return true;
+                }
+                OverlayToggle();
+                return true;
+            }
+        }
+    }
+    ImGui_ImplSDL2_ProcessEvent(ev);
+    switch (ev->type)
+    {
+    case SDL_KEYDOWN: case SDL_KEYUP: case SDL_TEXTINPUT:
+    case SDL_MOUSEMOTION: case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: case SDL_MOUSEWHEEL:
+        return true;
+    default:
+        return false;
+    }
+}
+#endif
 
 bool OverlayWantsFrame(const HudInfo& hud)
 {
@@ -2052,6 +2812,39 @@ bool OverlayWantsFrame(const HudInfo& hud)
     return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || AreaNavActive() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
+static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hud)
+{
+    bool settings = g_open.load();
+    bool achMenu = !settings && g_achOpen.load();
+    bool interactive = settings || achMenu;
+    bool starting = !interactive && g_starting.load();
+    std::string title, detail;
+    uint32_t popupId = 0xFFFFFFFF;
+    bool popup = CurrentAchievementPopup(title, detail, &popupId);
+    if (!popup) popup = CurrentUpdateToast(title, detail, true);
+    bool helpBack = !interactive && !starting && MouseHelpBackHovered();
+    bool areaBar = !interactive && !starting && AreaNavActive();
+    // How to Play draws Back outside its pointer tree. Outline it in the
+    // same viewport as the game so the hover follows letterboxing and stretch.
+    if (helpBack)
+    {
+        float sx = width / 1280.0f, sy = height / 720.0f;
+        if (!GetSettings().stretch) sx = sy = std::min(sx, sy);
+        float left = (width - 1280 * sx) * 0.5f, top = (height - 720 * sy) * 0.5f;
+        ImVec2 lo(left + 45 * sx, top + 654 * sy), hi(left + 266 * sx, top + 707 * sy);
+        auto* draw = ImGui::GetForegroundDrawList();
+        draw->AddRect(lo, hi, IM_COL32(255, 191, 43, 90), 17 * sy, 0, 8 * sy);
+        draw->AddRect(lo, hi, IM_COL32(255, 241, 165, 255), 17 * sy, 0, 3 * sy);
+    }
+    if (areaBar) AreaNavDrawOverlay(width, height);
+    if (starting) DrawLoading();
+    if (hud.fps || hud.perf) DrawHud(hud);
+    if (popup) DrawPopup(title, detail, popupId);
+    if (settings) DrawUi(width, height);
+    else if (achMenu) DrawAchievementsOverlay(width, height);
+}
+
+#ifdef _WIN32
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud)
 {
     if (!g_ready) return;
@@ -2082,27 +2875,51 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
-    // How to Play draws Back outside its pointer tree. Outline it in the
-    // same viewport as the game so the hover follows letterboxing and stretch.
-    if (helpBack)
-    {
-        float sx = width / 1280.0f, sy = height / 720.0f;
-        if (!GetSettings().stretch) sx = sy = std::min(sx, sy);
-        float left = (width - 1280 * sx) * 0.5f, top = (height - 720 * sy) * 0.5f;
-        ImVec2 lo(left + 45 * sx, top + 654 * sy), hi(left + 266 * sx, top + 707 * sy);
-        auto* draw = ImGui::GetForegroundDrawList();
-        draw->AddRect(lo, hi, IM_COL32(255, 191, 43, 90), 17 * sy, 0, 8 * sy);
-        draw->AddRect(lo, hi, IM_COL32(255, 241, 165, 255), 17 * sy, 0, 3 * sy);
-    }
-    if (areaBar) AreaNavDrawOverlay(width, height);
-    if (starting) DrawLoading();
-    if (hud.fps || hud.perf) DrawHud(hud);
-    if (popup) DrawPopup(title, detail, popupId);
-    if (settings) DrawUi(width, height);
-    else if (achMenu) DrawAchievementsOverlay(width, height);
+    BuildOverlayFrame(width, height, hud);
     ImGui::Render();
     D3D12_CPU_DESCRIPTOR_HANDLE h{ SIZE_T(rtv) };
     list->OMSetRenderTargets(1, &h, FALSE, nullptr);
     list->SetDescriptorHeaps(1, &g_srvHeap);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
 }
+#else
+bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
+{
+    if (!g_ready) return false;
+    bool settings = g_open.load();
+    bool achMenu = !settings && g_achOpen.load();
+    bool interactive = settings || achMenu;
+    bool starting = !interactive && g_starting.load();
+    std::string title, detail;
+    uint32_t popupId = 0xFFFFFFFF;
+    bool popup = CurrentAchievementPopup(title, detail, &popupId);
+    if (!popup) popup = CurrentUpdateToast(title, detail, true);
+    bool helpBack = !interactive && !starting && MouseHelpBackHovered();
+    bool areaBar = !interactive && !starting && AreaNavActive();
+    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !areaBar) return false;
+    float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
+    if (std::fabs(scale - g_fontScale) > 0.05f)
+    {
+        WaitGpuIdle();
+        BuildFonts(scale);
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if (interactive) io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse)) |
+                                      ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    else io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad)) |
+                          ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse;
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
+    BuildOverlayFrame(width, height, hud);
+    ImGui::Render();
+    return true;
+}
+
+void OverlayRecordVk(VkCommandBuffer_T* cmd)
+{
+    if (!g_ready) return;
+    if (ImDrawData* dd = ImGui::GetDrawData())
+        ImGui_ImplVulkan_RenderDrawData(dd, cmd);
+}
+#endif

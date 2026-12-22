@@ -1,16 +1,14 @@
 // Port settings (settings.h): parse / write peggle2_settings.ini.
 #include "settings.h"
 #include "runtime.h"
+#include "platform.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
 #include <sstream>
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 const char* const kButtonNames[16] = {
     "DPadUp", "DPadDown", "DPadLeft", "DPadRight", "Start", "Back", "LeftStick", "RightStick",
@@ -60,9 +58,7 @@ Settings& GetSettings() { return g_settings; }
 
 std::filesystem::path PortDir()
 {
-    wchar_t buf[MAX_PATH];
-    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    return std::filesystem::path(std::wstring(buf, n)).parent_path();
+    return peggle2::plat::ExecutableDir();
 }
 
 std::filesystem::path SettingsPath() { return PortDir() / "peggle2_settings.ini"; }
@@ -145,7 +141,7 @@ void LoadPortSettings()
         if (auto* v = get(k.c_str()))
         {
             int a = 0, b = 0;
-            if (sscanf_s(v->c_str(), "%i , %i", &a, &b) >= 1) { s.keys[i][0] = std::clamp(a, 0, 255); s.keys[i][1] = std::clamp(b, 0, 255); }
+            if (sscanf(v->c_str(), "%i , %i", &a, &b) >= 1) { s.keys[i][0] = std::clamp(a, 0, 255); s.keys[i][1] = std::clamp(b, 0, 255); }
         }
     }
     for (int i = 0; i < kShortcutCount; i++)
@@ -217,8 +213,5 @@ void ResetPortSettings() { g_settings = Settings(); }
 
 void ApplySettingsToEnvironment()
 {
-    auto set = [](const char* name, const char* value) {
-        if (!getenv(name)) _putenv_s(name, value);   // an explicit environment variable wins
-    };
-    if (g_settings.fps60) set("PEGGLE2_60FPS", "1");
+    if (g_settings.fps60) peggle2::plat::SetEnvIfUnset("PEGGLE2_60FPS", "1");
 }

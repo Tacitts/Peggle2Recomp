@@ -1,20 +1,21 @@
 // Kernel (xboxkrnl.exe) and XAM imports: the first, minimal set.
 // Everything not implemented here gets a logging stub from tools/gen_imports.py.
 #include "runtime.h"
+#include "platform.h"
 #include "achievements.h"
 #include "settings.h"
 
+#include <cctype>
 #include <chrono>
 #include <map>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <xex.h>
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
 
 // Allocation logging is chatty while loading (about 1,800 lines per level load): log the first
 // 40 calls of each kind, then every 500th.
@@ -26,7 +27,7 @@ struct GuestThreadInfo
     uint32_t id;
     const char* const* lastImport;           // address of that thread's g_lastImport
     const std::atomic<uint32_t>* waitingOn;   // address of that thread's t_waitingOn
-    HANDLE host;                              // for stack sampling
+    void* host;                               // for stack sampling (HANDLE on Windows)
 };
 static std::mutex g_threadInfoLock;
 static std::vector<GuestThreadInfo> g_threadInfo;
@@ -66,7 +67,9 @@ void UnregisterGuestThread()
         {
             if (it->lastImport == &g_lastImport)
             {
-                ::CloseHandle(it->host);
+#ifdef _WIN32
+                if (it->host) ::CloseHandle(it->host);
+#endif
                 g_threadInfo.erase(it);
                 break;
             }
@@ -103,8 +106,12 @@ void InitGuestThread(PPCContext& ctx, uint32_t stackSize, uint32_t threadId, uin
     t_kthread = thread;
     {
         std::lock_guard<std::mutex> g(g_threadInfoLock);
-        HANDLE self = nullptr;
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        void* self = nullptr;
+#ifdef _WIN32
+        HANDLE h = nullptr;
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        self = h;
+#endif
         g_threadInfo.push_back({ threadId, &g_lastImport, &t_waitingOn, self });
     }
 
@@ -147,9 +154,7 @@ static uint32_t g_timeStampBundle = 0;
 
 static uint64_t HostFileTime()
 {
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    return (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return peggle2::plat::HostFileTime100ns();
 }
 
 static uint32_t AllocVariable(const char* name)
@@ -258,10 +263,18 @@ namespace
         std::string want = GetSettings().language;
         if (want.empty() || want == "auto")
         {
+            want.clear();
+#ifdef _WIN32
             wchar_t name[LOCALE_NAME_MAX_LENGTH] = L"";
             GetUserDefaultLocaleName(name, LOCALE_NAME_MAX_LENGTH);
-            want.clear();
             for (int i = 0; i < 2 && name[i]; i++) want += char(name[i]);
+#else
+            const char* loc = getenv("LC_ALL");
+            if (!loc || !*loc) loc = getenv("LANG");
+            if (loc)
+                for (int i = 0; i < 2 && loc[i] && loc[i] != '_' && loc[i] != '.'; i++)
+                    want += char(std::tolower(static_cast<unsigned char>(loc[i])));
+#endif
         }
         for (auto& t : table) if (want == t.code) return t.id;
         return 1;
@@ -320,12 +333,22 @@ IMPORT(KeSetCurrentProcessType) {}
 IMPORT(KeBugCheck)
 {
     Log("[KeBugCheck] code 0x%08X", ctx.r3.u32);
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 4);
+#else
+    LogFlush();
+    _exit(4);
+#endif
 }
 IMPORT(KeBugCheckEx)
 {
     Log("[KeBugCheckEx] code 0x%08X (0x%08X 0x%08X 0x%08X 0x%08X)", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32);
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 4);
+#else
+    LogFlush();
+    _exit(4);
+#endif
 }
 
 // ---- Time ------------------------------------------------------------------------------------
@@ -369,10 +392,19 @@ IMPORT(NtQueryVirtualMemory)
         ctx.r3.u64 = STATUS_SUCCESS;
         return;
     }
+#ifdef _WIN32
     MEMORY_BASIC_INFORMATION mbi{};
     VirtualQuery(GuestPtr(page), &mbi, sizeof(mbi));
     uint32_t regionEnd = std::min<uint64_t>(uint64_t(GuestAddr(mbi.BaseAddress)) + mbi.RegionSize, uint64_t(allocBase) + allocSize);
     bool committed = mbi.State == MEM_COMMIT;
+#else
+    bool committed = IsGuestPageCommitted(page);
+    uint64_t limit = uint64_t(allocBase) + allocSize;
+    uint64_t scan = page;
+    while (scan < limit && IsGuestPageCommitted(uint32_t(scan)) == committed)
+        scan += 0x1000;
+    uint32_t regionEnd = uint32_t(std::min<uint64_t>(scan, limit));
+#endif
     Store32(out + 0x00, page);
     Store32(out + 0x04, allocBase);
     Store32(out + 0x08, protect);
@@ -456,7 +488,7 @@ IMPORT(NtFreeVirtualMemory)
         else if (size > 0)
         {
             uint64_t end = (uint64_t(addr) + size + 0xFFFull) & ~0xFFFull;
-            if (end > start) { VirtualFree(GuestPtr(start), size_t(end - start), MEM_DECOMMIT); freedSize = uint32_t(end - start); }
+            if (end > start) { DecommitGuest(start, uint32_t(end - start)); freedSize = uint32_t(end - start); }
         }
     }
     else if (type & 0x4000)
@@ -479,7 +511,7 @@ IMPORT(NtFreeVirtualMemory)
             }
         }
         uint64_t end = (rawBase + decommitSize + 0xFFFull) & ~0xFFFull;
-        if (end > start) { VirtualFree(GuestPtr(start), size_t(end - start), MEM_DECOMMIT); freedSize = uint32_t(end - start); }
+        if (end > start) { DecommitGuest(start, uint32_t(end - start)); freedSize = uint32_t(end - start); }
     }
     if (LogSome()) Log("[mem] NtFreeVirtualMemory(0x%08X, size 0x%X, type 0x%X)", start, freedSize, type);
     ctx.r3.u64 = STATUS_SUCCESS;
@@ -774,5 +806,10 @@ IMPORT(XamLoaderTerminateTitle)
 {
     Log("[XamLoaderTerminateTitle] title asked to exit");
     AchievementsShutdown();
+#ifdef _WIN32
     TerminateProcess(GetCurrentProcess(), 0);
+#else
+    LogFlush();
+    _exit(0);
+#endif
 }

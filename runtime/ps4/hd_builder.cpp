@@ -18,8 +18,7 @@
 #include <unordered_set>
 #include <vector>
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 
 #define XXH_INLINE_ALL
 #include <xxhash.h>
@@ -358,7 +357,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
     std::filesystem::create_directories(outPackPath.parent_path(), ec);
     auto tmpPath = outPackPath;
     tmpPath += L".tmp";
-    std::FILE* out = _wfopen(tmpPath.c_str(), L"wb");
+    std::FILE* out = peggle2::plat::Fopen(tmpPath, "wb");
     if (!out) { error = "Could not create peggle2_hd.pack."; return false; }
 
     const uint64_t dataStart = 16ull + uint64_t(maxAtlases) * sizeof(peggle2::hd::Entry);
@@ -389,7 +388,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
     const unsigned numThreads = std::max(1u, std::min<unsigned>(maxPolite, uint32_t(jobs.size())));
 
     auto worker = [&]() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        peggle2::plat::SetCurrentThreadBelowNormal();
 
         // Two-level per-thread cache:
         // 1) rawGroupCache holds the last 2 loaded PS4 RSG groups' raw BC3 buffers (avoids re-inflating zlib!).
@@ -642,7 +641,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
     stats.packBytes = curOff;
 
     uint32_t hdr[4] = { kPackMagic, kPackVersion, count, kChunkSize };
-    bool ok = (_fseeki64(out, 0, SEEK_SET) == 0) &&
+    bool ok = (peggle2::plat::Fseek64(out, 0, SEEK_SET) == 0) &&
               std::fwrite(hdr, sizeof(hdr), 1, out) == 1 &&
               std::fwrite(index.data(), sizeof(peggle2::hd::Entry), index.size(), out) == index.size();
     std::fclose(out);
