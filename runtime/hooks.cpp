@@ -142,6 +142,33 @@ PPC_FUNC(sub_8288B1C8)
     __imp__sub_8288B1C8(ctx, base);
 }
 
+// Draw_Bink_textures (d3dDevice, bink, textures, width=r6, height=r7, x=f1, y=f2, sx=f3, sy=f4, alpha=f5):
+// PopCap's Xbox 360 movie player passes the Bink video's native width/height directly in 1280x720
+// screen coordinates with scale=1.0. For 1920x1080 videos (Windy & Jimmy Magical Masters intro/trial
+// cutscenes), that zooms 1.5x into the top-left corner and crops off the right and bottom thirds.
+// Scale oversized movies cleanly into 1280x720 while preserving native 1080p YUV plane detail.
+PPC_FUNC_IMPL(__imp__sub_8248DD48);
+PPC_FUNC(sub_8248DD48)
+{
+    const float w = float(ctx.r6.s32);
+    const float h = float(ctx.r7.s32);
+    const float ox = float(ctx.f1.f64);
+    const float oy = float(ctx.f2.f64);
+    const float sx = float(ctx.f3.f64);
+    const float sy = float(ctx.f4.f64);
+    const float totalW = w * sx + 2.0f * std::max(0.0f, ox);
+    const float totalH = h * sy + 2.0f * std::max(0.0f, oy);
+    if (totalW > 1280.5f || totalH > 720.5f)
+    {
+        const float fit = std::min(1280.0f / totalW, 720.0f / totalH);
+        ctx.f1.f64 = double(ox * fit);
+        ctx.f2.f64 = double(oy * fit);
+        ctx.f3.f64 = double(sx * fit);
+        ctx.f4.f64 = double(sy * fit);
+    }
+    __imp__sub_8248DD48(ctx, base);
+}
+
 // D3D GPU wait helpers (called by BlockOnFence, flip queue limit, ring space wait, and query waits):
 // the title's spin-wait step (sub_8261D378) originally relied on Xenon db16cyc instructions that
 // recompile to no-ops, causing the main thread to busy-spin at ~80-100% of a CPU core waiting for
