@@ -819,6 +819,157 @@ public:
             std::sort(ids.begin(), ids.end());
             if (!ExtendComposite(comp, ids, {}, "", sizes.empty() ? nullptr : &sizes, error)) return false;
         }
+
+        // Restore the 5 base-game levels cut from Peg Party on Xbox 360 (Gimme, Clouds, Conveyor,
+        // Tumble, Lagoon) and point Bodies to nightswamp_level06_mp to match PS4.
+        const std::string mpPath = "LEVELS\\MULTIPLAYER.JSON";
+        OrderedJson ours = ReadJson(mpPath, false);
+        OrderedJson theirs = ReadJson(mpPath, true);
+        if (ours.is_object() && theirs.is_object() &&
+            ours.contains("levels") && theirs.contains("levels") &&
+            ours.contains("party") && theirs.contains("party"))
+        {
+            static const std::unordered_set<std::string> kRestoredLevels = {
+                "Gimme", "Clouds", "Conveyor", "Tumble", "Lagoon"
+            };
+
+            // Add missing level definitions (e.g. Gimme) from PS4.
+            std::unordered_set<std::string> haveLvlLower;
+            for (const auto& [k, _] : ours["levels"].items())
+                haveLvlLower.insert(UpperAscii(k));
+            for (const auto& k : kRestoredLevels)
+            {
+                if (!haveLvlLower.count(UpperAscii(k)) && theirs["levels"].contains(k))
+                {
+                    ours["levels"][k] = theirs["levels"][k];
+                    haveLvlLower.insert(UpperAscii(k));
+                }
+            }
+
+            // Match PS4: Bodies uses the lighter nightswamp_level06_mp background in multiplayer.
+            if (ours["levels"].contains("Bodies") && theirs["levels"].contains("Bodies") &&
+                theirs["levels"]["Bodies"].contains("background"))
+            {
+                ours["levels"]["Bodies"]["background"] = theirs["levels"]["Bodies"]["background"];
+            }
+
+            // Rebuild party list preserving PS4 ordering for base-game levels + any existing entries.
+            std::unordered_set<std::string> havePartyLower;
+            for (const auto& v : ours["party"])
+                if (v.is_string()) havePartyLower.insert(UpperAscii(v.get<std::string>()));
+            for (const auto& v : theirs["party"])
+            {
+                if (!v.is_string()) continue;
+                std::string name = v.get<std::string>();
+                if (kRestoredLevels.count(name) && !havePartyLower.count(UpperAscii(name)))
+                {
+                    ours["party"].push_back(name);
+                    havePartyLower.insert(UpperAscii(name));
+                }
+            }
+
+            SetX360Text(mpPath, ours.dump(1));
+        }
+        return true;
+    }
+
+    bool DoRestoredBackgrounds(std::string& error)
+    {
+        // Base-game level backgrounds whose PopAnim timelines or animated layers were cut/simplified
+        // for the Xbox 360 port compared to PS4.
+        static const char* kCutBackgrounds[] = {
+            "BG_ARCTIC_LEVEL01",
+            "BG_ARCTIC_LEVEL02",
+            "BG_ARCTIC_LEVEL03",
+            "BG_ARCTIC_LEVEL04",
+            "BG_ARCTIC_LEVEL05",
+            "BG_ARCTIC_LEVEL07",
+            "BG_ARCTIC_LEVEL08",
+            "BG_ARCTIC_LEVEL10",
+            "BG_JUNKCAVES_LEVEL01",
+            "BG_JUNKCAVES_LEVEL04",
+            "BG_JUNKCAVES_LEVEL08",
+            "BG_MOUNTAINPASS_LEVEL02",
+            "BG_MOUNTAINPASS_LEVEL06",
+            "BG_MOUNTAINPASS_LEVEL07",
+            "BG_MOUNTAINPASS_LEVEL08",
+            "BG_MOUNTAINPASS_LEVEL09",
+            "BG_NIGHTSWAMP_LEVEL01",
+            "BG_NIGHTSWAMP_LEVEL02",
+            "BG_NIGHTSWAMP_LEVEL03",
+            "BG_NIGHTSWAMP_LEVEL04",
+            "BG_NIGHTSWAMP_LEVEL05",
+            "BG_NIGHTSWAMP_LEVEL06",
+            "BG_NIGHTSWAMP_LEVEL08",
+            "BG_NIGHTSWAMP_LEVEL09",
+            "BG_NIGHTSWAMP_LEVEL10",
+        };
+
+        std::unordered_map<std::string, std::pair<std::string, std::string>> x360Res;
+        if (const RtonValue* gs = manifest.Get("groups"))
+        {
+            for (const auto& g : gs->arrItems)
+            {
+                std::string gid = g.Get("id") ? g.Get("id")->AsStr() : "";
+                if (const RtonValue* rs = g.Get("resources"))
+                    for (const auto& e : rs->arrItems)
+                        if (e.Get("id") && e.Get("path"))
+                            x360Res[e.Get("id")->AsStr()] = { gid, JoinBackslash(*e.Get("path")) };
+            }
+        }
+
+        uint32_t restoredCount = 0;
+        uint32_t addedSprites = 0;
+        for (const char* compName : kCutBackgrounds)
+        {
+            std::string commonGrp = std::string(compName) + "_Common";
+            const RsgRecord* xCommon = x360.FindGroup(commonGrp);
+            const RsgRecord* pCommon = ps4.FindGroup(commonGrp);
+            if (!xCommon || !pCommon) continue;
+
+            // Find the PopAnim resource in this composite's _Common group.
+            const RtonValue* pGrpRton = nullptr;
+            auto pgit = ps4Groups.find(commonGrp);
+            if (pgit != ps4Groups.end()) pGrpRton = pgit->second;
+            if (!pGrpRton) continue;
+
+            const RtonValue* prs = pGrpRton->Get("resources");
+            if (!prs) continue;
+
+            std::vector<std::string> missingImgs;
+            bool replacedAny = false;
+            for (const auto& e : prs->arrItems)
+            {
+                if (!e.Get("type") || e.Get("type")->AsStr() != "PopAnim") continue;
+                if (!e.Get("id") || !e.Get("path")) continue;
+                std::string rid = e.Get("id")->AsStr();
+                auto xit = x360Res.find(rid);
+                if (xit == x360Res.end()) continue;
+
+                std::vector<uint8_t> ps4Pam;
+                if (!ps4.ReadFile(commonGrp, JoinBackslash(*e.Get("path")), ps4Pam)) continue;
+
+                groupFiles[xit->second.first][xit->second.second] = ps4Pam;
+                replacedAny = true;
+
+                for (const auto& img : ExtractPamImages(ps4Pam))
+                    if (!slots.count(img) && ps4Res.count(img))
+                        missingImgs.push_back(img);
+            }
+
+            if (!replacedAny) continue;
+            ++restoredCount;
+
+            if (!missingImgs.empty())
+            {
+                std::sort(missingImgs.begin(), missingImgs.end());
+                missingImgs.erase(std::unique(missingImgs.begin(), missingImgs.end()), missingImgs.end());
+                addedSprites += uint32_t(missingImgs.size());
+                if (!ExtendComposite(compName, missingImgs, {}, commonGrp, nullptr, error))
+                    return false;
+            }
+        }
+        Log("[ps4] restored %u PS4 background animations (+%u missing sprites)", restoredCount, addedSprites);
         return true;
     }
 
@@ -1009,7 +1160,7 @@ bool BuildMagicalMastersMod(const std::filesystem::path& x360RsbPath,
                             DlcBuildStats* outStats,
                             std::string& error)
 {
-    constexpr uint32_t kTotalSteps = 11;
+    constexpr uint32_t kTotalSteps = 12;
     std::string curStep;
     auto step = [&](uint32_t s, const char* msg) -> bool {
         curStep = msg;
@@ -1036,20 +1187,23 @@ bool BuildMagicalMastersMod(const std::filesystem::path& x360RsbPath,
         if (!step(4, "Converting Areas 7 & 8 levels & backgrounds...")) return false;
         if (!mod.DoLevels(error)) return false;
 
-        if (!step(5, "Merging localized string tables...")) return false;
+        if (!step(5, "Restoring full PS4 background animations...")) return false;
+        if (!mod.DoRestoredBackgrounds(error)) return false;
+
+        if (!step(6, "Merging localized string tables...")) return false;
         if (!mod.DoStrings(error)) return false;
 
-        if (!step(6, "Converting multiplayer lobby art...")) return false;
+        if (!step(7, "Converting multiplayer lobby art & levels...")) return false;
         if (!mod.DoMultiplayer(error)) return false;
 
-        if (!step(7, "Updating Select a Master screen...")) return false;
+        if (!step(8, "Updating Select a Master screen...")) return false;
         if (!mod.DoSelect(error)) return false;
 
-        if (!step(8, "Copying intro & trial videos...")) return false;
+        if (!step(9, "Copying intro & trial videos...")) return false;
         if (!mod.DoVideos(error)) return false;
 
 #ifdef PEGGLE2_HAVE_FFMPEG
-        if (!step(9, "Decoding PS4 voices, SFX & music (ATRAC9 -> PCM)...")) return false;
+        if (!step(10, "Decoding PS4 voices, SFX & music (ATRAC9 -> PCM)...")) return false;
         {
             AudioBuildCallbacks acb;
             acb.addPlainFiles = [&](const std::string& grp,
@@ -1059,7 +1213,7 @@ bool BuildMagicalMastersMod(const std::filesystem::path& x360RsbPath,
             };
             acb.onStatus = [&](const std::string& s) {
                 curStep = s;
-                if (progress) progress(9, kTotalSteps, s);
+                if (progress) progress(10, kTotalSteps, s);
             };
             acb.cancel = cancel;
             AudioBuildStats astats{};
@@ -1069,7 +1223,7 @@ bool BuildMagicalMastersMod(const std::filesystem::path& x360RsbPath,
         }
 #endif
 
-        if (!step(10, "Updating unlocks & writing modded main.rsb...")) return false;
+        if (!step(11, "Updating unlocks & writing modded main.rsb...")) return false;
         mod.DoUnlocks();
         if (!mod.WriteOut(outRsbPath, outStats, error)) return false;
 
