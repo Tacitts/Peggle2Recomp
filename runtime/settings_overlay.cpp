@@ -44,7 +44,6 @@
 #include "backends/imgui_impl_win32.h"
 #else
 #include "backends/imgui_impl_sdl2.h"
-#include "backends/imgui_impl_vulkan.h"
 #endif
 
 #include <condition_variable>
@@ -110,6 +109,9 @@ static void CreateDesktopShortcut();
 static void StartTitleCapture(bool force);
 static void LoadIcons();
 static void PollBackground();
+#ifndef _WIN32
+static void RebuildVkFontTexture();
+#endif
 
 namespace
 {
@@ -139,6 +141,37 @@ namespace
         VkImageView view = VK_NULL_HANDLE;
         VkDescriptorSet ds = VK_NULL_HANDLE;
     };
+    struct VkOverlayVert
+    {
+        float x, y;
+        float u, v;
+        uint32_t col;
+        uint32_t pad[3];
+    };
+    static_assert(sizeof(VkOverlayVert) == 32);
+    struct VkOverlayDrawCmd
+    {
+        VkRect2D scissor{};
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        uint32_t firstIndex = 0;
+        uint32_t elemCount = 0;
+    };
+    struct VkOverlayFrameBuf
+    {
+        VkBuffer stageBuf = VK_NULL_HANDLE;
+        VkDeviceMemory stageMem = VK_NULL_HANDLE;
+        uint8_t* stageMapped = nullptr;
+        VkBuffer gpuBuf = VK_NULL_HANDLE;
+        VkDeviceMemory gpuMem = VK_NULL_HANDLE;
+        VkDeviceSize capacity = 0;
+        VkDeviceSize idxOffset = 0;
+        int fbW = 0, fbH = 0;
+        float scale[2]{};
+        float translate[2]{};
+        bool hasDraw = false;
+        std::vector<VkOverlayDrawCmd> cmds;
+    };
+    constexpr uint32_t kVkOverlayFrames = 2;
     void* g_hwnd = nullptr;
     SDL_Window* g_sdlWin = nullptr;
     VkPhysicalDevice g_vkPhys = VK_NULL_HANDLE;
@@ -146,12 +179,91 @@ namespace
     uint32_t g_vkQueueFamily = 0;
     VkQueue g_vkQueue = VK_NULL_HANDLE;
     VkDescriptorPool g_vkPool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout g_vkDsLayout = VK_NULL_HANDLE;
+    VkPipelineLayout g_vkPipeLayout = VK_NULL_HANDLE;
+    VkShaderModule g_vkVertMod = VK_NULL_HANDLE;
+    VkShaderModule g_vkFragMod = VK_NULL_HANDLE;
+    VkPipeline g_vkPipe = VK_NULL_HANDLE;
     VkCommandPool g_vkCmdPool = VK_NULL_HANDLE;
     VkSampler g_vkSampler = VK_NULL_HANDLE;
+    VkOverlayTex g_vkFontTex{};
+    VkOverlayFrameBuf g_vkFrameBufs[kVkOverlayFrames]{};
     std::vector<VkOverlayTex> g_vkTextures;
     bool g_art = false;
     pid_t g_capturePid = -1;
     void* g_capture = nullptr;
+
+    // Dear ImGui standard GLSL 450 vertex & fragment SPIR-V (aPos/aUV/aColor + uScale/uTranslate push constants).
+    const uint32_t kVkOverlayVertSpv[] = {
+        0x07230203,0x00010000,0x00080001,0x0000002e,0x00000000,0x00020011,0x00000001,0x0006000b,
+        0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+        0x000a000f,0x00000000,0x00000004,0x6e69616d,0x00000000,0x0000000b,0x0000000f,0x00000015,
+        0x0000001b,0x0000001c,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,
+        0x00000000,0x00030005,0x00000009,0x00000000,0x00050006,0x00000009,0x00000000,0x6f6c6f43,
+        0x00000072,0x00040006,0x00000009,0x00000001,0x00005655,0x00030005,0x0000000b,0x0074754f,
+        0x00040005,0x0000000f,0x6c6f4361,0x0000726f,0x00030005,0x00000015,0x00565561,0x00060005,
+        0x00000019,0x505f6c67,0x65567265,0x78657472,0x00000000,0x00060006,0x00000019,0x00000000,
+        0x505f6c67,0x7469736f,0x006e6f69,0x00030005,0x0000001b,0x00000000,0x00040005,0x0000001c,
+        0x736f5061,0x00000000,0x00060005,0x0000001e,0x73755075,0x6e6f4368,0x6e617473,0x00000074,
+        0x00050006,0x0000001e,0x00000000,0x61635375,0x0000656c,0x00060006,0x0000001e,0x00000001,
+        0x61725475,0x616c736e,0x00006574,0x00030005,0x00000020,0x00006370,0x00040047,0x0000000b,
+        0x0000001e,0x00000000,0x00040047,0x0000000f,0x0000001e,0x00000002,0x00040047,0x00000015,
+        0x0000001e,0x00000001,0x00050048,0x00000019,0x00000000,0x0000000b,0x00000000,0x00030047,
+        0x00000019,0x00000002,0x00040047,0x0000001c,0x0000001e,0x00000000,0x00050048,0x0000001e,
+        0x00000000,0x00000023,0x00000000,0x00050048,0x0000001e,0x00000001,0x00000023,0x00000008,
+        0x00030047,0x0000001e,0x00000002,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,
+        0x00030016,0x00000006,0x00000020,0x00040017,0x00000007,0x00000006,0x00000004,0x00040017,
+        0x00000008,0x00000006,0x00000002,0x0004001e,0x00000009,0x00000007,0x00000008,0x00040020,
+        0x0000000a,0x00000003,0x00000009,0x0004003b,0x0000000a,0x0000000b,0x00000003,0x00040015,
+        0x0000000c,0x00000020,0x00000001,0x0004002b,0x0000000c,0x0000000d,0x00000000,0x00040020,
+        0x0000000e,0x00000001,0x00000007,0x0004003b,0x0000000e,0x0000000f,0x00000001,0x00040020,
+        0x00000011,0x00000003,0x00000007,0x0004002b,0x0000000c,0x00000013,0x00000001,0x00040020,
+        0x00000014,0x00000001,0x00000008,0x0004003b,0x00000014,0x00000015,0x00000001,0x00040020,
+        0x00000017,0x00000003,0x00000008,0x0003001e,0x00000019,0x00000007,0x00040020,0x0000001a,
+        0x00000003,0x00000019,0x0004003b,0x0000001a,0x0000001b,0x00000003,0x0004003b,0x00000014,
+        0x0000001c,0x00000001,0x0004001e,0x0000001e,0x00000008,0x00000008,0x00040020,0x0000001f,
+        0x00000009,0x0000001e,0x0004003b,0x0000001f,0x00000020,0x00000009,0x00040020,0x00000021,
+        0x00000009,0x00000008,0x0004002b,0x00000006,0x00000028,0x00000000,0x0004002b,0x00000006,
+        0x00000029,0x3f800000,0x00050036,0x00000002,0x00000004,0x00000000,0x00000003,0x000200f8,
+        0x00000005,0x0004003d,0x00000007,0x00000010,0x0000000f,0x00050041,0x00000011,0x00000012,
+        0x0000000b,0x0000000d,0x0003003e,0x00000012,0x00000010,0x0004003d,0x00000008,0x00000016,
+        0x00000015,0x00050041,0x00000017,0x00000018,0x0000000b,0x00000013,0x0003003e,0x00000018,
+        0x00000016,0x0004003d,0x00000008,0x0000001d,0x0000001c,0x00050041,0x00000021,0x00000022,
+        0x00000020,0x0000000d,0x0004003d,0x00000008,0x00000023,0x00000022,0x00050085,0x00000008,
+        0x00000024,0x0000001d,0x00000023,0x00050041,0x00000021,0x00000025,0x00000020,0x00000013,
+        0x0004003d,0x00000008,0x00000026,0x00000025,0x00050081,0x00000008,0x00000027,0x00000024,
+        0x00000026,0x00050051,0x00000006,0x0000002a,0x00000027,0x00000000,0x00050051,0x00000006,
+        0x0000002b,0x00000027,0x00000001,0x00070050,0x00000007,0x0000002c,0x0000002a,0x0000002b,
+        0x00000028,0x00000029,0x00050041,0x00000011,0x0000002d,0x0000001b,0x0000000d,0x0003003e,
+        0x0000002d,0x0000002c,0x000100fd,0x00010038
+    };
+    const uint32_t kVkOverlayFragSpv[] = {
+        0x07230203,0x00010000,0x00080001,0x0000001e,0x00000000,0x00020011,0x00000001,0x0006000b,
+        0x00000001,0x4c534c47,0x6474732e,0x3035342e,0x00000000,0x0003000e,0x00000000,0x00000001,
+        0x0007000f,0x00000004,0x00000004,0x6e69616d,0x00000000,0x00000009,0x0000000d,0x00030010,
+        0x00000004,0x00000007,0x00030003,0x00000002,0x000001c2,0x00040005,0x00000004,0x6e69616d,
+        0x00000000,0x00040005,0x00000009,0x6c6f4366,0x0000726f,0x00030005,0x0000000b,0x00000000,
+        0x00050006,0x0000000b,0x00000000,0x6f6c6f43,0x00000072,0x00040006,0x0000000b,0x00000001,
+        0x00005655,0x00030005,0x0000000d,0x00006e49,0x00050005,0x00000016,0x78655473,0x65727574,
+        0x00000000,0x00040047,0x00000009,0x0000001e,0x00000000,0x00040047,0x0000000d,0x0000001e,
+        0x00000000,0x00040047,0x00000016,0x00000022,0x00000000,0x00040047,0x00000016,0x00000021,
+        0x00000000,0x00020013,0x00000002,0x00030021,0x00000003,0x00000002,0x00030016,0x00000006,
+        0x00000020,0x00040017,0x00000007,0x00000006,0x00000004,0x00040020,0x00000008,0x00000003,
+        0x00000007,0x0004003b,0x00000008,0x00000009,0x00000003,0x00040017,0x0000000a,0x00000006,
+        0x00000002,0x0004001e,0x0000000b,0x00000007,0x0000000a,0x00040020,0x0000000c,0x00000001,
+        0x0000000b,0x0004003b,0x0000000c,0x0000000d,0x00000001,0x00040015,0x0000000e,0x00000020,
+        0x00000001,0x0004002b,0x0000000e,0x0000000f,0x00000000,0x00040020,0x00000010,0x00000001,
+        0x00000007,0x00090019,0x00000013,0x00000006,0x00000001,0x00000000,0x00000000,0x00000000,
+        0x00000001,0x00000000,0x0003001b,0x00000014,0x00000013,0x00040020,0x00000015,0x00000000,
+        0x00000014,0x0004003b,0x00000015,0x00000016,0x00000000,0x0004002b,0x0000000e,0x00000018,
+        0x00000001,0x00040020,0x00000019,0x00000001,0x0000000a,0x00050036,0x00000002,0x00000004,
+        0x00000000,0x00000003,0x000200f8,0x00000005,0x00050041,0x00000010,0x00000011,0x0000000d,
+        0x0000000f,0x0004003d,0x00000007,0x00000012,0x00000011,0x0004003d,0x00000014,0x00000017,
+        0x00000016,0x00050041,0x00000019,0x0000001a,0x0000000d,0x00000018,0x0004003d,0x0000000a,
+        0x0000001b,0x0000001a,0x00050057,0x00000007,0x0000001c,0x00000017,0x0000001b,0x00050085,
+        0x00000007,0x0000001d,0x00000012,0x0000001c,0x0003003e,0x00000009,0x0000001d,0x000100fd,
+        0x00010038
+    };
 #endif
     ImFont* g_titleFont = nullptr;
     float g_fontScale = 0;                 // window height / 720 the font atlas was built for
@@ -295,10 +407,7 @@ namespace
         ImGui_ImplDX12_InvalidateDeviceObjects();   // the font texture is rebuilt by the next NewFrame
 #else
         if (g_vkDev != VK_NULL_HANDLE)
-        {
-            ImGui_ImplVulkan_DestroyFontsTexture();
-            ImGui_ImplVulkan_CreateFontsTexture();
-        }
+            RebuildVkFontTexture();
 #endif
     }
 
@@ -1567,14 +1676,46 @@ static uint32_t FindVkMemoryType(uint32_t typeBits, VkMemoryPropertyFlags props)
     for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
         if ((typeBits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & props) == props)
             return i;
-    return 0;
+    return UINT32_MAX;
 }
 
-static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h, uint32_t slot)
+static VkDescriptorSet AllocVkTexDescriptor(VkImageView view)
 {
-    (void)slot;
-    OverlayTex result{};
-    if (px.empty() || !w || !h || g_vkDev == VK_NULL_HANDLE || g_vkCmdPool == VK_NULL_HANDLE) return result;
+    if (g_vkDev == VK_NULL_HANDLE || g_vkPool == VK_NULL_HANDLE || g_vkDsLayout == VK_NULL_HANDLE || view == VK_NULL_HANDLE)
+        return VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dsai.descriptorPool = g_vkPool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &g_vkDsLayout;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(g_vkDev, &dsai, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkDescriptorImageInfo dii{};
+    dii.sampler = g_vkSampler;
+    dii.imageView = view;
+    dii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet wds{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    wds.dstSet = ds;
+    wds.dstBinding = 0;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    wds.pImageInfo = &dii;
+    vkUpdateDescriptorSets(g_vkDev, 1, &wds, 0, nullptr);
+    return ds;
+}
+
+static void DestroyVkTex(VkOverlayTex& t)
+{
+    if (g_vkDev == VK_NULL_HANDLE) return;
+    if (t.ds && g_vkPool) { vkFreeDescriptorSets(g_vkDev, g_vkPool, 1, &t.ds); t.ds = VK_NULL_HANDLE; }
+    if (t.view) { vkDestroyImageView(g_vkDev, t.view, nullptr); t.view = VK_NULL_HANDLE; }
+    if (t.image) { vkDestroyImage(g_vkDev, t.image, nullptr); t.image = VK_NULL_HANDLE; }
+    if (t.mem) { vkFreeMemory(g_vkDev, t.mem, nullptr); t.mem = VK_NULL_HANDLE; }
+}
+
+static bool UploadVkOverlayImage(const void* rgba, uint32_t w, uint32_t h, VkOverlayTex& tex)
+{
+    tex = {};
+    if (!rgba || !w || !h || g_vkDev == VK_NULL_HANDLE || g_vkCmdPool == VK_NULL_HANDLE) return false;
     const VkDeviceSize size = VkDeviceSize(w) * h * 4;
 
     VkBuffer stageBuf = VK_NULL_HANDLE;
@@ -1583,24 +1724,25 @@ static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32
     bci.size = size;
     bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(g_vkDev, &bci, nullptr, &stageBuf) != VK_SUCCESS) return result;
+    if (vkCreateBuffer(g_vkDev, &bci, nullptr, &stageBuf) != VK_SUCCESS) return false;
     VkMemoryRequirements sreq{};
     vkGetBufferMemoryRequirements(g_vkDev, stageBuf, &sreq);
+    uint32_t stageMt = FindVkMemoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (stageMt == UINT32_MAX) stageMt = FindVkMemoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     VkMemoryAllocateInfo sai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     sai.allocationSize = sreq.size;
-    sai.memoryTypeIndex = FindVkMemoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    if (vkAllocateMemory(g_vkDev, &sai, nullptr, &stageMem) != VK_SUCCESS)
+    sai.memoryTypeIndex = stageMt;
+    if (stageMt == UINT32_MAX || vkAllocateMemory(g_vkDev, &sai, nullptr, &stageMem) != VK_SUCCESS)
     {
         vkDestroyBuffer(g_vkDev, stageBuf, nullptr);
-        return result;
+        return false;
     }
     vkBindBufferMemory(g_vkDev, stageBuf, stageMem, 0);
     void* mapped = nullptr;
     vkMapMemory(g_vkDev, stageMem, 0, size, 0, &mapped);
-    memcpy(mapped, px.data(), size_t(size));
+    memcpy(mapped, rgba, size_t(size));
     vkUnmapMemory(g_vkDev, stageMem);
 
-    VkOverlayTex tex{};
     VkImageCreateInfo ici{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1616,9 +1758,11 @@ static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32
     {
         VkMemoryRequirements ireq{};
         vkGetImageMemoryRequirements(g_vkDev, tex.image, &ireq);
+        uint32_t imgMt = FindVkMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (imgMt == UINT32_MAX) imgMt = 0;
         VkMemoryAllocateInfo iai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         iai.allocationSize = ireq.size;
-        iai.memoryTypeIndex = FindVkMemoryType(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        iai.memoryTypeIndex = imgMt;
         ok = vkAllocateMemory(g_vkDev, &iai, nullptr, &tex.mem) == VK_SUCCESS;
         if (ok) vkBindImageMemory(g_vkDev, tex.image, tex.mem, 0);
     }
@@ -1669,21 +1813,102 @@ static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32
             vkQueueSubmit(g_vkQueue, 1, &si, VK_NULL_HANDLE);
             vkQueueWaitIdle(g_vkQueue);
             vkFreeCommandBuffers(g_vkDev, g_vkCmdPool, 1, &cmd);
-            tex.ds = ImGui_ImplVulkan_AddTexture(g_vkSampler, tex.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            result.ptr = reinterpret_cast<uint64_t>(tex.ds);
-            g_vkTextures.push_back(tex);
+            tex.ds = AllocVkTexDescriptor(tex.view);
+            if (!tex.ds) ok = false;
         }
         else ok = false;
     }
-    if (!ok)
-    {
-        if (tex.view) vkDestroyImageView(g_vkDev, tex.view, nullptr);
-        if (tex.image) vkDestroyImage(g_vkDev, tex.image, nullptr);
-        if (tex.mem) vkFreeMemory(g_vkDev, tex.mem, nullptr);
-    }
+    if (!ok) DestroyVkTex(tex);
     vkDestroyBuffer(g_vkDev, stageBuf, nullptr);
     vkFreeMemory(g_vkDev, stageMem, nullptr);
+    return ok;
+}
+
+static OverlayTex MakeTexture(const std::vector<uint8_t>& px, uint32_t w, uint32_t h, uint32_t slot)
+{
+    (void)slot;
+    OverlayTex result{};
+    if (px.empty()) return result;
+    VkOverlayTex tex{};
+    if (UploadVkOverlayImage(px.data(), w, h, tex))
+    {
+        result.ptr = reinterpret_cast<uint64_t>(tex.ds);
+        g_vkTextures.push_back(tex);
+    }
     return result;
+}
+
+static void RebuildVkFontTexture()
+{
+    ImGuiIO& io = ImGui::GetIO();
+    DestroyVkTex(g_vkFontTex);
+    unsigned char* pixels = nullptr;
+    int width = 0, height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    if (pixels && width > 0 && height > 0 && UploadVkOverlayImage(pixels, uint32_t(width), uint32_t(height), g_vkFontTex))
+        io.Fonts->SetTexID(reinterpret_cast<ImTextureID>(g_vkFontTex.ds));
+    else
+        io.Fonts->SetTexID(0);
+}
+
+static void DestroyVkFrameBuf(VkOverlayFrameBuf& fb)
+{
+    if (g_vkDev == VK_NULL_HANDLE) return;
+    if (fb.stageMapped && fb.stageMem) { vkUnmapMemory(g_vkDev, fb.stageMem); fb.stageMapped = nullptr; }
+    if (fb.stageBuf) { vkDestroyBuffer(g_vkDev, fb.stageBuf, nullptr); fb.stageBuf = VK_NULL_HANDLE; }
+    if (fb.stageMem) { vkFreeMemory(g_vkDev, fb.stageMem, nullptr); fb.stageMem = VK_NULL_HANDLE; }
+    if (fb.gpuBuf) { vkDestroyBuffer(g_vkDev, fb.gpuBuf, nullptr); fb.gpuBuf = VK_NULL_HANDLE; }
+    if (fb.gpuMem) { vkFreeMemory(g_vkDev, fb.gpuMem, nullptr); fb.gpuMem = VK_NULL_HANDLE; }
+    fb.capacity = 0;
+    fb.hasDraw = false;
+    fb.cmds.clear();
+}
+
+static bool EnsureVkFrameBuf(VkOverlayFrameBuf& fb, VkDeviceSize needed)
+{
+    if (fb.capacity >= needed && fb.stageBuf && fb.gpuBuf && fb.stageMapped) return true;
+    VkDeviceSize cap = std::max<VkDeviceSize>(2ull << 20, needed * 2);
+    cap = (cap + 4095ull) & ~4095ull;
+    if (fb.capacity > 0) vkDeviceWaitIdle(g_vkDev);
+    DestroyVkFrameBuf(fb);
+
+    // Persistently mapped HOST_VISIBLE | HOST_COHERENT staging buffer.
+    VkBufferCreateInfo sbci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    sbci.size = cap;
+    sbci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    sbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(g_vkDev, &sbci, nullptr, &fb.stageBuf) != VK_SUCCESS) return false;
+    VkMemoryRequirements sreq{};
+    vkGetBufferMemoryRequirements(g_vkDev, fb.stageBuf, &sreq);
+    uint32_t smt = FindVkMemoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (smt == UINT32_MAX) smt = FindVkMemoryType(sreq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    VkMemoryAllocateInfo smai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    smai.allocationSize = sreq.size;
+    smai.memoryTypeIndex = smt;
+    if (smt == UINT32_MAX || vkAllocateMemory(g_vkDev, &smai, nullptr, &fb.stageMem) != VK_SUCCESS) { DestroyVkFrameBuf(fb); return false; }
+    vkBindBufferMemory(g_vkDev, fb.stageBuf, fb.stageMem, 0);
+    void* mapped = nullptr;
+    if (vkMapMemory(g_vkDev, fb.stageMem, 0, cap, 0, &mapped) != VK_SUCCESS || !mapped) { DestroyVkFrameBuf(fb); return false; }
+    fb.stageMapped = static_cast<uint8_t*>(mapped);
+
+    // Dedicated DEVICE_LOCAL GPU vertex+index buffer (never fetched directly over PCIe).
+    VkBufferCreateInfo gbci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    gbci.size = cap;
+    gbci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    gbci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(g_vkDev, &gbci, nullptr, &fb.gpuBuf) != VK_SUCCESS) { DestroyVkFrameBuf(fb); return false; }
+    VkMemoryRequirements greq{};
+    vkGetBufferMemoryRequirements(g_vkDev, fb.gpuBuf, &greq);
+    uint32_t gmt = FindVkMemoryType(greq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (gmt == UINT32_MAX) gmt = FindVkMemoryType(greq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VkMemoryAllocateInfo gmai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    gmai.allocationSize = greq.size;
+    gmai.memoryTypeIndex = gmt;
+    if (gmt == UINT32_MAX || vkAllocateMemory(g_vkDev, &gmai, nullptr, &fb.gpuMem) != VK_SUCCESS) { DestroyVkFrameBuf(fb); return false; }
+    vkBindBufferMemory(g_vkDev, fb.gpuBuf, fb.gpuMem, 0);
+
+    fb.capacity = cap;
+    return true;
 }
 #endif
 
@@ -2472,6 +2697,7 @@ bool OverlayInitVk(SDL_Window* window, VkInstance_T* instance, VkPhysicalDevice_
                    VkDevice_T* device, uint32_t queueFamily, VkQueue_T* queue,
                    VkRenderPass_T* renderPass, uint32_t minImageCount, uint32_t imageCount)
 {
+    (void)instance; (void)minImageCount; (void)imageCount;
     g_sdlWin = window;
     g_vkPhys = physDevice;
     g_vkDev = device;
@@ -2502,27 +2728,118 @@ bool OverlayInitVk(SDL_Window* window, VkInstance_T* instance, VkPhysicalDevice_
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(g_vkDev, &sci, nullptr, &g_vkSampler) != VK_SUCCESS) return false;
 
+    VkDescriptorSetLayoutBinding bind{};
+    bind.binding = 0;
+    bind.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bind.descriptorCount = 1;
+    bind.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    dslci.bindingCount = 1;
+    dslci.pBindings = &bind;
+    if (vkCreateDescriptorSetLayout(g_vkDev, &dslci, nullptr, &g_vkDsLayout) != VK_SUCCESS) return false;
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pcr.offset = 0;
+    pcr.size = sizeof(float) * 4;
+    VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &g_vkDsLayout;
+    plci.pushConstantRangeCount = 1;
+    plci.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(g_vkDev, &plci, nullptr, &g_vkPipeLayout) != VK_SUCCESS) return false;
+
+    VkShaderModuleCreateInfo vsci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    vsci.codeSize = sizeof(kVkOverlayVertSpv);
+    vsci.pCode = kVkOverlayVertSpv;
+    VkShaderModuleCreateInfo fsci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    fsci.codeSize = sizeof(kVkOverlayFragSpv);
+    fsci.pCode = kVkOverlayFragSpv;
+    if (vkCreateShaderModule(g_vkDev, &vsci, nullptr, &g_vkVertMod) != VK_SUCCESS ||
+        vkCreateShaderModule(g_vkDev, &fsci, nullptr, &g_vkFragMod) != VK_SUCCESS)
+        return false;
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = g_vkVertMod;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = g_vkFragMod;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription vbind{};
+    vbind.binding = 0;
+    vbind.stride = sizeof(VkOverlayVert);
+    vbind.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+    VkVertexInputAttributeDescription vattrs[3]{};
+    vattrs[0] = { 0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VkOverlayVert, x) };
+    vattrs[1] = { 1, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(VkOverlayVert, u) };
+    vattrs[2] = { 2, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(VkOverlayVert, col) };
+    VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &vbind;
+    vi.vertexAttributeDescriptionCount = 3;
+    vi.pVertexAttributeDescriptions = vattrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    vp.viewportCount = 1;
+    vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_TRUE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    VkDynamicState dynStates[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dynStates;
+
+    VkGraphicsPipelineCreateInfo gpci{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+    gpci.stageCount = 2;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dyn;
+    gpci.layout = g_vkPipeLayout;
+    gpci.renderPass = renderPass;
+    gpci.subpass = 0;
+    if (vkCreateGraphicsPipelines(g_vkDev, VK_NULL_HANDLE, 1, &gpci, nullptr, &g_vkPipe) != VK_SUCCESS)
+        return false;
+
+    for (uint32_t i = 0; i < kVkOverlayFrames; ++i)
+        if (!EnsureVkFrameBuf(g_vkFrameBufs[i], 2ull << 20)) return false;
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
+    io.BackendRendererName = "peggle2_vulkan_staged";
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     ImGui_ImplSDL2_InitForVulkan(window);
-    ImGui_ImplVulkan_InitInfo init{};
-    init.Instance = instance;
-    init.PhysicalDevice = physDevice;
-    init.Device = device;
-    init.QueueFamily = queueFamily;
-    init.Queue = queue;
-    init.DescriptorPool = g_vkPool;
-    init.RenderPass = renderPass;
-    init.MinImageCount = std::max<uint32_t>(2u, minImageCount);
-    // Keep strictly more ImGui ring buffers than kMaxFrames (2) so skipping overlay frames
-    // can never put ImGui's vertex/index buffer ring out of phase with in-flight GPU fences.
-    init.ImageCount = std::max<uint32_t>(4u, imageCount);
-    init.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
-    if (!ImGui_ImplVulkan_Init(&init)) return false;
 
     int ww = 1280, wh = 720;
     SDL_GetWindowSize(window, &ww, &wh);
@@ -2532,33 +2849,32 @@ bool OverlayInitVk(SDL_Window* window, VkInstance_T* instance, VkPhysicalDevice_
     g_ready = true;
     RendererWake();
     int settingsVk = GetSettings().shortcuts[kShortcutSettings];
-    Log("[overlay] Vulkan/SDL2 overlay ready (%s)", settingsVk > 0 ? KeyName(settingsVk).c_str() : "disabled");
+    Log("[overlay] Vulkan/SDL2 overlay ready (%s, DEVICE_LOCAL staged)", settingsVk > 0 ? KeyName(settingsVk).c_str() : "disabled");
     return true;
 }
 
 void OverlaySetSwapchainImageCountVk(uint32_t minImageCount)
 {
-    if (g_ready && minImageCount >= 2)
-        ImGui_ImplVulkan_SetMinImageCount(minImageCount);
+    (void)minImageCount;
 }
 
 void OverlayShutdownVk()
 {
     if (!g_ready || g_vkDev == VK_NULL_HANDLE) return;
     vkDeviceWaitIdle(g_vkDev);
-    for (auto& t : g_vkTextures)
-    {
-        if (t.ds) ImGui_ImplVulkan_RemoveTexture(t.ds);
-        if (t.view) vkDestroyImageView(g_vkDev, t.view, nullptr);
-        if (t.image) vkDestroyImage(g_vkDev, t.image, nullptr);
-        if (t.mem) vkFreeMemory(g_vkDev, t.mem, nullptr);
-    }
+    for (uint32_t i = 0; i < kVkOverlayFrames; ++i) DestroyVkFrameBuf(g_vkFrameBufs[i]);
+    DestroyVkTex(g_vkFontTex);
+    for (auto& t : g_vkTextures) DestroyVkTex(t);
     g_vkTextures.clear();
     g_icons.clear();
     g_iconCache.clear();
-    ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
+    if (g_vkPipe) { vkDestroyPipeline(g_vkDev, g_vkPipe, nullptr); g_vkPipe = VK_NULL_HANDLE; }
+    if (g_vkVertMod) { vkDestroyShaderModule(g_vkDev, g_vkVertMod, nullptr); g_vkVertMod = VK_NULL_HANDLE; }
+    if (g_vkFragMod) { vkDestroyShaderModule(g_vkDev, g_vkFragMod, nullptr); g_vkFragMod = VK_NULL_HANDLE; }
+    if (g_vkPipeLayout) { vkDestroyPipelineLayout(g_vkDev, g_vkPipeLayout, nullptr); g_vkPipeLayout = VK_NULL_HANDLE; }
+    if (g_vkDsLayout) { vkDestroyDescriptorSetLayout(g_vkDev, g_vkDsLayout, nullptr); g_vkDsLayout = VK_NULL_HANDLE; }
     if (g_vkSampler) { vkDestroySampler(g_vkDev, g_vkSampler, nullptr); g_vkSampler = VK_NULL_HANDLE; }
     if (g_vkCmdPool) { vkDestroyCommandPool(g_vkDev, g_vkCmdPool, nullptr); g_vkCmdPool = VK_NULL_HANDLE; }
     if (g_vkPool) { vkDestroyDescriptorPool(g_vkDev, g_vkPool, nullptr); g_vkPool = VK_NULL_HANDLE; }
@@ -2910,7 +3226,7 @@ bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
                                       ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     else io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad)) |
                           ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse;
-    ImGui_ImplVulkan_NewFrame();
+    if (!g_vkFontTex.ds) RebuildVkFontTexture();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
     BuildOverlayFrame(width, height, hud);
@@ -2918,10 +3234,150 @@ bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
     return true;
 }
 
-void OverlayRecordVk(VkCommandBuffer_T* cmd)
+void OverlayUploadVk(VkCommandBuffer_T* cmd, uint32_t frameSlot)
 {
     if (!g_ready) return;
-    if (ImDrawData* dd = ImGui::GetDrawData())
-        ImGui_ImplVulkan_RenderDrawData(dd, cmd);
+    VkOverlayFrameBuf& fb = g_vkFrameBufs[frameSlot % kVkOverlayFrames];
+    fb.hasDraw = false;
+    fb.cmds.clear();
+
+    ImDrawData* dd = ImGui::GetDrawData();
+    if (!dd || dd->TotalVtxCount <= 0 || dd->TotalIdxCount <= 0) return;
+    int fbW = int(dd->DisplaySize.x * dd->FramebufferScale.x);
+    int fbH = int(dd->DisplaySize.y * dd->FramebufferScale.y);
+    if (fbW <= 0 || fbH <= 0) return;
+
+    VkDeviceSize vtxBytes = VkDeviceSize(dd->TotalVtxCount) * sizeof(VkOverlayVert);
+    VkDeviceSize idxOff = (vtxBytes + 255ull) & ~255ull;
+    VkDeviceSize maxIdxBytes = VkDeviceSize(dd->TotalIdxCount) * sizeof(uint32_t);
+    VkDeviceSize totalBytes = (idxOff + maxIdxBytes + 255ull) & ~255ull;
+    if (!EnsureVkFrameBuf(fb, totalBytes)) return;
+
+    // Pack 32-byte aligned vertices into persistently mapped coherent staging buffer.
+    VkOverlayVert* vDst = reinterpret_cast<VkOverlayVert*>(fb.stageMapped);
+    for (int n = 0; n < dd->CmdListsCount; ++n)
+    {
+        const ImDrawList* dl = dd->CmdLists[n];
+        const ImDrawVert* vSrc = dl->VtxBuffer.Data;
+        for (int i = 0; i < dl->VtxBuffer.Size; ++i)
+        {
+            vDst->x = vSrc[i].pos.x;
+            vDst->y = vSrc[i].pos.y;
+            vDst->u = vSrc[i].uv.x;
+            vDst->v = vSrc[i].uv.y;
+            vDst->col = vSrc[i].col;
+            vDst->pad[0] = vDst->pad[1] = vDst->pad[2] = 0;
+            ++vDst;
+        }
+    }
+
+    // Pack 32-bit indices with global + per-command vertex offsets pre-applied (vertexOffset = 0).
+    uint32_t* iDst = reinterpret_cast<uint32_t*>(fb.stageMapped + idxOff);
+    uint32_t writtenIdx = 0;
+    uint32_t globalVtxOff = 0;
+    ImVec2 clipOff = dd->DisplayPos;
+    ImVec2 clipScale = dd->FramebufferScale;
+    for (int n = 0; n < dd->CmdListsCount; ++n)
+    {
+        const ImDrawList* dl = dd->CmdLists[n];
+        for (int ci = 0; ci < dl->CmdBuffer.Size; ++ci)
+        {
+            const ImDrawCmd& c = dl->CmdBuffer[ci];
+            if (c.UserCallback != nullptr || c.ElemCount == 0) continue;
+            float x0 = std::max(0.0f, (c.ClipRect.x - clipOff.x) * clipScale.x);
+            float y0 = std::max(0.0f, (c.ClipRect.y - clipOff.y) * clipScale.y);
+            float x1 = std::min(float(fbW), (c.ClipRect.z - clipOff.x) * clipScale.x);
+            float y1 = std::min(float(fbH), (c.ClipRect.w - clipOff.y) * clipScale.y);
+            if (x1 <= x0 || y1 <= y0) continue;
+            VkDescriptorSet ds = reinterpret_cast<VkDescriptorSet>(c.GetTexID());
+            if (!ds) ds = g_vkFontTex.ds;
+            if (!ds) continue;
+            const uint32_t baseVtx = globalVtxOff + c.VtxOffset;
+            const ImDrawIdx* iSrc = dl->IdxBuffer.Data + c.IdxOffset;
+            for (uint32_t k = 0; k < c.ElemCount; ++k)
+                iDst[writtenIdx + k] = uint32_t(iSrc[k]) + baseVtx;
+            VkOverlayDrawCmd out{};
+            out.scissor.offset = { int32_t(x0), int32_t(y0) };
+            out.scissor.extent = { uint32_t(x1 - x0), uint32_t(y1 - y0) };
+            out.ds = ds;
+            out.firstIndex = writtenIdx;
+            out.elemCount = c.ElemCount;
+            fb.cmds.push_back(out);
+            writtenIdx += c.ElemCount;
+        }
+        globalVtxOff += uint32_t(dl->VtxBuffer.Size);
+    }
+    if (fb.cmds.empty() || writtenIdx == 0) return;
+
+    VkDeviceSize copySize = (idxOff + VkDeviceSize(writtenIdx) * sizeof(uint32_t) + 255ull) & ~255ull;
+    if (copySize > fb.capacity) copySize = fb.capacity;
+    VkBufferMemoryBarrier pre{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+    pre.srcAccessMask = 0;
+    pre.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    pre.buffer = fb.gpuBuf;
+    pre.offset = 0;
+    pre.size = copySize;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, nullptr, 1, &pre, 0, nullptr);
+
+    VkBufferCopy copy{};
+    copy.srcOffset = 0;
+    copy.dstOffset = 0;
+    copy.size = copySize;
+    vkCmdCopyBuffer(cmd, fb.stageBuf, fb.gpuBuf, 1, &copy);
+
+    VkBufferMemoryBarrier b{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.buffer = fb.gpuBuf;
+    b.offset = 0;
+    b.size = copySize;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+                         0, 0, nullptr, 1, &b, 0, nullptr);
+
+    fb.idxOffset = idxOff;
+    fb.fbW = fbW;
+    fb.fbH = fbH;
+    fb.scale[0] = 2.0f / dd->DisplaySize.x;
+    fb.scale[1] = 2.0f / dd->DisplaySize.y;
+    fb.translate[0] = -1.0f - dd->DisplayPos.x * fb.scale[0];
+    fb.translate[1] = -1.0f - dd->DisplayPos.y * fb.scale[1];
+    fb.hasDraw = true;
+}
+
+void OverlayRecordVk(VkCommandBuffer_T* cmd, uint32_t frameSlot)
+{
+    if (!g_ready || g_vkPipe == VK_NULL_HANDLE) return;
+    const VkOverlayFrameBuf& fb = g_vkFrameBufs[frameSlot % kVkOverlayFrames];
+    if (!fb.hasDraw || fb.cmds.empty()) return;
+
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vkPipe);
+    VkBuffer vb = fb.gpuBuf;
+    VkDeviceSize voff = 0;
+    vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &voff);
+    vkCmdBindIndexBuffer(cmd, fb.gpuBuf, fb.idxOffset, VK_INDEX_TYPE_UINT32);
+
+    VkViewport vp{ 0.0f, 0.0f, float(fb.fbW), float(fb.fbH), 0.0f, 1.0f };
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    float pc[4] = { fb.scale[0], fb.scale[1], fb.translate[0], fb.translate[1] };
+    vkCmdPushConstants(cmd, g_vkPipeLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), pc);
+
+    VkDescriptorSet boundDs = VK_NULL_HANDLE;
+    for (const auto& c : fb.cmds)
+    {
+        vkCmdSetScissor(cmd, 0, 1, &c.scissor);
+        if (c.ds != boundDs)
+        {
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vkPipeLayout, 0, 1, &c.ds, 0, nullptr);
+            boundDs = c.ds;
+        }
+        vkCmdDrawIndexed(cmd, c.elemCount, 1, c.firstIndex, 0, 0);
+    }
+    VkRect2D fullScissor{ { 0, 0 }, { uint32_t(fb.fbW), uint32_t(fb.fbH) } };
+    vkCmdSetScissor(cmd, 0, 1, &fullScissor);
 }
 #endif

@@ -112,7 +112,7 @@ else()
     endif()
 
     add_library(imgui STATIC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
-        ${IMGUI}/backends/imgui_impl_sdl2.cpp ${IMGUI}/backends/imgui_impl_vulkan.cpp)
+        ${IMGUI}/backends/imgui_impl_sdl2.cpp)
     target_include_directories(imgui PUBLIC ${IMGUI})
     if(SDL2_INCLUDE_DIRS)
         target_include_directories(imgui PUBLIC ${SDL2_INCLUDE_DIRS})
