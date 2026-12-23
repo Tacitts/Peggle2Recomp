@@ -3,7 +3,7 @@
 <h1 align="center">Peggle 2 Recompiled</h1>
 
 <p align="center">
-  <b>Peggle 2 (Xbox 360 XBLA) recompiled to run natively on Windows and Linux (Experimental).</b>
+  <b>Peggle 2 (Xbox 360 XBLA) recompiled to run natively on Windows, Linux, and macOS (Experimental).</b>
 </p>
 
 <p align="center">
@@ -17,7 +17,7 @@
   <a href="LICENSE">License</a>
 </p>
 
-A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windows** (DirectX 12) and **Linux (Experimental)** (Vulkan + SDL2). The game's code was statically recompiled to run natively, with no emulator.
+A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windows** (DirectX 12), **Linux** (Vulkan + SDL2), and **macOS (Experimental)** (Apple Silicon, Vulkan + MoltenVK + SDL2). The game's code was statically recompiled to run natively, with no emulator.
 
 **You need your own copy of the game.** No game files are included.
 
@@ -44,7 +44,7 @@ A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windo
 
 1. Download the archive for your platform from [Releases](https://github.com/Tacitts/Peggle2Recomp/releases/latest)
    and extract it anywhere you can write to (on Windows, not Program Files).
-2. Run `Peggle2.exe` (Windows) or `./Peggle2` (Linux): it opens on its start screen.
+2. Run `Peggle2.exe` (Windows), `./Peggle2` (Linux), or `Peggle2.app` (macOS): it opens on its start screen.
 3. **Install the base game (required):** install from your own **Peggle 2 (Xbox 360 XBLA)** package
    (`Title ID 58411436`, full game or trial) using the **Install from package...** button, or drag
    the package onto the start screen.
@@ -60,9 +60,10 @@ A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windo
 
 **Requirements:**
 - **Windows:** Windows 10 or 11 (64-bit) and a DirectX 12 graphics card.
-- **Linux (Experimental):** 64-bit x86_64 Linux with a Vulkan 1.1+ GPU driver and SDL2 (`sudo apt install libsdl2-2.0-0 libvulkan1` on Ubuntu/Debian; FFmpeg is statically linked so no system FFmpeg package is required). The Linux Vulkan build is **experimental** — please report any Linux-specific rendering or desktop issues with your `peggle2_runtime.log`.
+- **Linux:** 64-bit x86_64 Linux with a Vulkan 1.1+ GPU driver and SDL2 (`sudo apt install libsdl2-2.0-0 libvulkan1` on Ubuntu/Debian; FFmpeg is statically linked so no system FFmpeg package is required).
+- **macOS (Experimental):** Apple Silicon (`arm64`) Mac running macOS 12+ (`Peggle2.app` is self-contained with MoltenVK, SDL2/SDL3, FFmpeg, and DXC bundled — no Homebrew required). Because the app is ad-hoc signed rather than Apple-notarized, run `xattr -cr Peggle2.app` in Terminal on first launch if macOS Gatekeeper warns that it is damaged or from an unidentified developer. The macOS port is **experimental** — please report any macOS-specific issues with your `peggle2_runtime.log`.
 
-**While playing:** F1 opens settings, F11 or Alt+Enter toggles fullscreen, F2 shows the frame counter, F3 shows the performance overlay, and F12 takes a screenshot (all F-key shortcuts can be rebound or disabled under **Controls > Shortcuts**).
+**While playing:** F1 (or `Cmd+,` on macOS) opens settings, F11 / Alt+Enter (`Ctrl+Cmd+F` on macOS) toggles fullscreen, F2 shows the frame counter, F3 shows the performance overlay, and F12 takes a screenshot (all F-key shortcuts can be rebound or disabled under **Controls > Shortcuts**).
 
 ## Reporting problems
 
@@ -96,6 +97,7 @@ Built on the work of:
 - **[zlib](https://zlib.net):** faster loading and archive compression
 - **[DirectX Shader Compiler](https://github.com/microsoft/DirectXShaderCompiler)** by
   Microsoft: compiles the game's shaders at runtime (included in releases)
+- **[MoltenVK](https://github.com/KhronosGroup/MoltenVK)** (Apache 2.0): runs the Vulkan renderer natively on Apple Metal (bundled in macOS releases)
 - **[Dear ImGui](https://github.com/ocornut/imgui)** by Omar Cornut (MIT): in-game settings overlay, start screen and HUD
 - **[Roboto](https://github.com/googlefonts/roboto-2)** by Google (Apache 2.0): UI font
 
