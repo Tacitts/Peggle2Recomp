@@ -648,7 +648,14 @@ namespace
                 fs::rename(newApp, selfBundle, ec);
                 if (ec)
                 {
+                    // Fallback when selfBundle is on a different volume (EXDEV, e.g. external drive).
+                    std::string cpCmd = "ditto " + ShellQuote(newApp.string()) + " " + ShellQuote(selfBundle.string()) + " >/dev/null 2>&1";
+                    if (std::system(cpCmd.c_str()) == 0) ec.clear();
+                }
+                if (ec)
+                {
                     std::error_code rc;
+                    fs::remove_all(selfBundle, rc);
                     fs::rename(oldBundle, selfBundle, rc);
                     fs::remove_all(stage, ec);
                     fs::remove(archive, ec);
