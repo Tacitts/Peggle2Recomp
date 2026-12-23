@@ -1942,7 +1942,7 @@ static void LoadArt()
 #ifndef _WIN32
     if (g_artVkIndex < g_vkTextures.size())
     {
-        WaitGpuIdle();
+        if (g_vkDev != VK_NULL_HANDLE) vkDeviceWaitIdle(g_vkDev);
         DestroyVkTex(g_vkTextures[g_artVkIndex]);
         g_artVkIndex = SIZE_MAX;
         g_artSrv = {};
@@ -3192,7 +3192,7 @@ bool OverlayWantsFrame(const HudInfo& hud)
     {
         if (g_artVkIndex < g_vkTextures.size())
         {
-            WaitGpuIdle();
+            if (g_vkDev != VK_NULL_HANDLE) vkDeviceWaitIdle(g_vkDev);
             DestroyVkTex(g_vkTextures[g_artVkIndex]);
             g_artVkIndex = SIZE_MAX;
             g_artSrv = {};
