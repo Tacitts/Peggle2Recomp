@@ -655,8 +655,11 @@ IMPORT(NtDuplicateObject)
 // ---- Spinlocks ----------------------------------------------------------------------------------
 // KSPIN_LOCK is a u32 in guest memory: 0 = free, otherwise the owner. Real atomics on the
 // guest word, so title code that also touches it with lwarx/stwcx stays coherent.
+// Unaligned addresses (if ever passed) fall back to a host mutex so ARM64 never traps with SIGBUS.
+static std::mutex g_unalignedSpinLock;
 static void SpinAcquire(uint32_t lock)
 {
+    if ((lock & 3u) != 0) { g_unalignedSpinLock.lock(); Store32(lock, t_kthread ? t_kthread : 1); return; }
     auto* p = reinterpret_cast<uint32_t*>(GuestPtr(lock));
     uint32_t owner = __builtin_bswap32(t_kthread ? t_kthread : 1);
     for (int spins = 0;; spins++)
@@ -671,6 +674,7 @@ static void SpinAcquire(uint32_t lock)
 }
 static void SpinRelease(uint32_t lock)
 {
+    if ((lock & 3u) != 0) { Store32(lock, 0); g_unalignedSpinLock.unlock(); return; }
     __atomic_exchange_n(reinterpret_cast<uint32_t*>(GuestPtr(lock)), 0u, __ATOMIC_RELEASE);
 }
 

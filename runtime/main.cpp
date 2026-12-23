@@ -34,6 +34,9 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <malloc.h>
+#include <ucontext.h>
+#elif defined(__APPLE__)
+#include <sys/ucontext.h>
 #endif
 #endif
 
@@ -390,12 +393,32 @@ static const char* SignalName(int sig)
     }
 }
 
-static void PosixCrashHandler(int sig, siginfo_t* info, void* /*uctx*/)
+static void PosixCrashHandler(int sig, siginfo_t* info, void* uctx)
 {
     static std::atomic<bool> inCrash{ false };
     if (inCrash.exchange(true)) { _exit(128 + sig); }
 
     Log("==== CRASH: %s (%d)", SignalName(sig), sig);
+    if (uctx)
+    {
+        uintptr_t pc = 0;
+        auto* uc = static_cast<const ucontext_t*>(uctx);
+#if defined(__APPLE__) && defined(__aarch64__)
+        pc = uintptr_t(uc->uc_mcontext->__ss.__pc);
+#elif defined(__APPLE__) && defined(__x86_64__)
+        pc = uintptr_t(uc->uc_mcontext->__ss.__rip);
+#elif defined(__linux__) && defined(__x86_64__)
+        pc = uintptr_t(uc->uc_mcontext.gregs[REG_RIP]);
+#elif defined(__linux__) && defined(__aarch64__)
+        pc = uintptr_t(uc->uc_mcontext.pc);
+#endif
+        if (pc)
+        {
+            uint32_t g = GuestFuncForHost(pc);
+            if (g) Log("     at host 0x%llX  in guest function 0x%08X", (unsigned long long)pc, g);
+            else   Log("     at host 0x%llX", (unsigned long long)pc);
+        }
+    }
     if (info && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGFPE))
     {
         uintptr_t addr = reinterpret_cast<uintptr_t>(info->si_addr);
