@@ -84,6 +84,13 @@ jobs:
             -d "${APP}/Contents/Frameworks" \
             -p "@executable_path/../Frameworks/"
           cp -L "${BREW_PREFIX}/lib/libMoltenVK.dylib" "${APP}/Contents/Frameworks/libMoltenVK.dylib"
+          chmod +w "${APP}/Contents/Frameworks/libMoltenVK.dylib"
+          install_name_tool -id "@executable_path/../Frameworks/libMoltenVK.dylib" "${APP}/Contents/Frameworks/libMoltenVK.dylib"
+          if [ -f "${BREW_PREFIX}/lib/libSDL3.0.dylib" ]; then
+            cp -L "${BREW_PREFIX}/lib/libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+            chmod +w "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+            install_name_tool -id "@executable_path/../Frameworks/libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+          fi
           cat > "${APP}/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
           {
             "file_format_version": "1.0.0",
@@ -99,6 +106,10 @@ jobs:
           DIR="$(cd "$(dirname "$0")" && pwd)"
           export VK_ICD_FILENAMES="${DIR}/../Resources/vulkan/icd.d/MoltenVK_icd.json"
           export VK_DRIVER_FILES="${DIR}/../Resources/vulkan/icd.d/MoltenVK_icd.json"
+          if [ -f "${DIR}/../Frameworks/libSDL3.0.dylib" ]; then
+            export SDL3_DYNAMIC_API="${DIR}/../Frameworks/libSDL3.0.dylib"
+          fi
+          export DYLD_FALLBACK_LIBRARY_PATH="${DIR}/../Frameworks:${DYLD_FALLBACK_LIBRARY_PATH:-}"
           exec "${DIR}/Peggle2-bin" "$@"
           EOF
           chmod +x "${APP}/Contents/MacOS/Peggle2"
