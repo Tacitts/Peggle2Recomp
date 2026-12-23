@@ -2517,8 +2517,10 @@ bool OverlayInitVk(SDL_Window* window, VkInstance_T* instance, VkPhysicalDevice_
     init.Queue = queue;
     init.DescriptorPool = g_vkPool;
     init.RenderPass = renderPass;
-    init.MinImageCount = minImageCount;
-    init.ImageCount = imageCount;
+    init.MinImageCount = std::max<uint32_t>(2u, minImageCount);
+    // Keep strictly more ImGui ring buffers than kMaxFrames (2) so skipping overlay frames
+    // can never put ImGui's vertex/index buffer ring out of phase with in-flight GPU fences.
+    init.ImageCount = std::max<uint32_t>(4u, imageCount);
     init.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     if (!ImGui_ImplVulkan_Init(&init)) return false;
 

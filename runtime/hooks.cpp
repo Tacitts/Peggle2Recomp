@@ -81,7 +81,28 @@ PPC_FUNC(sub_82453B78)
             else if (c == 'x' || c == 'X') { snprintf(buf, sizeof(buf), "%x", a); out += buf; }
             else { snprintf(buf, sizeof(buf), "%d", int32_t(a)); out += buf; }
         }
-        Log("[game] %s", out.c_str());
+        // Suppress flooding from hot per-frame format strings (e.g. thousands of "Object_Pan_Warp").
+        static std::mutex gameLogLock;
+        static std::string lastGameLog;
+        static uint32_t repeatCount = 0;
+        bool emit = false;
+        uint32_t flushedRepeats = 0;
+        std::string prevMsg;
+        {
+            std::lock_guard<std::mutex> lk(gameLogLock);
+            if (out == lastGameLog)
+            {
+                ++repeatCount;
+            }
+            else
+            {
+                if (repeatCount > 0) { flushedRepeats = repeatCount; prevMsg = lastGameLog; repeatCount = 0; }
+                lastGameLog = out;
+                emit = true;
+            }
+        }
+        if (flushedRepeats > 0) Log("[game] (previous line repeated %u more times)", flushedRepeats);
+        if (emit) Log("[game] %s", out.c_str());
     }
     __imp__sub_82453B78(ctx, base);
 }

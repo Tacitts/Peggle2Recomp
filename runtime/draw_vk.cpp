@@ -22,15 +22,15 @@
 namespace
 {
     constexpr uint32_t kSlotsPerDraw = 32;
-    constexpr uint64_t kUboPerFrame = 8ull << 20;        // dedicated dynamic UBO ring per frame slot
-    constexpr uint64_t kUploadPerFrame = 32ull << 20;    // vertex/index/texture staging ring per frame slot
+    constexpr uint64_t kUboPerFrame = 4ull << 20;        // dedicated dynamic UBO ring per frame slot
+    constexpr uint64_t kUploadPerFrame = 12ull << 20;    // vertex/index/texture staging ring (fits 4 MiB HD slice + frame draws without overflow)
     constexpr uint32_t kRawCbSize = 4096 + 32 + 512;     // float4[256], uint4[2], int4[32]
     constexpr uint32_t kSharedCbSize = 512;
     constexpr float kGameWidth = 1280.0f, kGameHeight = 720.0f;
     constexpr VkFormat kRtFormat = VK_FORMAT_R8G8B8A8_UNORM;
     constexpr uint32_t kRtGameHeight = 1024;
-    constexpr uint32_t kMaxTexSetsPerFrame = 4096;
-    constexpr uint32_t kHdUploadSliceRows = 512;         // 512 block-rows = 2048 px rows (~8 MiB max slice)
+    constexpr uint32_t kMaxTexSetsPerFrame = 1024;
+    constexpr uint32_t kHdUploadSliceRows = 256;         // 256 block-rows = 1024 px rows (~4 MiB max slice/frame)
 
     VkPhysicalDevice g_phys = VK_NULL_HANDLE;
     VkDevice g_dev = VK_NULL_HANDLE;
@@ -1948,7 +1948,7 @@ uint32_t DrawRecordOffscreenVk(VkCommandBuffer_T* cmd, const float area[4], cons
     {
         for (auto it = g_textures.begin(); it != g_textures.end();)
         {
-            const uint64_t maxIdle = it->second.isHd ? 7200ull : 600ull;
+            const uint64_t maxIdle = it->second.isHd ? 1800ull : 600ull;
             if (g_frameCounter - it->second.lastFrame > maxIdle)
             {
                 if (it->second.hdToken) g_hdPending.erase(it->second.hdToken);
