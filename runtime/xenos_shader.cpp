@@ -161,12 +161,13 @@ namespace
                    "    float4 g_ViewportScaleOffset : packoffset(c18); \\\n"
                    "    float4 g_ScreenToNdc : packoffset(c19);");
 #ifndef _WIN32
-        // Vulkan / MoltenVK path: use standard UBOs + fixed-size 32-slot descriptor arrays
-        // (core Vulkan 1.0/1.1 — no VK_KHR_buffer_device_address or unbounded descriptor indexing).
+        // Vulkan / MoltenVK path: use standard UBOs + fixed-size 16-slot descriptor arrays
+        // (fits Metal / MoltenVK's guaranteed 16-sampler per-stage limit without Argument Buffers,
+        // and core Vulkan 1.0/1.1 without VK_KHR_buffer_device_address or unbounded indexing).
         ReplaceAll(inc, "#ifdef __spirv__", "#if 0");
         ReplaceAll(inc,
                    "Texture2D<float4> g_Texture2DDescriptorHeap[] : register(t0, space0);",
-                   "[[vk::binding(0, 1)]] Texture2D<float4> g_Texture2DDescriptorHeap[32];");
+                   "[[vk::binding(0, 1)]] Texture2D<float4> g_Texture2DDescriptorHeap[16];");
         ReplaceAll(inc,
                    "Texture3D<float4> g_Texture3DDescriptorHeap[] : register(t0, space1);",
                    "[[vk::binding(2, 1)]] Texture3D<float4> g_Texture3DDescriptorHeap[1];");
@@ -175,7 +176,7 @@ namespace
                    "[[vk::binding(3, 1)]] TextureCube<float4> g_TextureCubeDescriptorHeap[1];");
         ReplaceAll(inc,
                    "SamplerState g_SamplerDescriptorHeap[] : register(s0, space3);",
-                   "[[vk::binding(1, 1)]] SamplerState g_SamplerDescriptorHeap[32];");
+                   "[[vk::binding(1, 1)]] SamplerState g_SamplerDescriptorHeap[16];");
 #endif
         return inc;
     }

@@ -21,7 +21,9 @@
 
 namespace
 {
-    constexpr uint32_t kSlotsPerDraw = 32;
+    // 16 slots match Xbox 360 D3D9 pixel sampler slots (s0..s15) AND stay within Metal /
+    // MoltenVK's guaranteed 16-sampler per-stage hardware limit even without Argument Buffers.
+    constexpr uint32_t kSlotsPerDraw = 16;
     constexpr uint64_t kUboPerFrame = 4ull << 20;        // dedicated dynamic UBO ring per frame slot
     constexpr uint64_t kUploadPerFrame = 12ull << 20;    // vertex/index/texture staging ring (fits 4 MiB HD slice + frame draws without overflow)
     constexpr uint32_t kRawCbSize = 4096 + 32 + 512;     // float4[256], uint4[2], int4[32]
@@ -1403,6 +1405,7 @@ namespace
         for (uint32_t m = used; m; m &= m - 1)
         {
             uint32_t s = uint32_t(std::countr_zero(m));
+            if (s >= kSlotsPerDraw) continue;
             const uint32_t* f = d.fetch + s * 6;
             texViews[s] = TextureFor(cmd, fr, f, d.textures[s]);
             texSamplers[s] = GetSampler(PackSampler(f, anisoSetting));
@@ -1519,8 +1522,8 @@ namespace
             "V main(uint id : SV_VertexID) { V o; float2 p = float2((id << 1) & 2, id & 2);\n"
             "  o.pos = float4(p * float2(2, 2) + float2(-1, -1), 0, 1); o.uv = p * g_Uv.xy; return o; }\n";
         static const char* kPs =
-            "[[vk::binding(0, 1)]] Texture2D<float4> g_Tex[32];\n"
-            "[[vk::binding(1, 1)]] SamplerState g_Smp[32];\n"
+            "[[vk::binding(0, 1)]] Texture2D<float4> g_Tex[16];\n"
+            "[[vk::binding(1, 1)]] SamplerState g_Smp[16];\n"
             "[[vk::binding(0, 0)]] cbuffer Blit { float4 g_Uv; float4 g_Texel; };\n"
             "float3 At(float2 uv) { return g_Tex[0].SampleLevel(g_Smp[0], uv, 0).rgb; }\n"
             "float Luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
@@ -1747,8 +1750,9 @@ bool DrawInitVk(VkPhysicalDevice_T* physDevice, VkDevice_T* device, uint32_t que
     g_defaultPointSampler = GetSampler(kDefaultPointSampler);
     g_defaultLinearSampler = GetSampler(kDefaultLinearSampler);
     if (!CreateBlitPipeline()) return false;
-    Log("[draw-vk] Vulkan draw translation ready (BC=%s, aniso=%.0fx, uboAlign=%llu)",
-        g_hasBC ? "yes" : "no", g_maxAniso, (unsigned long long)g_minUboAlign);
+    Log("[draw-vk] Vulkan draw translation ready (BC=%s, aniso=%.0fx, uboAlign=%llu, maxSamplers=%u, maxTex=%u)",
+        g_hasBC ? "yes" : "no", g_maxAniso, (unsigned long long)g_minUboAlign,
+        props.limits.maxPerStageDescriptorSamplers, props.limits.maxPerStageDescriptorSampledImages);
     return true;
 }
 

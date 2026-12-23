@@ -388,6 +388,7 @@ namespace
     uint32_t g_frameSlot = 0;
     uint32_t g_swapMinImages = 2;
     bool g_sdlInited = false;
+    std::atomic<bool> g_bootShiftHeld{ false };
 
     bool g_fullscreen = false;
     bool g_vsync = true;
@@ -773,6 +774,10 @@ namespace
             exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
             instFlags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
         }
+#endif
+#ifdef VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME
+        if (hasInstExt(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+            exts.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
 #endif
 
         VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -1272,12 +1277,14 @@ bool InitHostSdl()
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) == 0)
     {
         g_sdlInited = true;
+        g_bootShiftHeld.store((SDL_GetModState() & KMOD_SHIFT) != 0, std::memory_order_release);
         return true;
     }
     // Retry without audio if PipeWire/PulseAudio/ALSA is unavailable so the game still boots.
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) == 0)
     {
         g_sdlInited = true;
+        g_bootShiftHeld.store((SDL_GetModState() & KMOD_SHIFT) != 0, std::memory_order_release);
         return true;
     }
     fprintf(stderr, "[render-vk] SDL_Init failed: %s\n", SDL_GetError());
@@ -1286,8 +1293,7 @@ bool InitHostSdl()
 
 bool HostShiftHeld()
 {
-    if (!g_sdlInited) return false;
-    return (SDL_GetModState() & KMOD_SHIFT) != 0;
+    return g_bootShiftHeld.load(std::memory_order_acquire);
 }
 
 int RunRendererMainLoop()
@@ -1433,6 +1439,15 @@ int RunRendererMainLoop()
             {
                 bool repeat = ev.key.repeat != 0;
                 Settings& s = GetSettings();
+#if defined(__APPLE__)
+                // Standard macOS shortcuts: Cmd+, opens Settings (handy when MacBook F1 controls
+                // brightness without Fn), and Ctrl+Cmd+F toggles fullscreen.
+                if (!repeat && (ev.key.keysym.mod & KMOD_GUI))
+                {
+                    if (ev.key.keysym.sym == SDLK_COMMA) { OverlayToggle(); continue; }
+                    if (ev.key.keysym.sym == SDLK_f && (ev.key.keysym.mod & KMOD_CTRL)) { ToggleFullscreen(); continue; }
+                }
+#endif
                 if (!repeat && vk == VK_RETURN && (ev.key.keysym.mod & KMOD_ALT)) { ToggleFullscreen(); continue; }
                 if (!repeat && s.shortcuts[kShortcutSettings] && vk == s.shortcuts[kShortcutSettings]) { OverlayToggle(); continue; }
                 if (!repeat && s.shortcuts[kShortcutFpsCounter] && vk == s.shortcuts[kShortcutFpsCounter]) { bool v = !g_showFps.load(); g_showFps = v; s.fpsCounter = v; continue; }

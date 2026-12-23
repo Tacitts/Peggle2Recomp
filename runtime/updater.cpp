@@ -642,6 +642,12 @@ namespace
                 }
                 fs::remove_all(stage, ec);
                 fs::remove(archive, ec);
+                // Clear any quarantine attribute on the freshly downloaded bundle so macOS
+                // Gatekeeper / AppTranslocation doesn't block relaunch.
+                {
+                    std::string xcmd = "xattr -dr com.apple.quarantine " + ShellQuote(selfBundle.string()) + " >/dev/null 2>&1";
+                    (void)std::system(xcmd.c_str());
+                }
                 GetSettings().lastUpdateCheck = rel.tag;
                 SavePortSettings();
                 Log("[update] installed %s (.app bundle): restarting", rel.tag.c_str());
