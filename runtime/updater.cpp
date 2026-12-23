@@ -248,15 +248,30 @@ namespace
     {
         namespace fs = std::filesystem;
         std::error_code ec;
-        for (auto& e : fs::directory_iterator(PortDir(), ec))
-        {
-            std::string name = e.path().filename().string();
-            if (EndsWithCI(name, ".old") || EndsWithCI(name, ".old.exe"))
+        auto cleanDir = [&](const fs::path& d) {
+            for (auto& e : fs::directory_iterator(d, ec))
             {
-                if (e.is_directory(ec)) fs::remove_all(e.path(), ec);
-                else fs::remove(e.path(), ec);
+                std::string name = e.path().filename().string();
+                if (EndsWithCI(name, ".old") || EndsWithCI(name, ".old.exe"))
+                {
+                    if (e.is_directory(ec)) fs::remove_all(e.path(), ec);
+                    else fs::remove(e.path(), ec);
+                }
+            }
+        };
+        fs::path port = PortDir();
+        cleanDir(port);
+#if defined(__APPLE__)
+        fs::path self = peggle2::plat::ExecutablePath();
+        for (auto p = self; p.has_parent_path() && p != p.parent_path(); p = p.parent_path())
+        {
+            if (p.extension() == ".app")
+            {
+                if (p.parent_path() != port) cleanDir(p.parent_path());
+                break;
             }
         }
+#endif
     }
 
 #ifdef _WIN32
