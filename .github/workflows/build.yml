@@ -80,10 +80,10 @@ jobs:
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources/vulkan/icd.d"
           cp build/macos/Peggle2 "${APP}/Contents/MacOS/Peggle2-bin"
           cp build/macos/libdxcompiler.dylib "${APP}/Contents/MacOS/"
-          cp "${BREW_PREFIX}/lib/libMoltenVK.dylib" "${APP}/Contents/Frameworks/"
           dylibbundler -od -b -x "${APP}/Contents/MacOS/Peggle2-bin" \
             -d "${APP}/Contents/Frameworks" \
             -p "@executable_path/../Frameworks/"
+          cp -L "${BREW_PREFIX}/lib/libMoltenVK.dylib" "${APP}/Contents/Frameworks/libMoltenVK.dylib"
           cat > "${APP}/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
           {
             "file_format_version": "1.0.0",
