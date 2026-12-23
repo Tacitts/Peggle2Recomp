@@ -1350,7 +1350,7 @@ bool SaveShaderContainer(uint32_t addr, const char* source)
     for (uint32_t i = 0; i < size; i++) { h ^= bytes[i]; h *= 1099511628211ull; }
     std::lock_guard<std::mutex> g(lock);
     if (!saved.insert(h).second) return true;
-    auto dir = peggle2::plat::ExecutableDir() / "shaders";
+    auto dir = peggle2::plat::DataDir() / "shaders";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     char name[32];
