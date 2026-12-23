@@ -63,7 +63,12 @@ struct RamCacheEntry
     uint64_t stamp = 0;
 };
 
+#if defined(__APPLE__)
+// Apple Silicon Unified Memory shares CPU RAM and GPU VRAM; keep the CPU LRU modest.
+constexpr size_t kMaxRamCacheBytes = 32u << 20;  // 32 MiB decoded BC3 LRU cache
+#else
 constexpr size_t kMaxRamCacheBytes = 64u << 20;  // 64 MiB decoded BC3 LRU cache
+#endif
 std::mutex g_asyncLock;
 std::condition_variable g_asyncCv;
 std::deque<AsyncJob> g_pending;

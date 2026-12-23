@@ -27,6 +27,9 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <malloc/malloc.h>
+#elif defined(__linux__)
+#include <malloc.h>
 #endif
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
@@ -229,6 +232,15 @@ namespace peggle2::plat
         }
 #endif
         return ExecutableDir();
+    }
+
+    inline void TrimHeap()
+    {
+#if defined(__APPLE__)
+        malloc_zone_pressure_relief(nullptr, 0);
+#elif defined(__linux__)
+        malloc_trim(0);
+#endif
     }
 
     inline size_t HostPageSize()

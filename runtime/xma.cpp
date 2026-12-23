@@ -29,6 +29,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/log.h>
 }
 #endif
 
@@ -183,6 +184,8 @@ namespace
 
     bool OpenDecoder(HostContext& h, uint32_t rate, uint32_t channels)
     {
+        static bool logMuted = [] { av_log_set_level(AV_LOG_ERROR); return true; }();
+        (void)logMuted;
         avcodec_free_context(&h.codec);
         static bool logged = false;
         const AVCodec* dec = avcodec_find_decoder(AV_CODEC_ID_XMA2);

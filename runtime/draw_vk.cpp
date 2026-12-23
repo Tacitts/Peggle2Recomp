@@ -1948,11 +1948,11 @@ uint32_t DrawRecordOffscreenVk(VkCommandBuffer_T* cmd, const float area[4], cons
             it = g_textures.erase(it);
         }
     }
-    if ((g_frameCounter % 600) == 0)
+    if ((g_frameCounter % 300) == 0)
     {
         for (auto it = g_textures.begin(); it != g_textures.end();)
         {
-            const uint64_t maxIdle = it->second.isHd ? 1800ull : 600ull;
+            const uint64_t maxIdle = it->second.isHd ? 900ull : 480ull;
             if (g_frameCounter - it->second.lastFrame > maxIdle)
             {
                 if (it->second.hdToken) g_hdPending.erase(it->second.hdToken);
