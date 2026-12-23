@@ -357,6 +357,7 @@ bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& erro
         return false;
     }
     InvalidateMagicalMastersCache();
+    peggle2::plat::TrimHeap();
     Log("[install] installed %.1f MB into %s", g_done.load() / 1048576.0, out.string().c_str());
     return true;
 }
@@ -557,6 +558,7 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
 
     if (extractedTemp) fs::remove(tempRsb, ec);
     g_ps4Installing.store(false, std::memory_order_release);
+    peggle2::plat::TrimHeap();
     const uint64_t tDone = peggle2::plat::TickMs();
 
     char msg[384];

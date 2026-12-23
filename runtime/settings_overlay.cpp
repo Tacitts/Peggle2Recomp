@@ -282,6 +282,10 @@ namespace
     std::atomic<int> g_bootResult{ 0 };    // 1 = Play, 2 = Quit
     OverlayTex g_artSrv{};
     float g_artW = 0, g_artH = 0;
+#ifndef _WIN32
+    size_t g_artVkIndex = SIZE_MAX;
+    std::atomic<bool> g_releaseArtPending{ false };
+#endif
     constexpr uint32_t kHeapSlots = 128;       // 0 font, 1 title art, 2.. achievement icons
     std::vector<OverlayTex> g_icons;           // per achievement (ptr 0: none)
     std::unordered_map<uint32_t, OverlayTex> g_iconCache;   // imageId -> cached texture handle
@@ -1935,6 +1939,16 @@ static void LoadArt()
     std::vector<uint8_t> px;
     uint32_t w, h;
     if (!DecodePng(&path, nullptr, px, w, h)) return;
+#ifndef _WIN32
+    if (g_artVkIndex < g_vkTextures.size())
+    {
+        WaitGpuIdle();
+        DestroyVkTex(g_vkTextures[g_artVkIndex]);
+        g_artVkIndex = SIZE_MAX;
+        g_artSrv = {};
+        g_art = false;
+    }
+#endif
     OverlayTex srv = MakeTexture(px, w, h, 1);
     if (!srv.ptr) return;
     g_artSrv = srv;
@@ -1942,6 +1956,7 @@ static void LoadArt()
     g_art = g_textures.back();
 #else
     g_art = true;
+    g_artVkIndex = g_vkTextures.size() - 1;
 #endif
     g_artW = float(w);
     g_artH = float(h);
@@ -2973,7 +2988,15 @@ bool OverlayTakeClosed() { return g_closed.exchange(false); }
 bool OverlayBootMenu() { return g_boot.load(); }
 bool OverlayStartingGame() { return g_starting.load(); }
 void OverlaySetStartingGame() { g_starting.store(true); RendererWake(); }
-void OverlayClearStartingGame() { g_starting.store(false); }
+void OverlayClearStartingGame()
+{
+    if (g_starting.exchange(false))
+    {
+#ifndef _WIN32
+        if (g_art && !g_boot.load()) g_releaseArtPending.store(true, std::memory_order_release);
+#endif
+    }
+}
 
 bool RunBootSettings(const std::filesystem::path& gameDir)
 {
@@ -3164,6 +3187,21 @@ bool OverlaySdlEvent(const SDL_Event* ev, int vk)
 bool OverlayWantsFrame(const HudInfo& hud)
 {
     if (!g_ready) return false;
+#ifndef _WIN32
+    if (g_releaseArtPending.exchange(false, std::memory_order_acq_rel) && !g_boot.load() && !g_starting.load())
+    {
+        if (g_artVkIndex < g_vkTextures.size())
+        {
+            WaitGpuIdle();
+            DestroyVkTex(g_vkTextures[g_artVkIndex]);
+            g_artVkIndex = SIZE_MAX;
+            g_artSrv = {};
+            g_art = false;
+            g_artW = g_artH = 0;
+            peggle2::plat::TrimHeap();
+        }
+    }
+#endif
     PollBackground();
     std::string title, detail;
     return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || AreaNavActive() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);

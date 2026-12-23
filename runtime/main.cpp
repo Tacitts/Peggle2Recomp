@@ -1121,6 +1121,7 @@ static int RunMain(int argc, char** argv)
     xex.clear();
     xex.shrink_to_fit();
     image = {};
+    peggle2::plat::TrimHeap();
 
     // Watchdog samples running threads with dbghelp (loading the 96 MB PDB); opt-in only.
     if (const char* w = getenv("PEGGLE2_WATCHDOG"); w && *w && *w != '0')
