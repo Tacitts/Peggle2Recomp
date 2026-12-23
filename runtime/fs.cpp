@@ -200,31 +200,9 @@ struct FileObject : KernelObject
 #else
     void MapArchive()
     {
-        static std::mutex lock;
-        static std::weak_ptr<const uint8_t> lastView;
-        static dev_t lastDev = 0;
-        static ino_t lastIno = 0;
-        static uint64_t lastSize = 0;
-        struct stat st{};
-        if (host < 0 || fstat(host, &st) != 0 || st.st_size <= 0) return;
-        viewSize = uint64_t(st.st_size);
-        std::lock_guard<std::mutex> guard(lock);
-        if (auto existing = lastView.lock(); existing &&
-            st.st_dev == lastDev && st.st_ino == lastIno && viewSize == lastSize)
-        {
-            view = std::move(existing);
-            return;
-        }
-        void* data = mmap(nullptr, size_t(viewSize), PROT_READ, MAP_PRIVATE, host, 0);
-        if (data == MAP_FAILED) return;
-        const size_t sz = size_t(viewSize);
-        view.reset(static_cast<const uint8_t*>(data), [sz](const uint8_t* p) {
-            munmap(const_cast<uint8_t*>(p), sz);
-        });
-        lastDev = st.st_dev;
-        lastIno = st.st_ino;
-        lastSize = viewSize;
-        lastView = view;
+        // On Linux/macOS, mmap'ing a 1.9 GB main.rsb faults every touched page into the
+        // process's RSS (inflating reported RAM usage by hundreds of MB to 1+ GB). pread()
+        // reads straight from the OS kernel page cache at full speed with zero RSS bloat.
     }
 
     bool ReadAt(uint64_t offset, void* dst, uint32_t length, uint32_t& got, bool& eof) const

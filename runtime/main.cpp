@@ -32,6 +32,9 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <malloc.h>
+#endif
 #endif
 
 PPC_EXTERN_FUNC(_xstart);
@@ -1115,6 +1118,12 @@ extern void StopRendererMainLoop(int exitCode);
 
 int main(int argc, char** argv)
 {
+#if defined(__linux__)
+    // Cap glibc per-thread malloc arenas and mmap threshold so freed decode/staging buffers
+    // return directly to the OS instead of staying pinned in thread-local heap arenas.
+    mallopt(M_ARENA_MAX, 4);
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
     // CLI-only setup commands run synchronously without opening a window.
     for (int i = 1; i < argc; i++)
     {

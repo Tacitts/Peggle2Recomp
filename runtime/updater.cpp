@@ -85,12 +85,16 @@ namespace
         }
 
 #ifdef _WIN32
-        // First .zip asset whose name mentions windows (or any .zip).
+        // First .zip asset whose name mentions windows (or any non-macOS/non-Linux .zip).
         for (const auto& url : urls)
         {
             if (EndsWithCI(url, ".zip"))
             {
-                if (outUrl.empty() || LowerAscii(url).find("windows") != std::string::npos)
+                std::string lo = LowerAscii(url);
+                if (lo.find("macos") != std::string::npos || lo.find("darwin") != std::string::npos ||
+                    lo.find("osx") != std::string::npos || lo.find("linux") != std::string::npos)
+                    continue;
+                if (outUrl.empty() || lo.find("windows") != std::string::npos)
                     outUrl = url;
             }
         }
@@ -426,17 +430,39 @@ namespace
 
     bool LatestRelease(Release& rel, std::string& error)
     {
-        if (std::system("command -v curl >/dev/null 2>&1") != 0)
+        std::string cmd;
+        bool hasCurl = std::system("command -v curl >/dev/null 2>&1") == 0;
+        bool hasWget = !hasCurl && (std::system("command -v wget >/dev/null 2>&1") == 0);
+        bool hasPy3  = !hasCurl && !hasWget && (std::system("command -v python3 >/dev/null 2>&1") == 0);
+        if (hasCurl)
         {
-            error = "curl is required to check for updates.";
+            cmd = "curl -sSL --connect-timeout 8 -m 20 "
+                  "-A 'Peggle2Recomp-updater' "
+                  "-H 'Accept: application/vnd.github+json' "
+                  "-w '\\n%{http_code}' " + ShellQuote(kLatestUrl) + " 2>/dev/null";
+        }
+        else if (hasWget)
+        {
+            cmd = "wget -q -T 20 --tries=1 -U 'Peggle2Recomp-updater' "
+                  "--header='Accept: application/vnd.github+json' -O - " + ShellQuote(kLatestUrl) + " 2>/dev/null && printf '\\n200'";
+        }
+        else if (hasPy3)
+        {
+            cmd = "python3 -c \"import urllib.request,urllib.error; "
+                  "req=urllib.request.Request('" + std::string(kLatestUrl) + "',"
+                  "headers={'User-Agent':'Peggle2Recomp-updater','Accept':'application/vnd.github+json'});\n"
+                  "try:\n"
+                  " r=urllib.request.urlopen(req,timeout=20); print(r.read().decode('utf-8','replace')+'\\n'+str(r.status))\n"
+                  "except urllib.error.HTTPError as e:\n"
+                  " print('\\n'+str(e.code))\" 2>/dev/null";
+        }
+        else
+        {
+            error = "curl, wget, or python3 is required to check for updates.";
             return false;
         }
-        std::string cmd = "curl -sSL --connect-timeout 8 -m 20 "
-                          "-A 'Peggle2Recomp-updater' "
-                          "-H 'Accept: application/vnd.github+json' "
-                          "-w '\\n%{http_code}' " + ShellQuote(kLatestUrl) + " 2>/dev/null";
         FILE* p = popen(cmd.c_str(), "r");
-        if (!p) { error = "Could not start curl."; return false; }
+        if (!p) { error = "Could not start update check."; return false; }
         std::string out;
         char buf[4096];
         while (size_t n = fread(buf, 1, sizeof(buf), p)) out.append(buf, n);
@@ -446,6 +472,7 @@ namespace
             error = "Could not reach GitHub.";
             return false;
         }
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
         size_t nl = out.rfind('\n');
         int status = 0;
         std::string body = out;
@@ -470,9 +497,30 @@ namespace
     bool Download(const std::string& url, const std::filesystem::path& to, std::string& error)
     {
         if (url.compare(0, 8, "https://") != 0) { error = "Unexpected download address."; return false; }
-        std::string cmd = "curl -fsSL --connect-timeout 10 -m 180 "
-                          "-A 'Peggle2Recomp-updater' "
-                          "-o " + ShellQuote(to.string()) + " " + ShellQuote(url) + " >/dev/null 2>&1";
+        std::string cmd;
+        if (std::system("command -v curl >/dev/null 2>&1") == 0)
+        {
+            cmd = "curl -fsSL --connect-timeout 10 -m 180 "
+                  "-A 'Peggle2Recomp-updater' "
+                  "-o " + ShellQuote(to.string()) + " " + ShellQuote(url) + " >/dev/null 2>&1";
+        }
+        else if (std::system("command -v wget >/dev/null 2>&1") == 0)
+        {
+            cmd = "wget -q -T 180 --tries=2 -U 'Peggle2Recomp-updater' "
+                  "-O " + ShellQuote(to.string()) + " " + ShellQuote(url) + " >/dev/null 2>&1";
+        }
+        else if (std::system("command -v python3 >/dev/null 2>&1") == 0)
+        {
+            cmd = "python3 -c \"import sys,urllib.request; "
+                  "req=urllib.request.Request(sys.argv[1],headers={'User-Agent':'Peggle2Recomp-updater'}); "
+                  "r=urllib.request.urlopen(req,timeout=180); "
+                  "open(sys.argv[2],'wb').write(r.read())\" " + ShellQuote(url) + " " + ShellQuote(to.string()) + " >/dev/null 2>&1";
+        }
+        else
+        {
+            error = "curl, wget, or python3 is required to download updates.";
+            return false;
+        }
         if (std::system(cmd.c_str()) != 0)
         {
             error = "Download failed.";

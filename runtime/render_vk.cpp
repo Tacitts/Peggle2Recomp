@@ -390,6 +390,7 @@ namespace
 
     bool g_fullscreen = false;
     bool g_vsync = true;
+    VkPresentModeKHR g_presentMode = VK_PRESENT_MODE_FIFO_KHR;
     bool g_resizePending = false;
     bool g_swapCanTransferSrc = false;
     bool g_windowFocused = true;
@@ -615,15 +616,28 @@ namespace
         vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &pmCount, nullptr);
         std::vector<VkPresentModeKHR> modes(pmCount);
         vkGetPhysicalDeviceSurfacePresentModesKHR(g_phys, g_surface, &pmCount, modes.data());
+        auto hasMode = [&](VkPresentModeKHR want) {
+            for (auto m : modes) if (m == want) return true;
+            return false;
+        };
+        // Prefer MAILBOX for tear-free VSync without 60->30 FPS clock-beat stalls against
+        // vblankThread (gameplay is already paced to 60 Hz; start screen is paced below).
         VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-        if (!g_vsync)
+        if (g_vsync)
         {
-            for (auto m : modes) if (m == VK_PRESENT_MODE_MAILBOX_KHR) { presentMode = m; break; }
-            if (presentMode == VK_PRESENT_MODE_FIFO_KHR)
-                for (auto m : modes) if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) { presentMode = m; break; }
+            if (hasMode(VK_PRESENT_MODE_MAILBOX_KHR)) presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            else if (hasMode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
         }
+        else
+        {
+            if (hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR)) presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (hasMode(VK_PRESENT_MODE_MAILBOX_KHR)) presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+        }
+        g_presentMode = presentMode;
 
-        uint32_t imgCount = std::max<uint32_t>(2, caps.minImageCount);
+        // Request triple buffering (matching Windows D3D12 kBuffers=3) so Wayland/X11 compositors
+        // never stall vkAcquireNextImageKHR on a single late refresh.
+        uint32_t imgCount = std::max<uint32_t>(3u, caps.minImageCount);
         if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) imgCount = caps.maxImageCount;
         g_swapMinImages = imgCount;
 
@@ -682,15 +696,23 @@ namespace
             VkSubpassDescription sub{};
             sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
             sub.colorAttachmentCount = 1; sub.pColorAttachments = &ref;
-            VkSubpassDependency dep{};
-            dep.srcSubpass = VK_SUBPASS_EXTERNAL; dep.dstSubpass = 0;
-            dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            VkSubpassDependency deps[2]{};
+            deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+            deps[0].dstSubpass = 0;
+            deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            deps[0].srcAccessMask = 0;
+            deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            deps[1].srcSubpass = 0;
+            deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+            deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+            deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            deps[1].dstAccessMask = 0;
             VkRenderPassCreateInfo rpci{ VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
             rpci.attachmentCount = 1; rpci.pAttachments = &att;
             rpci.subpassCount = 1; rpci.pSubpasses = &sub;
-            rpci.dependencyCount = 1; rpci.pDependencies = &dep;
+            rpci.dependencyCount = 2; rpci.pDependencies = deps;
             if (vkCreateRenderPass(g_dev, &rpci, nullptr, &g_swapPass) != VK_SUCCESS) return false;
         }
 
@@ -714,6 +736,10 @@ namespace
             if (vkCreateSemaphore(g_dev, &semCi, nullptr, &g_renderDone[i]) != VK_SUCCESS) return false;
         }
         OverlaySetSwapchainImageCountVk(imgCount);
+        const char* pmName = presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX"
+                           : presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "FIFO_RELAXED"
+                           : presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE" : "FIFO";
+        Log("[vk] swapchain %ux%u, %u images, mode %s", g_swapExtent.width, g_swapExtent.height, actual, pmName);
         return true;
     }
 
@@ -799,8 +825,9 @@ namespace
 
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(g_phys, &props);
-        Log("[vk] device: %s (API %u.%u.%u)", props.deviceName,
-            VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion));
+        Log("[vk] device: %s (API %u.%u.%u, video: %s)", props.deviceName,
+            VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
+            SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "unknown");
 
         VkPhysicalDeviceFeatures availFeats{}, enableFeats{};
         vkGetPhysicalDeviceFeatures(g_phys, &availFeats);
@@ -895,7 +922,8 @@ namespace
 
         vkWaitForFences(g_dev, 1, &g_inFlight[g_frameSlot], VK_TRUE, UINT64_MAX);
         uint32_t imgIdx = 0;
-        VkResult acq = vkAcquireNextImageKHR(g_dev, g_swap, UINT64_MAX, g_imgAvail[g_frameSlot], VK_NULL_HANDLE, &imgIdx);
+        VkResult acq = vkAcquireNextImageKHR(g_dev, g_swap, 100000000ull, g_imgAvail[g_frameSlot], VK_NULL_HANDLE, &imgIdx);
+        if (acq == VK_TIMEOUT || acq == VK_NOT_READY) return;
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) { g_resizePending = true; return; }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return;
 
@@ -1224,6 +1252,14 @@ void StopRendererMainLoop(int exitCode)
 bool InitHostSdl()
 {
     if (g_sdlInited) return true;
+#if defined(__linux__)
+    // Prefer native Wayland over XWayland for visible windows in a Wayland session:
+    // avoids NVIDIA + XWayland glamor diagonal tearing/triangle corruption on Vulkan swapchains.
+    // Hidden title-art capture windows keep X11 so offscreen frames present without compositor callbacks.
+    if (!getenv("SDL_VIDEODRIVER") && getenv("WAYLAND_DISPLAY") &&
+        !getenv("PEGGLE2_TEST_HIDDEN") && !getenv("PEGGLE2_CAPTURE_TITLE"))
+        SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) == 0)
     {
         g_sdlInited = true;
@@ -1308,7 +1344,8 @@ int RunRendererMainLoop()
     }
     if (DrawInitVk(g_phys, g_dev, g_queueFamily, g_queue, g_swapPass, kMaxFrames))
         g_drawReady.store(true, std::memory_order_release);
-    OverlayInitVk(g_win, g_inst, g_phys, g_dev, g_queueFamily, g_queue, g_swapPass, g_swapMinImages, uint32_t(g_swapImages.size()));
+    OverlayInitVk(g_win, g_inst, g_phys, g_dev, g_queueFamily, g_queue, g_swapPass, g_swapMinImages,
+                  std::max<uint32_t>(4u, uint32_t(g_swapImages.size()) + 1u));
 
     // 60 Hz display vblank pacing thread for the guest GPU.
     std::atomic<bool> stopVblank{ false };
@@ -1426,6 +1463,8 @@ int RunRendererMainLoop()
 
         bool bootMenu = OverlayBootMenu() || OverlayStartingGame();
         bool shouldPresent = bootMenu || g_resizePending;
+        if (bootMenu && g_presentMode != VK_PRESENT_MODE_FIFO_KHR)
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
         {
             std::unique_lock<std::mutex> lk(g_presentLock);
             if (!shouldPresent && g_requested == g_presented)

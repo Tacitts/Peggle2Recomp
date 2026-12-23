@@ -63,7 +63,7 @@ struct RamCacheEntry
     uint64_t stamp = 0;
 };
 
-constexpr size_t kMaxRamCacheBytes = 256u << 20; // 256 MiB decoded BC3 LRU cache
+constexpr size_t kMaxRamCacheBytes = 64u << 20;  // 64 MiB decoded BC3 LRU cache
 std::mutex g_asyncLock;
 std::condition_variable g_asyncCv;
 std::deque<AsyncJob> g_pending;
@@ -326,6 +326,8 @@ void WorkerLoop()
         AsyncJob job;
         {
             std::unique_lock<std::mutex> lk(g_asyncLock);
+            if (g_pending.empty() && !untileScratch.empty())
+                std::vector<uint8_t>().swap(untileScratch);
             g_asyncCv.wait(lk, [] { return g_workerStop || !g_pending.empty(); });
             if (g_workerStop) return;
             job = std::move(g_pending.front());
