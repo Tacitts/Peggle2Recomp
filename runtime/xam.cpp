@@ -216,7 +216,7 @@ namespace
 
     std::filesystem::path SettingsPath()
     {
-        return peggle2::plat::ExecutableDir() / "userdata" / "profile" / "settings.bin";
+        return peggle2::plat::DataDir() / "userdata" / "profile" / "settings.bin";
     }
 
     void LoadSettings()

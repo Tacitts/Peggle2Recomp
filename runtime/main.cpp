@@ -457,6 +457,7 @@ static std::filesystem::path FindGameDir(int argc, char** argv)
     std::vector<std::filesystem::path> candidates;
     for (int i = 1; i < argc; i++)
         if (argv[i][0] != '-') { candidates.emplace_back(argv[i]); break; }
+    candidates.push_back(PortDir() / "game");
     auto dir = peggle2::plat::ExecutableDir();
     candidates.push_back(dir / "game");
     for (auto d = dir; d.has_parent_path() && d != d.parent_path(); d = d.parent_path())
@@ -477,7 +478,7 @@ static void RotateLogs()
     fs::path logFile = "peggle2_runtime.log";
     fs::path logsDir = "logs";
 #else
-    fs::path baseDir = peggle2::plat::ExecutableDir();
+    fs::path baseDir = peggle2::plat::DataDir();
     fs::path logFile = baseDir / "peggle2_runtime.log";
     fs::path logsDir = baseDir / "logs";
 #endif
@@ -940,7 +941,7 @@ static int RunMain(int argc, char** argv)
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0 && !getenv("PEGGLE2_CAPTURE_TITLE"))
     {
         std::error_code ec;
-        std::filesystem::current_path(peggle2::plat::ExecutableDir(), ec);
+        std::filesystem::current_path(peggle2::plat::DataDir(), ec);
     }
 #ifdef _WIN32
     // 1 ms timer resolution for the whole run: the GPU thread's idle wait, the audio tick and
@@ -953,7 +954,7 @@ static int RunMain(int argc, char** argv)
     g_logFile = fopen("peggle2_runtime.log", "w");
 #else
     {
-        g_logPath = peggle2::plat::ExecutableDir() / "peggle2_runtime.log";
+        g_logPath = peggle2::plat::DataDir() / "peggle2_runtime.log";
         g_logFile = fopen(g_logPath.string().c_str(), "w");
         if (!g_logFile)
         {
