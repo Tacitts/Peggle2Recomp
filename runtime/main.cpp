@@ -398,15 +398,15 @@ static void PosixCrashHandler(int sig, siginfo_t* info, void* uctx)
     static std::atomic<bool> inCrash{ false };
     if (inCrash.exchange(true)) { _exit(128 + sig); }
 
-    Log("==== CRASH: %s (%d)", SignalName(sig), sig);
+    Log("==== CRASH: %s (%d, si_code=%d)", SignalName(sig), sig, info ? info->si_code : 0);
     if (uctx)
     {
         uintptr_t pc = 0;
         auto* uc = static_cast<const ucontext_t*>(uctx);
 #if defined(__APPLE__) && defined(__aarch64__)
-        pc = uintptr_t(uc->uc_mcontext->__ss.__pc);
+        if (uc->uc_mcontext) pc = uintptr_t(uc->uc_mcontext->__ss.__pc);
 #elif defined(__APPLE__) && defined(__x86_64__)
-        pc = uintptr_t(uc->uc_mcontext->__ss.__rip);
+        if (uc->uc_mcontext) pc = uintptr_t(uc->uc_mcontext->__ss.__rip);
 #elif defined(__linux__) && defined(__x86_64__)
         pc = uintptr_t(uc->uc_mcontext.gregs[REG_RIP]);
 #elif defined(__linux__) && defined(__aarch64__)
@@ -971,13 +971,21 @@ static int RunMain(int argc, char** argv)
     // the guest's own Sleep()s otherwise last a 15.6 ms timer tick, which made frames late.
     timeBeginPeriod(1);
 #endif
-    RotateLogs();
+    const bool isCaptureChild = getenv("PEGGLE2_CAPTURE_TITLE") != nullptr;
+    if (!isCaptureChild) RotateLogs();
 #ifdef _WIN32
     g_logPath = "peggle2_runtime.log";
     g_logFile = fopen("peggle2_runtime.log", "w");
 #else
     {
-        g_logPath = peggle2::plat::DataDir() / "peggle2_runtime.log";
+        if (const char* logDirEnv = getenv("PEGGLE2_LOG_DIR"); logDirEnv && *logDirEnv)
+            g_logPath = std::filesystem::path(logDirEnv) / (isCaptureChild ? "peggle2_capture.log" : "peggle2_runtime.log");
+        else if (isCaptureChild)
+            g_logPath = peggle2::plat::DataDir() / "userdata" / "capture" / "peggle2_capture.log";
+        else
+            g_logPath = peggle2::plat::DataDir() / "peggle2_runtime.log";
+        std::error_code ec;
+        std::filesystem::create_directories(g_logPath.parent_path(), ec);
         g_logFile = fopen(g_logPath.string().c_str(), "w");
         if (!g_logFile)
         {

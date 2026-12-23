@@ -32,8 +32,14 @@
 #include <SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 #include <csignal>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
+extern char** environ;
+#endif
 #ifdef PEGGLE2_HAVE_ZLIB
 #include <zlib.h>
 #endif
@@ -2141,18 +2147,39 @@ static void StartTitleCapture(bool force)
     std::string gameStr = g_startGameDir.string();
     std::string outStr = TitleArtPath().string();
     std::string workStr = work.string();
-    pid_t pid = fork();
-    if (pid == 0)
+    // Use posix_spawn instead of fork()+setenv()+execv() so multi-threaded macOS Cocoa/Metal
+    // processes never deadlock on heap/Obj-C locks across fork().
+    std::vector<std::string> envStorage;
+#if defined(__APPLE__)
+    char** curEnv = *_NSGetEnviron();
+#else
+    char** curEnv = environ;
+#endif
+    if (curEnv)
     {
-        (void)chdir(workStr.c_str());
-        setenv("PEGGLE2_CAPTURE_TITLE", outStr.c_str(), 1);
-        setenv("PEGGLE2_TEST_HIDDEN", "1", 1);
-        setenv("SDL_AUDIODRIVER", "dummy", 1);
-        char* args[3] = { selfStr.data(), gameStr.data(), nullptr };
-        execv(selfStr.c_str(), args);
-        _exit(127);
+        for (char** p = curEnv; *p; ++p)
+        {
+            std::string entry(*p);
+            if (entry.rfind("PEGGLE2_CAPTURE_TITLE=", 0) == 0 ||
+                entry.rfind("PEGGLE2_TEST_HIDDEN=", 0) == 0 ||
+                entry.rfind("PEGGLE2_LOG_DIR=", 0) == 0 ||
+                entry.rfind("SDL_AUDIODRIVER=", 0) == 0)
+                continue;
+            envStorage.push_back(std::move(entry));
+        }
     }
-    if (pid > 0)
+    envStorage.push_back("PEGGLE2_CAPTURE_TITLE=" + outStr);
+    envStorage.push_back("PEGGLE2_TEST_HIDDEN=1");
+    envStorage.push_back("PEGGLE2_LOG_DIR=" + workStr);
+    envStorage.push_back("SDL_AUDIODRIVER=dummy");
+    std::vector<char*> envp;
+    envp.reserve(envStorage.size() + 1);
+    for (auto& s : envStorage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+
+    char* args[3] = { selfStr.data(), gameStr.data(), nullptr };
+    pid_t pid = -1;
+    if (posix_spawn(&pid, selfStr.c_str(), nullptr, nullptr, args, envp.data()) == 0 && pid > 0)
     {
         g_capturePid = pid;
         g_capture = reinterpret_cast<void*>(intptr_t(pid));
@@ -2670,6 +2697,11 @@ static void CreateDesktopShortcut()
     if (!appBundle.empty())
     {
         std::filesystem::path linkPath = desktopDir / "Peggle 2.app";
+        if (std::filesystem::exists(linkPath, ec) && std::filesystem::equivalent(appBundle, linkPath, ec))
+        {
+            OverlayMessage("Desktop shortcut", "Peggle 2.app is already on your Desktop.");
+            return;
+        }
         std::filesystem::remove(linkPath, ec);
         std::filesystem::create_directory_symlink(appBundle, linkPath, ec);
         if (!ec) OverlayMessage("Desktop shortcut", "Created \"Peggle 2.app\" shortcut on your Desktop.");

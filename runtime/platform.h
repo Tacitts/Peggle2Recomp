@@ -282,10 +282,14 @@ namespace peggle2::plat
         for (char& c : safeTitle) if (c == '"' || c == '\'' || c == '\\' || c == '$' || c == '`') c = ' ';
         std::string cmd;
 #if defined(__APPLE__)
+        // Only pass `of type` for standard macOS audio/media extensions (e.g. wav).
+        // Non-standard / installer extensions like .pkg and .rsb (and extensionless Xbox 360
+        // packages) can be greyed out by macOS UTI filtering with no "Show All Files" toggle.
         std::string typeClause;
         if (filterPatterns && *filterPatterns)
         {
             std::string list;
+            bool onlyStandard = true;
             const char* p = filterPatterns;
             while (*p)
             {
@@ -297,13 +301,20 @@ namespace peggle2::plat
                 else if (tok.size() > 1 && tok[0] == '.') tok = tok.substr(1);
                 if (!tok.empty() && tok != "*")
                 {
-                    if (!list.empty()) list += ", ";
-                    list += "\"" + tok + "\"";
+                    if (tok == "wav" || tok == "png" || tok == "jpg" || tok == "jpeg")
+                    {
+                        if (!list.empty()) list += ", ";
+                        list += "\"" + tok + "\"";
+                    }
+                    else
+                    {
+                        onlyStandard = false;
+                    }
                 }
             }
-            if (!list.empty()) typeClause = " of type {" + list + "}";
+            if (onlyStandard && !list.empty()) typeClause = " of type {" + list + "}";
         }
-        cmd = "osascript -e 'POSIX path of (choose file with prompt \"" + safeTitle + "\"" + typeClause + ")' 2>/dev/null";
+        cmd = "osascript -e 'activate' -e 'POSIX path of (choose file with prompt \"" + safeTitle + "\"" + typeClause + ")' 2>/dev/null";
 #else
         std::string zFilter, kFilter;
         if (filterPatterns && *filterPatterns)

@@ -94,7 +94,12 @@ void DecommitGuest(uint32_t addr, uint32_t size)
     if (pageEnd > pageStart)
     {
         MarkPagesCommitted(pageStart, pageEnd, false);
+#if defined(__APPLE__)
+        // On macOS, MADV_DONTNEED does not reclaim or zero anonymous pages; MADV_FREE does.
+        madvise(g_base + pageStart, size_t(pageEnd - pageStart), MADV_FREE);
+#else
         madvise(g_base + pageStart, size_t(pageEnd - pageStart), MADV_DONTNEED);
+#endif
         mprotect(g_base + pageStart, size_t(pageEnd - pageStart), PROT_NONE);
     }
 #endif
@@ -142,6 +147,7 @@ namespace
 
         std::mutex lock;
         std::map<uint32_t, uint32_t> freeBlocks{ { kBase, kSize } };
+        uint64_t highWater = kBase;  // bytes >= highWater are guaranteed OS demand-zero
 
         void InsertFreeLocked(uint32_t base, uint32_t size)
         {
@@ -201,9 +207,20 @@ namespace
                         return 0;
                     }
 #ifndef _WIN32
-                    // Guarantee demand-zero semantics on hosts where partial 16 KB pages were not unmapped.
-                    if (commit && peggle2::plat::HostPageSize() > 0x1000)
-                        memset(g_base + a, 0, size_t(allocSize));
+                    // Guarantee demand-zero semantics on macOS (MADV_FREE does not zero immediately)
+                    // and on >4 KB page hosts (Apple Silicon 16 KB) for reused ranges without
+                    // unnecessarily faulting fresh OS-zeroed pages above highWater into RAM.
+#if defined(__APPLE__)
+                    const bool needZero = (a < highWater);
+#else
+                    const bool needZero = (a < highWater) && (peggle2::plat::HostPageSize() > 0x1000);
+#endif
+                    if (commit && needZero)
+                    {
+                        uint64_t dirtyEnd = std::min<uint64_t>(end, highWater);
+                        memset(g_base + a, 0, size_t(dirtyEnd - a));
+                    }
+                    if (commit && end > highWater) highWater = end;
 #endif
                     return uint32_t(a);
                 }
@@ -483,6 +500,20 @@ bool ReserveGuestSpace()
         if (kr != KERN_SUCCESS)
         {
             Log("[mem] mach_vm_remap at 0x%llX failed (%d)", (unsigned long long)at, int(kr));
+            return false;
+        }
+    }
+    // Sanity-check that 0xA0000000, 0xC0000000, and 0xE0000000 truly alias the same physical RAM.
+    {
+        volatile uint32_t* pA = reinterpret_cast<volatile uint32_t*>(g_base + 0xA0000000ull);
+        volatile uint32_t* pC = reinterpret_cast<volatile uint32_t*>(g_base + 0xC0000000ull);
+        volatile uint32_t* pE = reinterpret_cast<volatile uint32_t*>(g_base + 0xE0000000ull);
+        *pA = 0x50454732u;
+        bool ok = (*pC == 0x50454732u) && (*pE == 0x50454732u);
+        *pA = 0u;
+        if (!ok)
+        {
+            Log("[mem] macOS Mach VM physical alias verification FAILED (0xA/0xC/0xE not shared)");
             return false;
         }
     }

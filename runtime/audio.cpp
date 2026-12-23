@@ -101,7 +101,14 @@ namespace
     std::atomic<uint64_t> g_underrunFrames{ 0 }, g_droppedFrames{ 0 }, g_underrunEvents{ 0 };
     std::atomic<uint64_t> g_outputFramesWritten{ 0 };
     std::atomic<bool> g_wasapiRunning{ false };   // pacing by the device only once it plays
+#ifdef _WIN32
     std::jthread g_wasapiThread;
+#else
+    // Avoid std::jthread / std::stop_token on POSIX: Apple Clang libc++ (Xcode 14-16.2)
+    // gates jthread behind -fexperimental-library.
+    std::thread g_wasapiThread;
+    std::atomic<bool> g_audioStop{ false };
+#endif
 
     size_t QueuedFrames()
     {
@@ -447,7 +454,7 @@ namespace
         }
     }
 
-    void WasapiThread(std::stop_token stop)
+    void WasapiThread()
     {
         NameHostThread("sdl-audio");
         if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO))
@@ -480,9 +487,11 @@ namespace
         // Wait briefly for initial guest audio frames so playback starts smoothly.
         {
             std::unique_lock<std::mutex> lock(g_outLock);
-            g_outReady.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return g_out.Frames() >= kFrameSamples * 4; });
+            g_outReady.wait_for(lock, std::chrono::milliseconds(250), [] {
+                return g_audioStop.load(std::memory_order_acquire) || g_out.Frames() >= kFrameSamples * 4;
+            });
         }
-        if (!stop.stop_requested())
+        if (!g_audioStop.load(std::memory_order_acquire))
         {
             SDL_PauseAudioDevice(dev, 0);
             g_wasapiRunning = true;
@@ -490,7 +499,7 @@ namespace
             Log("[audio] SDL2 audio output started (%d Hz stereo, %u-sample buffer, driver %s)",
                 have.freq, unsigned(have.samples), SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "unknown");
             std::unique_lock<std::mutex> lock(g_outLock);
-            g_outReady.wait(lock, stop, [] { return false; });
+            g_outReady.wait(lock, [] { return g_audioStop.load(std::memory_order_acquire); });
         }
         g_wasapiRunning = false;
         EndStartupWait();
@@ -781,11 +790,24 @@ void StartAudioOutput()
         std::lock_guard<std::mutex> lock(g_outLock);
         g_startupPending = true;
     }
+#ifdef _WIN32
     g_wasapiThread = std::jthread(WasapiThread);
     std::atexit([] {
         g_wasapiThread.request_stop();
         g_wasapiThread.join();
     });
+#else
+    g_audioStop.store(false, std::memory_order_release);
+    g_wasapiThread = std::thread(WasapiThread);
+    std::atexit([] {
+        {
+            std::lock_guard<std::mutex> lock(g_outLock);
+            g_audioStop.store(true, std::memory_order_release);
+        }
+        g_outReady.notify_all();
+        if (g_wasapiThread.joinable()) g_wasapiThread.join();
+    });
+#endif
 }
 
 // XAudioRegisterRenderDriverClient(u32* callback /* {u32 fn, u32 arg} */, u32* driverOut)
