@@ -1,4 +1,4 @@
-name: Build (Windows, Linux, macOS)
+name: Build (Linux & macOS Runtime Verification)
 
 on:
   push:
@@ -11,8 +11,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+
+      - name: Clone third-party dependencies
+        run: |
+          mkdir -p third_party
+          git clone --recursive https://github.com/hedge-dev/XenonRecomp.git third_party/XenonRecomp
+          git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
+          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+          git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements
+          git -C third_party/XenonRecomp apply ../../patches/xenonrecomp-peggle2-opcodes.patch
+          git -C third_party/XenosRecomp apply ../../patches/xenosrecomp-peggle2.patch
 
       - name: Install dependencies
         run: |
@@ -20,50 +28,52 @@ jobs:
           sudo apt-get install -y clang ninja-build cmake pkg-config \
             libsdl2-dev libvulkan-dev libavcodec-dev libavutil-dev zlib1g-dev
 
-      - name: Configure & Build
+      - name: Configure & Build (runtime verification)
         run: |
           cmake -S runtime -B build/linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang \
-            -DCMAKE_CXX_COMPILER=clang++
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DPEGGLE2_RUNTIME_ONLY_CHECK=ON
           cmake --build build/linux
 
-      - name: Package Linux artifact
+      - name: Verify Linux binary & DXC
         run: |
-          mkdir -p dist/Peggle2-linux-x64
-          cp build/linux/Peggle2 dist/Peggle2-linux-x64/
-          cp build/linux/libdxcompiler.so dist/Peggle2-linux-x64/
-          cp README.md LICENSE THIRD_PARTY_LICENSES.md dist/Peggle2-linux-x64/
-          tar -C dist -czf Peggle2-linux-x64.tar.gz Peggle2-linux-x64
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Peggle2-linux-x64
-          path: Peggle2-linux-x64.tar.gz
+          ls -lh build/linux/Peggle2 build/linux/libdxcompiler.so
+          ldd build/linux/Peggle2
 
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
+
+      - name: Clone third-party dependencies
+        run: |
+          mkdir -p third_party
+          git clone --recursive https://github.com/hedge-dev/XenonRecomp.git third_party/XenonRecomp
+          git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
+          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+          git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements
+          git -C third_party/XenonRecomp apply ../../patches/xenonrecomp-peggle2-opcodes.patch
+          git -C third_party/XenosRecomp apply ../../patches/xenosrecomp-peggle2.patch
 
       - name: Install dependencies (Homebrew)
         run: |
-          brew install ninja cmake pkg-config sdl2 molten-vk vulkan-headers vulkan-loader ffmpeg zlib dylibbundler
+          brew install ninja cmake pkg-config sdl2 molten-vk vulkan-headers vulkan-loader ffmpeg dylibbundler
 
-      - name: Configure & Build
+      - name: Configure & Build (runtime verification)
         run: |
           BREW_PREFIX="$(brew --prefix)"
-          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}"
+          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cmake -S runtime -B build/macos -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
             -DVulkan_INCLUDE_DIR="${BREW_PREFIX}/include" \
-            -DVulkan_LIBRARY="${BREW_PREFIX}/lib/libvulkan.dylib"
+            -DVulkan_LIBRARY="${BREW_PREFIX}/lib/libvulkan.dylib" \
+            -DPEGGLE2_RUNTIME_ONLY_CHECK=ON
           cmake --build build/macos
 
-      - name: Package macOS .app bundle
+      - name: Package & verify macOS .app bundle
         run: |
           BREW_PREFIX="$(brew --prefix)"
           APP="dist/Peggle2.app"
@@ -107,10 +117,6 @@ jobs:
           </plist>
           EOF
           codesign --force --deep --sign - "${APP}"
-          cp README.md LICENSE THIRD_PARTY_LICENSES.md dist/
-          (cd dist && zip -r ../Peggle2-macos-arm64.zip Peggle2.app README.md LICENSE THIRD_PARTY_LICENSES.md)
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Peggle2-macos-arm64
-          path: Peggle2-macos-arm64.zip
+          codesign --verify --deep --strict "${APP}"
+          otool -L "${APP}/Contents/MacOS/Peggle2-bin"
+          ls -la "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks"

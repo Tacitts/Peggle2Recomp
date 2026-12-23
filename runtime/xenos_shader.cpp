@@ -21,6 +21,7 @@
 #include <unordered_map>
 #ifndef _WIN32
 #include <dlfcn.h>
+#include "platform.h"
 #endif
 
 #include "xenos.h"
@@ -240,8 +241,13 @@ namespace
 #else
             const char* libName = "libdxcompiler.so";
 #endif
-            std::filesystem::path localLib = UserDataDir().parent_path() / libName;
-            void* dll = dlopen(localLib.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+            std::filesystem::path exeLib = peggle2::plat::ExecutableDir() / libName;
+            void* dll = dlopen(exeLib.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+            if (!dll)
+            {
+                std::filesystem::path localLib = UserDataDir().parent_path() / libName;
+                dll = dlopen(localLib.string().c_str(), RTLD_NOW | RTLD_LOCAL);
+            }
             if (!dll) dll = dlopen(libName, RTLD_NOW | RTLD_LOCAL);
             if (!dll) { Log("[shader] %s not found (%s)", libName, dlerror()); return nullptr; }
             auto create = (DxcCreateInstanceProc)dlsym(dll, "DxcCreateInstance");

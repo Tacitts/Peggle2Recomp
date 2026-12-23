@@ -241,7 +241,7 @@ struct FileObject : KernelObject
 
 fs::path UserDataDir()
 {
-    return peggle2::plat::ExecutableDir() / "userdata";
+    return peggle2::plat::DataDir() / "userdata";
 }
 
 static std::string LowerStr(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }

@@ -29,6 +29,7 @@
 #include <shlobj.h>
 #else
 #include <SDL.h>
+#include <SDL_vulkan.h>
 #include <vulkan/vulkan.h>
 #include <csignal>
 #include <sys/wait.h>
@@ -267,6 +268,7 @@ namespace
 #endif
     ImFont* g_titleFont = nullptr;
     float g_fontScale = 0;                 // window height / 720 the font atlas was built for
+    float g_dpiScale = 1.0f;               // drawable pixels / window points (e.g. 2.0 on macOS Retina)
     int g_captureRow = -1, g_captureSlot = 0;   // keyboard binding waiting for a key
     int g_captureShortcut = -1;            // shortcut binding waiting for a key
     std::atomic<bool> g_boot{ false };     // the start screen (before the game runs)
@@ -330,16 +332,19 @@ namespace
         return std::string(text) + "###" + id;
     }
 
-    void BuildFonts(float scale)
+    void BuildFonts(float scale, float dpiScale = 1.0f)
     {
+        dpiScale = std::clamp(dpiScale, 1.0f, 3.0f);
         ImGuiIO& io = ImGui::GetIO();
         io.Fonts->Clear();
         ImFontConfig cfg;
         cfg.FontDataOwnedByAtlas = false;   // static data
         cfg.OversampleH = 2;
         cfg.OversampleV = 2;
-        io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 18.0f * scale, &cfg);
-        g_titleFont = io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 22.0f * scale, &cfg);
+        io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 18.0f * scale * dpiScale, &cfg);
+        g_titleFont = io.Fonts->AddFontFromMemoryTTF((void*)kRobotoMedium, int(sizeof(kRobotoMedium)), 22.0f * scale * dpiScale, &cfg);
+        io.FontGlobalScale = 1.0f / dpiScale;
+        g_dpiScale = dpiScale;
 
         ImGui::GetStyle() = ImGuiStyle();
         ImGui::StyleColorsDark();
@@ -2841,10 +2846,12 @@ bool OverlayInitVk(SDL_Window* window, VkInstance_T* instance, VkPhysicalDevice_
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     ImGui_ImplSDL2_InitForVulkan(window);
 
-    int ww = 1280, wh = 720;
+    int ww = 1280, wh = 720, dw = 1280, dh = 720;
     SDL_GetWindowSize(window, &ww, &wh);
+    SDL_Vulkan_GetDrawableSize(window, &dw, &dh);
     float initScale = wh > 0 ? std::clamp(float(wh) / 720.0f, 0.75f, 3.0f) : 1.0f;
-    BuildFonts(initScale);
+    float initDpi = (wh > 0 && dh > 0) ? std::clamp(float(dh) / float(wh), 1.0f, 3.0f) : 1.0f;
+    BuildFonts(initScale, initDpi);
     LoadArt();
     g_ready = true;
     RendererWake();
@@ -3215,11 +3222,18 @@ bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
     bool areaBar = !interactive && !starting && AreaNavActive();
     if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !areaBar) return false;
+    int ww = int(width), wh = int(height), dw = int(width), dh = int(height);
+    if (g_sdlWin)
+    {
+        SDL_GetWindowSize(g_sdlWin, &ww, &wh);
+        SDL_Vulkan_GetDrawableSize(g_sdlWin, &dw, &dh);
+    }
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
-    if (std::fabs(scale - g_fontScale) > 0.05f)
+    float dpi = (wh > 0 && dh > 0) ? std::clamp(float(dh) / float(wh), 1.0f, 3.0f) : 1.0f;
+    if (std::fabs(scale - g_fontScale) > 0.05f || std::fabs(dpi - g_dpiScale) > 0.05f)
     {
         WaitGpuIdle();
-        BuildFonts(scale);
+        BuildFonts(scale, dpi);
     }
     ImGuiIO& io = ImGui::GetIO();
     if (interactive) io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse)) |

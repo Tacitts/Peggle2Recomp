@@ -198,6 +198,39 @@ namespace peggle2::plat
         return ExecutablePath().parent_path();
     }
 
+    // Writable directory for game/, userdata/, screenshots/, crashes/, logs/ and peggle2_settings.ini.
+    // On Windows/Linux (and bare macOS CLI binaries) this is next to the executable.
+    // Inside a macOS .app bundle, store data OUTSIDE the bundle so auto-updates replacing Peggle2.app
+    // never wipe saves/game files (portable folder next to the .app when writable, else ~/Library/Application Support/Peggle2Recomp).
+    inline std::filesystem::path DataDir()
+    {
+#if defined(__APPLE__)
+        std::filesystem::path exe = ExecutablePath();
+        std::filesystem::path bundle;
+        for (auto p = exe; p.has_parent_path() && p != p.parent_path(); p = p.parent_path())
+            if (p.extension() == ".app") { bundle = p; break; }
+        if (!bundle.empty())
+        {
+            std::filesystem::path parent = bundle.parent_path();
+            std::string pstr = parent.string();
+            bool readOnlyLocation = (pstr == "/Applications" || pstr.rfind("/Applications/", 0) == 0 ||
+                                     pstr.rfind("/System", 0) == 0 ||
+                                     pstr.find("/AppTranslocation/") != std::string::npos);
+            if (!readOnlyLocation && ::access(pstr.c_str(), W_OK) == 0)
+                return parent;
+            if (const char* home = getenv("HOME"); home && *home)
+            {
+                std::filesystem::path appSup = std::filesystem::path(home) / "Library" / "Application Support" / "Peggle2Recomp";
+                std::error_code ec;
+                std::filesystem::create_directories(appSup, ec);
+                return appSup;
+            }
+            return parent;
+        }
+#endif
+        return ExecutableDir();
+    }
+
     inline size_t HostPageSize()
     {
 #ifdef _WIN32

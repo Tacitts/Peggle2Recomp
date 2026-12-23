@@ -58,7 +58,7 @@ Settings& GetSettings() { return g_settings; }
 
 std::filesystem::path PortDir()
 {
-    return peggle2::plat::ExecutableDir();
+    return peggle2::plat::DataDir();
 }
 
 std::filesystem::path SettingsPath() { return PortDir() / "peggle2_settings.ini"; }
