@@ -192,7 +192,7 @@ namespace
             pos += 46 + nameLen + extraLen + commentLen;
             if (name.empty() || name[0] == '/' || name[0] == '\\' || name.find(':') != std::string::npos) return false;
             fs::path rel = fs::u8path(name);
-            for (auto& part : rel) if (part == "..") return false;
+            for (const auto& part : rel) if (part == "..") return false;
             fs::path outPath = dstDir / rel;
             if (name.back() == '/' || name.back() == '\\') { fs::create_directories(outPath, ec); continue; }
 
