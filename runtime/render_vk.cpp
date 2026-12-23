@@ -383,6 +383,7 @@ namespace
     VkCommandBuffer g_cmds[kMaxFrames]{};
     VkSemaphore g_imgAvail[kMaxFrames]{};
     std::vector<VkSemaphore> g_renderDone;
+    std::vector<VkFence> g_imageInFlight;
     VkFence g_inFlight[kMaxFrames]{};
     uint32_t g_frameSlot = 0;
     uint32_t g_swapMinImages = 2;
@@ -570,6 +571,7 @@ namespace
     {
         for (auto s : g_renderDone) vkDestroySemaphore(g_dev, s, nullptr);
         g_renderDone.clear();
+        g_imageInFlight.clear();
         for (auto fb : g_swapFbs) vkDestroyFramebuffer(g_dev, fb, nullptr);
         g_swapFbs.clear();
         for (auto v : g_swapViews) vkDestroyImageView(g_dev, v, nullptr);
@@ -719,6 +721,7 @@ namespace
         g_swapViews.resize(actual);
         g_swapFbs.resize(actual);
         g_renderDone.resize(actual, VK_NULL_HANDLE);
+        g_imageInFlight.assign(actual, VK_NULL_HANDLE);
         VkSemaphoreCreateInfo semCi{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         for (uint32_t i = 0; i < actual; ++i)
         {
@@ -825,9 +828,9 @@ namespace
 
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(g_phys, &props);
-        Log("[vk] device: %s (API %u.%u.%u, video: %s)", props.deviceName,
+        Log("[vk] device: %s (API %u.%u.%u, driver 0x%X, video: %s)", props.deviceName,
             VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion), VK_VERSION_PATCH(props.apiVersion),
-            SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "unknown");
+            props.driverVersion, SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "unknown");
 
         VkPhysicalDeviceFeatures availFeats{}, enableFeats{};
         vkGetPhysicalDeviceFeatures(g_phys, &availFeats);
@@ -926,6 +929,10 @@ namespace
         if (acq == VK_TIMEOUT || acq == VK_NOT_READY) return;
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) { g_resizePending = true; return; }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return;
+        if (imgIdx < g_imageInFlight.size() && g_imageInFlight[imgIdx] != VK_NULL_HANDLE)
+            vkWaitForFences(g_dev, 1, &g_imageInFlight[imgIdx], VK_TRUE, UINT64_MAX);
+        if (imgIdx < g_imageInFlight.size())
+            g_imageInFlight[imgIdx] = g_inFlight[g_frameSlot];
 
         // Prepare ImGui overlay BEFORE vkCmdBeginRenderPass (font rebuilds and icon uploads
         // submit to g_queue / wait idle, which must never happen inside an active render pass).
@@ -972,6 +979,8 @@ namespace
             DrawRecordOffscreenVk(cmd, area, draws, frontBuf, g_frameSlot);
             g_shownSerial = serial;
         }
+        if (drawOverlay)
+            OverlayUploadVk(cmd, g_frameSlot);
 
         VkRenderPassBeginInfo rpbi{ VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
         rpbi.renderPass = g_swapPass;
@@ -987,7 +996,7 @@ namespace
             DrawBlitVk(cmd, g_swapExtent.width, g_swapExtent.height, area, frontBuf, g_frameSlot);
 
         if (drawOverlay)
-            OverlayRecordVk(cmd);
+            OverlayRecordVk(cmd, g_frameSlot);
 
         vkCmdEndRenderPass(cmd);
 

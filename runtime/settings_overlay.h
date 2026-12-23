@@ -66,7 +66,8 @@ bool OverlayWantsFrame(const HudInfo& hud);
 void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width, unsigned height, const HudInfo& hud);
 #else
 bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud);
-void OverlayRecordVk(VkCommandBuffer_T* cmd);
+void OverlayUploadVk(VkCommandBuffer_T* cmd, uint32_t frameSlot);
+void OverlayRecordVk(VkCommandBuffer_T* cmd, uint32_t frameSlot);
 #endif
 // The overlay was just closed: settings that apply live should be re-read (render.cpp).
 bool OverlayTakeClosed();
