@@ -32,6 +32,29 @@ If vcpkg lives elsewhere (for example because this repository's path contains a 
 its installed tree to the runtime build, quoted because cmd splits arguments at `=`:
 `tools\build.cmd runtime build\runtime "-DPEGGLE2_FFMPEG_ROOT=C:/dev/vcpkg/installed/x64-windows-static"`.
 
+### Linux & macOS (Apple Silicon) builds
+
+After cloning the `third_party/` dependencies above and generating `ppc/` + `runtime/generated/import_stubs.cpp`
+from your own Xbox 360 copy of Peggle 2:
+
+- **Ubuntu / Debian (x86_64):**
+  ```bash
+  sudo apt install clang ninja-build cmake pkg-config libsdl2-dev libvulkan-dev libavcodec-dev libavutil-dev zlib1g-dev
+  cmake -S runtime -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+  cmake --build build/linux
+  ```
+- **macOS (Apple Silicon, Vulkan via MoltenVK):**
+  ```bash
+  brew install ninja cmake pkg-config sdl2 molten-vk vulkan-headers vulkan-loader ffmpeg dylibbundler
+  BREW_PREFIX="$(brew --prefix)"
+  PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig" cmake -S runtime -B build/macos -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+    -DVulkan_INCLUDE_DIR="${BREW_PREFIX}/include" -DVulkan_LIBRARY="${BREW_PREFIX}/lib/libvulkan.dylib"
+  cmake --build build/macos
+  ```
+  See `.github/workflows/build.yml` for the self-contained `Peggle2.app` + `MoltenVK` bundling steps.
+  On macOS, unsigned/ad-hoc-signed `.app` bundles downloaded from the internet require clearing the quarantine attribute once (`xattr -cr Peggle2.app`) before opening.
+
 Test scripts (all run the built `build\runtime\Peggle2.exe` without the start screen):
 
 | Script | What it does |

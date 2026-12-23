@@ -8,8 +8,62 @@ if(MSVC)
 endif()
 
 # XenonUtils (XEX loading) and the recompiled guest code library.
+option(PEGGLE2_RUNTIME_ONLY_CHECK "Build runtime against stub guest code for CI compile/link verification" OFF)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp xenonrecomp EXCLUDE_FROM_ALL)
-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../lib guestlib)
+if(PEGGLE2_RUNTIME_ONLY_CHECK)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ppc_config.h"
+"#pragma once
+#ifndef PPC_CONFIG_H_INCLUDED
+#define PPC_CONFIG_H_INCLUDED
+#define PPC_IMAGE_BASE 0x82000000ull
+#define PPC_IMAGE_SIZE 0xDF0000ull
+#define PPC_CODE_BASE 0x82140000ull
+#define PPC_CODE_SIZE 0x76F6A8ull
+#endif
+")
+    file(GLOB _ci_rt_srcs "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/dlc/*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/dlc/*.h")
+    set(_ci_cxx_syms "_xstart")
+    set(_ci_c_syms "")
+    foreach(_f IN LISTS _ci_rt_srcs)
+        file(READ "${_f}" _txt)
+        string(REGEX MATCHALL "(__imp__[A-Za-z0-9_]+|sub_[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]|(TRACE_FUNC|CAPTURE_SHADER_ARGS)\\([0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])" _hits "${_txt}")
+        foreach(_h IN LISTS _hits)
+            if(_h MATCHES "^(TRACE_FUNC|CAPTURE_SHADER_ARGS)\\(([0-9A-Fa-f]+)$")
+                list(APPEND _ci_cxx_syms "sub_${CMAKE_MATCH_2}")
+                list(APPEND _ci_c_syms "__imp__sub_${CMAKE_MATCH_2}")
+            elseif(_h MATCHES "^__imp__sub_")
+                list(APPEND _ci_c_syms "${_h}")
+            elseif(_h MATCHES "^sub_")
+                list(APPEND _ci_cxx_syms "${_h}")
+                list(APPEND _ci_c_syms "__imp__${_h}")
+            else()
+                list(APPEND _ci_cxx_syms "${_h}")
+            endif()
+        endforeach()
+    endforeach()
+    list(REMOVE_DUPLICATES _ci_cxx_syms)
+    list(REMOVE_DUPLICATES _ci_c_syms)
+    set(_ci_stub_src "#include \"ppc_config.h\"\n#include \"ppc_context.h\"\n#define CI_WEAK_CXX(name) PPC_WEAK_FUNC(name) { (void)ctx; (void)base; }\n#define CI_WEAK_C(name) extern \"C\" __attribute__((weak)) PPC_FUNC(name) { (void)ctx; (void)base; }\n")
+    foreach(_sym IN LISTS _ci_cxx_syms)
+        string(APPEND _ci_stub_src "CI_WEAK_CXX(${_sym})\n")
+    endforeach()
+    foreach(_sym IN LISTS _ci_c_syms)
+        string(APPEND _ci_stub_src "CI_WEAK_C(${_sym})\n")
+    endforeach()
+    string(APPEND _ci_stub_src "PPCFuncMapping PPCFuncMappings[] = { { 0, nullptr } };\nvoid RegisterImportStubs() {}\n")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ppc_ci_stub.cpp" "${_ci_stub_src}")
+    add_library(Peggle2Recomp STATIC "${CMAKE_CURRENT_BINARY_DIR}/ppc_ci_stub.cpp")
+    target_include_directories(Peggle2Recomp PUBLIC
+        "${CMAKE_CURRENT_BINARY_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp/XenonUtils"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp/thirdparty/simde")
+    function(peggle2_optimize target)
+    endfunction()
+    set(PEGGLE2_IMPORT_STUBS "")
+else()
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../lib guestlib)
+    set(PEGGLE2_IMPORT_STUBS generated/import_stubs.cpp)
+endif()
 
 # XenosRecomp's shader translator, built into the runtime to translate draw shaders on the fly.
 set(XENOS ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenosRecomp)
@@ -81,7 +135,7 @@ add_executable(Peggle2
     dlc/peggle2_dlc_master_select.cpp
     dlc/peggle2_dlc_windy.cpp
     dlc/peggle2_dlc_achievements.cpp
-    generated/import_stubs.cpp
+    ${PEGGLE2_IMPORT_STUBS}
 )
 target_include_directories(Peggle2 PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
