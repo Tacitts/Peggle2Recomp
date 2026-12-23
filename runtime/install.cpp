@@ -260,7 +260,7 @@ namespace
     {
         std::error_code ec;
         auto size = std::filesystem::file_size(p, ec);
-        auto time = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+        auto time = static_cast<long long>(std::filesystem::last_write_time(p, ec).time_since_epoch().count());
         return std::to_string(size) + " " + std::to_string(time);
     }
 }
