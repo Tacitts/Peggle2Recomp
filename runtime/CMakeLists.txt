@@ -11,6 +11,9 @@ endif()
 option(PEGGLE2_RUNTIME_ONLY_CHECK "Build runtime against stub guest code for CI compile/link verification" OFF)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp xenonrecomp EXCLUDE_FROM_ALL)
 if(PEGGLE2_RUNTIME_ONLY_CHECK)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/import_func_slots.inc" "{ 0, 0, nullptr },\n")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/import_vars.inc" "{ 0, nullptr },\n")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ppc_config.h"
 "#pragma once
 #ifndef PPC_CONFIG_H_INCLUDED
