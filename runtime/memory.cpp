@@ -25,18 +25,9 @@ uint8_t* g_base = nullptr;
 namespace
 {
     constexpr uint32_t kLowGuestPages = 0xA0000000u / 0x1000u; // 655360 4 KB pages
+    std::mutex g_commitLock;
     std::atomic<uint64_t> g_commitBits[kLowGuestPages / 64]{};
-
-    void MarkPagesCommitted(uint64_t start, uint64_t end, bool committed)
-    {
-        if (end > 0xA0000000ull) end = 0xA0000000ull;
-        for (uint64_t p = start >> 12, pe = end >> 12; p < pe; ++p)
-        {
-            uint64_t mask = 1ull << (p & 63);
-            if (committed) g_commitBits[p >> 6].fetch_or(mask, std::memory_order_release);
-            else g_commitBits[p >> 6].fetch_and(~mask, std::memory_order_release);
-        }
-    }
+    uint64_t g_everCommittedBits[kLowGuestPages / 64]{};
 }
 #endif
 
@@ -64,13 +55,37 @@ bool CommitGuest(uint32_t addr, uint32_t size)
     uint64_t end = (uint64_t(addr) + size + 0xFFF) & ~0xFFFull;
     return VirtualAlloc(g_base + start, size_t(end - start), MEM_COMMIT, PAGE_READWRITE) != nullptr;
 #else
+    std::lock_guard<std::mutex> lk(g_commitLock);
     const uint64_t ps = peggle2::plat::HostPageSize();
-    uint64_t start = uint64_t(addr) & ~(ps - 1);
-    uint64_t end = (uint64_t(addr) + size + ps - 1) & ~(ps - 1);
-    if (end > 0xA0000000ull) end = std::min<uint64_t>(end, kGuestSpace);
-    if (mprotect(g_base + start, size_t(end - start), PROT_READ | PROT_WRITE) != 0)
+    uint64_t guestStart = uint64_t(addr) & ~0xFFFull;
+    uint64_t guestEnd = std::min<uint64_t>((uint64_t(addr) + size + 0xFFFull) & ~0xFFFull, kGuestSpace);
+    if (guestEnd <= guestStart) return true;
+    uint64_t hostStart = guestStart & ~(ps - 1);
+    uint64_t hostEnd = std::min<uint64_t>((guestEnd + ps - 1) & ~(ps - 1), kGuestSpace);
+    if (mprotect(g_base + hostStart, size_t(hostEnd - hostStart), PROT_READ | PROT_WRITE) != 0)
         return false;
-    MarkPagesCommitted(start, end, true);
+    // Track exact 4 KB guest commit state: never clobber already-committed pages, never fault
+    // fresh never-used pages (OS demand-zero), and always zero pages transitioning from
+    // previously-decommitted -> committed on macOS (MADV_FREE does not zero immediately) and
+    // on >4 KB host pages (Apple Silicon 16 KB boundary pages).
+    uint64_t lowEnd = std::min<uint64_t>(guestEnd, 0xA0000000ull);
+    for (uint64_t p = guestStart >> 12, pe = lowEnd >> 12; p < pe; ++p)
+    {
+        const uint64_t mask = 1ull << (p & 63);
+        const bool wasCommitted = (g_commitBits[p >> 6].load(std::memory_order_relaxed) & mask) != 0;
+        if (!wasCommitted)
+        {
+            const bool wasEverUsed = (g_everCommittedBits[p >> 6] & mask) != 0;
+#if defined(__APPLE__)
+            const bool needZero = wasEverUsed;
+#else
+            const bool needZero = wasEverUsed && (ps > 0x1000);
+#endif
+            if (needZero) memset(g_base + (p << 12), 0, 0x1000);
+            g_everCommittedBits[p >> 6] |= mask;
+            g_commitBits[p >> 6].fetch_or(mask, std::memory_order_release);
+        }
+    }
     return true;
 #endif
 }
@@ -83,25 +98,49 @@ void DecommitGuest(uint32_t addr, uint32_t size)
     uint64_t end = (uint64_t(addr) + size + 0xFFF) & ~0xFFFull;
     if (end > start) VirtualFree(g_base + start, size_t(end - start), MEM_DECOMMIT);
 #else
-    // On hosts with >4 KB pages (Apple Silicon 16 KB), only unmap/discard strictly interior
-    // host pages so adjacent 4 KB guest allocations sharing a boundary page are untouched.
+    std::lock_guard<std::mutex> lk(g_commitLock);
     const uint64_t ps = peggle2::plat::HostPageSize();
     uint64_t rawStart = uint64_t(addr) & ~0xFFFull;
-    uint64_t rawEnd = (uint64_t(addr) + size + 0xFFFull) & ~0xFFFull;
+    uint64_t rawEnd = std::min<uint64_t>((uint64_t(addr) + size + 0xFFFull) & ~0xFFFull, 0xA0000000ull);
     if (rawEnd <= rawStart) return;
-    uint64_t pageStart = (rawStart + ps - 1) & ~(ps - 1);
-    uint64_t pageEnd = rawEnd & ~(ps - 1);
-    if (pageEnd > pageStart)
-    {
-        MarkPagesCommitted(pageStart, pageEnd, false);
+    for (uint64_t p = rawStart >> 12, pe = rawEnd >> 12; p < pe; ++p)
+        g_commitBits[p >> 6].fetch_and(~(1ull << (p & 63)), std::memory_order_release);
+
+    // Reclaim every host page overlapping [rawStart, rawEnd) that now has zero live 4 KB guest pages.
+    uint64_t hStart = rawStart & ~(ps - 1);
+    uint64_t hEnd = std::min<uint64_t>((rawEnd + ps - 1) & ~(ps - 1), 0xA0000000ull);
+    const uint64_t guestPerHost = ps >> 12;
+    bool inRun = false;
+    uint64_t runStart = 0;
+    auto flushRun = [&](uint64_t runEnd) {
+        if (inRun && runEnd > runStart)
+        {
 #if defined(__APPLE__)
-        // On macOS, MADV_DONTNEED does not reclaim or zero anonymous pages; MADV_FREE does.
-        madvise(g_base + pageStart, size_t(pageEnd - pageStart), MADV_FREE);
+            madvise(g_base + runStart, size_t(runEnd - runStart), MADV_FREE);
 #else
-        madvise(g_base + pageStart, size_t(pageEnd - pageStart), MADV_DONTNEED);
+            madvise(g_base + runStart, size_t(runEnd - runStart), MADV_DONTNEED);
 #endif
-        mprotect(g_base + pageStart, size_t(pageEnd - pageStart), PROT_NONE);
+            mprotect(g_base + runStart, size_t(runEnd - runStart), PROT_NONE);
+        }
+        inRun = false;
+    };
+    for (uint64_t h = hStart; h < hEnd; h += ps)
+    {
+        bool anyLive = false;
+        uint64_t gp0 = h >> 12;
+        for (uint64_t k = 0; k < guestPerHost; ++k)
+        {
+            uint64_t p = gp0 + k;
+            if (g_commitBits[p >> 6].load(std::memory_order_relaxed) & (1ull << (p & 63)))
+            {
+                anyLive = true;
+                break;
+            }
+        }
+        if (!anyLive) { if (!inRun) { runStart = h; inRun = true; } }
+        else flushRun(h);
     }
+    flushRun(hEnd);
 #endif
 }
 
@@ -147,7 +186,6 @@ namespace
 
         std::mutex lock;
         std::map<uint32_t, uint32_t> freeBlocks{ { kBase, kSize } };
-        uint64_t highWater = kBase;  // bytes >= highWater are guaranteed OS demand-zero
 
         void InsertFreeLocked(uint32_t base, uint32_t size)
         {
@@ -206,22 +244,6 @@ namespace
                         InsertFreeLocked(uint32_t(a), uint32_t(allocSize));
                         return 0;
                     }
-#ifndef _WIN32
-                    // Guarantee demand-zero semantics on macOS (MADV_FREE does not zero immediately)
-                    // and on >4 KB page hosts (Apple Silicon 16 KB) for reused ranges without
-                    // unnecessarily faulting fresh OS-zeroed pages above highWater into RAM.
-#if defined(__APPLE__)
-                    const bool needZero = (a < highWater);
-#else
-                    const bool needZero = (a < highWater) && (peggle2::plat::HostPageSize() > 0x1000);
-#endif
-                    if (commit && needZero)
-                    {
-                        uint64_t dirtyEnd = std::min<uint64_t>(end, highWater);
-                        memset(g_base + a, 0, size_t(dirtyEnd - a));
-                    }
-                    if (commit && end > highWater) highWater = end;
-#endif
                     return uint32_t(a);
                 }
             }
