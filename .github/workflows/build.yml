@@ -19,8 +19,8 @@ jobs:
           git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
           git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
           git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements
-          git -C third_party/XenonRecomp apply ../../patches/xenonrecomp-peggle2-opcodes.patch
-          git -C third_party/XenosRecomp apply ../../patches/xenosrecomp-peggle2.patch
+          git -C third_party/XenonRecomp apply --ignore-whitespace ../../patches/xenonrecomp-peggle2-opcodes.patch
+          git -C third_party/XenosRecomp apply --ignore-whitespace ../../patches/xenosrecomp-peggle2.patch
 
       - name: Install dependencies
         run: |
@@ -43,7 +43,7 @@ jobs:
           ldd build/linux/Peggle2
 
   macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -54,8 +54,8 @@ jobs:
           git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
           git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
           git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements
-          git -C third_party/XenonRecomp apply ../../patches/xenonrecomp-peggle2-opcodes.patch
-          git -C third_party/XenosRecomp apply ../../patches/xenosrecomp-peggle2.patch
+          git -C third_party/XenonRecomp apply --ignore-whitespace ../../patches/xenonrecomp-peggle2-opcodes.patch
+          git -C third_party/XenosRecomp apply --ignore-whitespace ../../patches/xenosrecomp-peggle2.patch
 
       - name: Install dependencies (Homebrew)
         run: |
