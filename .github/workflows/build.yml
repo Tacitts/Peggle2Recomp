@@ -90,6 +90,11 @@ jobs:
             cp -L "${BREW_PREFIX}/lib/libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.0.dylib"
             chmod +w "${APP}/Contents/Frameworks/libSDL3.0.dylib"
             install_name_tool -id "@executable_path/../Frameworks/libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+            ln -sf "libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.dylib"
+            install_name_tool -add_rpath "@executable_path/../Frameworks" "${APP}/Contents/MacOS/Peggle2-bin" 2>/dev/null || true
+            for sdl2 in "${APP}/Contents/Frameworks/"libSDL2*.dylib; do
+              [ -f "${sdl2}" ] && install_name_tool -add_rpath "@loader_path" "${sdl2}" 2>/dev/null || true
+            done
           fi
           cat > "${APP}/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
           {
