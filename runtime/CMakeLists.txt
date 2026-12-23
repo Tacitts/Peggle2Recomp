@@ -195,9 +195,12 @@ if (EXISTS "${RL_ACH_SDK}/CMakeLists.txt")
 endif()
 
 # Port version for the updater and the launcher: the nearest git tag (or the commit), "dev" without git.
+set(PEGGLE2_VERSION_OVERRIDE "" CACHE STRING "Optional explicit port version string (e.g. v0.5.3)")
 find_package(Git QUIET)
 set(PEGGLE2_VERSION "dev")
-if (GIT_FOUND)
+if (PEGGLE2_VERSION_OVERRIDE)
+    set(PEGGLE2_VERSION "${PEGGLE2_VERSION_OVERRIDE}")
+elseif (GIT_FOUND)
     execute_process(COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
                     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} OUTPUT_VARIABLE PEGGLE2_GIT_VERSION
                     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE PEGGLE2_GIT_RESULT)
