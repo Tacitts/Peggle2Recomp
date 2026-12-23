@@ -203,8 +203,10 @@ namespace peggle2::plat
 
     // Writable directory for game/, userdata/, screenshots/, crashes/, logs/ and peggle2_settings.ini.
     // On Windows/Linux (and bare macOS CLI binaries) this is next to the executable.
-    // Inside a macOS .app bundle, store data OUTSIDE the bundle so auto-updates replacing Peggle2.app
-    // never wipe saves/game files (portable folder next to the .app when writable, else ~/Library/Application Support/Peggle2Recomp).
+    // Inside a macOS .app bundle, default to ~/Library/Application Support/Peggle2Recomp so game
+    // files, DLC, saves, and settings stay intact across /Applications moves, Downloads/Desktop
+    // launches, USB runs, and ad-hoc auto-updates (immune to macOS TCC revocation). Opt-in portable
+    // mode is used only when a peggle2_portable.txt marker sits next to Peggle2.app.
     inline std::filesystem::path DataDir()
     {
 #if defined(__APPLE__)
@@ -215,16 +217,13 @@ namespace peggle2::plat
         if (!bundle.empty())
         {
             std::filesystem::path parent = bundle.parent_path();
-            std::string pstr = parent.string();
-            bool readOnlyLocation = (pstr == "/Applications" || pstr.rfind("/Applications/", 0) == 0 ||
-                                     pstr.rfind("/System", 0) == 0 ||
-                                     pstr.find("/AppTranslocation/") != std::string::npos);
-            if (!readOnlyLocation && ::access(pstr.c_str(), W_OK) == 0)
+            std::error_code ec;
+            if (std::filesystem::exists(parent / "peggle2_portable.txt", ec) &&
+                ::access(parent.string().c_str(), W_OK) == 0)
                 return parent;
             if (const char* home = getenv("HOME"); home && *home)
             {
                 std::filesystem::path appSup = std::filesystem::path(home) / "Library" / "Application Support" / "Peggle2Recomp";
-                std::error_code ec;
                 std::filesystem::create_directories(appSup, ec);
                 return appSup;
             }

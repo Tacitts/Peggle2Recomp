@@ -69,7 +69,7 @@ A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windo
 
 [Open an issue](https://github.com/Tacitts/Peggle2Recomp/issues/new/choose) and attach:
 
-- `peggle2_runtime.log` from next to `Peggle2.exe` / `Peggle2` (older runs are in the `logs` folder)
+- `peggle2_runtime.log` from next to `Peggle2.exe` / `Peggle2` (or `~/Library/Application Support/Peggle2Recomp` on macOS; older runs are in the `logs` folder)
 - For a crash, also the files from the `crashes` folder, zipped
 
 ## Building from source
