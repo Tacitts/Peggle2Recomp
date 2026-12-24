@@ -1,8 +1,7 @@
 // Updater: compares this build's version (PEGGLE2_VERSION, from git at configure time) with the
 // latest GitHub release of the port, and on request installs it: downloads the release archive for
 // the current OS/architecture, unpacks it into a staging folder, moves the running executable aside,
-// copies the new port files over the old ones and restarts. game/, userdata/, crashes/,
-// screenshots/ and peggle2_settings.ini are never touched.
+// backs up player data and replaces only the port files before restarting.
 // [extras] update_mode: ask (default), auto, off.
 #ifndef UNICODE
 #define UNICODE
@@ -11,6 +10,7 @@
 #include "runtime.h"
 #include "platform.h"
 #include "settings.h"
+#include "update_files.h"
 #include "settings_overlay.h"
 
 #include <algorithm>
@@ -179,6 +179,7 @@ namespace
             if (pos + 46 > buf.size() || ReadLE32(buf.data() + pos) != 0x02014B50u) return false;
             uint16_t verMade = ReadLE16(buf.data() + pos + 4);
             uint16_t method = ReadLE16(buf.data() + pos + 10);
+            uint32_t expectedCrc = ReadLE32(buf.data() + pos + 16);
             uint32_t compSize = ReadLE32(buf.data() + pos + 20);
             uint32_t uncompSize = ReadLE32(buf.data() + pos + 24);
             uint16_t nameLen = ReadLE16(buf.data() + pos + 28);
@@ -208,24 +209,27 @@ namespace
 
             if (method == 0)
             {
+                if (compSize != uncompSize || crc32(0, buf.data() + dataOff, compSize) != expectedCrc) return false;
                 if (compSize && !out.write(reinterpret_cast<const char*>(buf.data() + dataOff), compSize)) return false;
             }
             else if (method == 8)
             {
-                std::vector<uint8_t> plain(uncompSize);
+                std::vector<uint8_t> plain(uncompSize ? uncompSize : 1);
                 z_stream zs{};
                 zs.next_in = buf.data() + dataOff;
                 zs.avail_in = compSize;
                 zs.next_out = plain.data();
-                zs.avail_out = uncompSize;
+                zs.avail_out = static_cast<uInt>(plain.size());
                 if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
                 int ret = inflate(&zs, Z_FINISH);
                 inflateEnd(&zs);
                 if (ret != Z_STREAM_END || zs.total_out != uncompSize) return false;
+                if (crc32(0, plain.data(), uncompSize) != expectedCrc) return false;
                 if (uncompSize && !out.write(reinterpret_cast<const char*>(plain.data()), uncompSize)) return false;
             }
             else return false;
             out.close();
+            if (!out) return false;
 
 #ifndef _WIN32
             if ((verMade >> 8) == 3)
@@ -243,35 +247,72 @@ namespace
     bool ExtractZip(const std::filesystem::path&, const std::filesystem::path&) { return false; }
 #endif
 
-    // Remove leftover *.old / *.old.exe files (or .app.old bundles) renamed aside during a previous update.
-    void CleanupOldUpdateFiles()
+    // Each download owns its own staging folder; never clear an existing user folder.
+    struct Staging
+    {
+        std::filesystem::path root, files, archive;
+        bool Prepare(const Release& rel, std::string& error)
+        {
+            namespace fs = std::filesystem;
+            const auto dir = PortDir();
+            std::error_code ec;
+            auto path = dir / (".peggle2-stage-" + std::to_string(peggle2::plat::TickMs()));
+            if (fs::create_directory(path, ec))
+            {
+                root = path;
+                files = root / "payload";
+                bool tar = EndsWithCI(rel.assetUrl, ".tar.gz") || EndsWithCI(rel.assetUrl, ".tgz");
+                archive = root / (tar ? "update.tar.gz" : "update.zip");
+                if (fs::create_directory(files, ec)) return true;
+            }
+            error = "Could not create an update folder.";
+            return false;
+        }
+        // Do not block gameplay during the download. Once extraction succeeds,
+        // keep new content operations out until we exit or roll back.
+        std::unique_lock<std::mutex> contentLock;
+        bool ProtectSaves(const Release& rel, std::string& error)
+        {
+            contentLock = std::unique_lock<std::mutex>(ContentMutationLock());
+            if (HasOpenSave())
+            {
+                error = "A save is in use. Please try again after the game finishes saving.";
+                return false;
+            }
+            if (!peggle2::update::BackupSaves(PortDir(), rel.tag))
+            {
+                error = "Could not back up saves. Check free space and write access to userdata/backups.";
+                return false;
+            }
+            return true;
+        }
+        void Clean()
+        {
+            std::error_code ec;
+            if (!root.empty()) std::filesystem::remove_all(root, ec);
+            root.clear();
+        }
+        ~Staging() { Clean(); }
+    };
+
+    bool InstallFlat(const Staging& stage, const std::filesystem::path& self, bool windows, std::string& error)
     {
         namespace fs = std::filesystem;
+        const auto exe = windows ? "Peggle2.exe" : "Peggle2";
+        fs::path src = stage.files;
         std::error_code ec;
-        auto cleanDir = [&](const fs::path& d) {
-            for (auto& e : fs::directory_iterator(d, ec))
+        if (!fs::is_regular_file(src / exe, ec))
+        {
+            for (fs::directory_iterator it(stage.files, ec), end; !ec && it != end; it.increment(ec))
             {
-                std::string name = e.path().filename().string();
-                if (EndsWithCI(name, ".old") || EndsWithCI(name, ".old.exe"))
+                if (fs::is_directory(it->symlink_status(ec)) && fs::is_regular_file(it->path() / exe, ec))
                 {
-                    if (e.is_directory(ec)) fs::remove_all(e.path(), ec);
-                    else fs::remove(e.path(), ec);
+                    src = it->path();
+                    break;
                 }
             }
-        };
-        fs::path port = PortDir();
-        cleanDir(port);
-#if defined(__APPLE__)
-        fs::path self = peggle2::plat::ExecutablePath();
-        for (auto p = self; p.has_parent_path() && p != p.parent_path(); p = p.parent_path())
-        {
-            if (p.extension() == ".app")
-            {
-                if (p.parent_path() != port) cleanDir(p.parent_path());
-                break;
-            }
         }
-#endif
+        return peggle2::update::InstallFiles(src, self, windows, error);
     }
 
 #ifdef _WIN32
@@ -297,15 +338,15 @@ namespace
                     WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX);
                     if (status) *status = code;
                     DWORD avail = 0;
-                    while (WinHttpQueryDataAvailable(r, &avail) && avail)
+                    while (WinHttpQueryDataAvailable(r, &avail))
                     {
+                        if (!avail) { ok = code == 200; break; }
                         size_t at = body.size();
                         body.resize(at + avail);
                         DWORD got = 0;
-                        if (!WinHttpReadData(r, body.data() + at, avail, &got)) break;
+                        if (!WinHttpReadData(r, body.data() + at, avail, &got) || !got) break;
                         body.resize(at + got);
                     }
-                    ok = code == 200;
                 }
                 WinHttpCloseHandle(r);
             }
@@ -352,8 +393,8 @@ namespace
         if (!HttpGet(host, path, body, &status) || body.size() < 1024) { error = "Download failed (status " + std::to_string(status) + ")."; return false; }
         FILE* f = _wfopen(to.wstring().c_str(), L"wb");
         if (!f) { error = "Cannot write the download."; return false; }
-        fwrite(body.data(), 1, body.size(), f);
-        fclose(f);
+        bool written = fwrite(body.data(), 1, body.size(), f) == body.size();
+        if (fclose(f) != 0 || !written) { error = "Could not save the complete download."; return false; }
         return true;
     }
 
@@ -361,69 +402,18 @@ namespace
     bool Install(const Release& rel, std::string& error)
     {
         namespace fs = std::filesystem;
-        CleanupOldUpdateFiles();
-        fs::path dir = PortDir(), stage = dir / "update_staging", zip = dir / "update.zip";
-        std::error_code ec;
-        fs::remove_all(stage, ec);
-        fs::create_directories(stage, ec);
-        Log("[update] downloading %s", rel.assetUrl.c_str());
-        if (!Download(rel.assetUrl, zip, error)) return false;
-        if (!ExtractZip(zip, stage)) { error = "Could not unpack the update."; return false; }
-        // The zip may hold the files directly or in one top folder.
-        fs::path src = stage;
-        if (!fs::exists(src / "Peggle2.exe"))
-            for (auto& e : fs::directory_iterator(stage, ec))
-                if (e.is_directory() && fs::exists(e.path() / "Peggle2.exe")) src = e.path();
-        if (!fs::exists(src / "Peggle2.exe")) { error = "The update does not contain Peggle2.exe."; return false; }
-        // The running executable and any loaded DLLs (e.g. dxcompiler.dll, dxil.dll) can be renamed
-        // aside on Windows, not overwritten in place. Track everything moved so we can roll back cleanly.
-        wchar_t self[MAX_PATH];
-        GetModuleFileNameW(nullptr, self, MAX_PATH);
-        std::vector<std::pair<fs::path, fs::path>> moved;
-        auto rollback = [&] {
-            for (auto it = moved.rbegin(); it != moved.rend(); ++it)
-            {
-                std::error_code rc;
-                fs::remove(it->first, rc);
-                fs::rename(it->second, it->first, rc);
-            }
-        };
-        fs::path old = fs::path(self).replace_extension(".old.exe");
-        fs::remove(old, ec);
-        fs::rename(self, old, ec);
-        if (ec) { error = "Could not move the running program aside."; return false; }
-        moved.push_back({ self, old });
-        for (auto& e : fs::recursive_directory_iterator(src, ec))
-        {
-            fs::path rel_ = fs::relative(e.path(), src, ec), top = *rel_.begin();
-            if (top == "game" || top == "userdata" || top == "crashes" || top == "screenshots" || top == "logs" || rel_ == "peggle2_settings.ini") continue;
-            fs::path dst = dir / rel_;
-            if (e.is_directory()) { fs::create_directories(dst, ec); continue; }
-            fs::create_directories(dst.parent_path(), ec);
-            fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
-            if (ec && fs::exists(dst))
-            {
-                // Loaded DLL in use by this process: rename it aside first, then copy the new one.
-                fs::path bak = dst;
-                bak += L".old";
-                std::error_code rc;
-                fs::remove(bak, rc);
-                fs::rename(dst, bak, rc);
-                if (!rc)
-                {
-                    moved.push_back({ dst, bak });
-                    ec.clear();
-                    fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
-                }
-            }
-            if (ec) { rollback(); error = "Could not replace " + rel_.string() + "."; return false; }
-        }
-        fs::remove_all(stage, ec);
-        fs::remove(zip, ec);
-        GetSettings().lastUpdateCheck = rel.tag;
-        SavePortSettings();
+        const fs::path self = peggle2::plat::ExecutablePath();
+        Staging stage;
+        if (!stage.Prepare(rel, error) || !Download(rel.assetUrl, stage.archive, error)) return false;
+        if (!ExtractZip(stage.archive, stage.files)) { error = "Could not unpack the update."; return false; }
+        if (!stage.ProtectSaves(rel, error) || !InstallFlat(stage, self, true, error)) return false;
+        stage.Clean();
         Log("[update] installed %s: restarting", rel.tag.c_str());
-        ShellExecuteW(nullptr, L"open", self, nullptr, dir.wstring().c_str(), SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", self.c_str(), nullptr, self.parent_path().c_str(), SW_SHOWNORMAL)) <= 32)
+        {
+            error = "The update was installed. Close the game and start it again manually.";
+            return false;
+        }
         ExitProcess(0);
     }
 
@@ -576,12 +566,17 @@ namespace
         return false;
     }
 
-    [[noreturn]] void SpawnAndExitPosix(const std::filesystem::path& exePath, const std::filesystem::path& workDir, bool openMacApp = false)
+    bool SpawnAndExitPosix(std::string& error, const std::filesystem::path& exePath, const std::filesystem::path& workDir, bool openMacApp = false)
     {
         LogFlush();
         std::string exeStr = exePath.string();
         std::string dirStr = workDir.string();
         pid_t pid = fork();
+        if (pid < 0)
+        {
+            error = "The update was installed. Close the game and start it again manually.";
+            return false;
+        }
         if (pid == 0)
         {
             setsid();
@@ -608,158 +603,71 @@ namespace
     bool Install(const Release& rel, std::string& error)
     {
         namespace fs = std::filesystem;
-        CleanupOldUpdateFiles();
-        fs::path dir = PortDir();
-        fs::path self = peggle2::plat::ExecutablePath();
-        std::string ext = (EndsWithCI(rel.assetUrl, ".tar.gz") || EndsWithCI(rel.assetUrl, ".tgz")) ? ".tar.gz" : ".zip";
-        fs::path stage = dir / "update_staging";
-        fs::path archive = dir / ("update" + ext);
-        std::error_code ec;
-        fs::remove_all(stage, ec);
-        fs::create_directories(stage, ec);
-
-        Log("[update] downloading %s", rel.assetUrl.c_str());
-        if (!Download(rel.assetUrl, archive, error)) { fs::remove_all(stage, ec); fs::remove(archive, ec); return false; }
-        if (!ExtractPosixArchive(archive, stage))
+        const fs::path self = peggle2::plat::ExecutablePath();
+        Staging stage;
+        if (!stage.Prepare(rel, error) || !Download(rel.assetUrl, stage.archive, error)) return false;
+        if (!ExtractPosixArchive(stage.archive, stage.files))
         {
-            fs::remove_all(stage, ec);
-            fs::remove(archive, ec);
             error = "Could not unpack the update.";
             return false;
         }
 
 #if defined(__APPLE__)
-        // If running inside a .app bundle and the update contains a .app bundle, replace the bundle cleanly.
-        fs::path selfBundle;
-        for (auto p = self; p.has_parent_path() && p != p.parent_path(); p = p.parent_path())
-            if (p.extension() == ".app") { selfBundle = p; break; }
-        if (!selfBundle.empty())
+        for (auto bundle = self; bundle.has_parent_path() && bundle != bundle.parent_path(); bundle = bundle.parent_path())
         {
-            fs::path newApp;
-            for (auto& e : fs::recursive_directory_iterator(stage, ec))
-                if (e.is_directory() && e.path().extension() == ".app") { newApp = e.path(); break; }
-            if (!newApp.empty())
+            if (bundle.extension() != ".app") continue;
+            std::error_code ec;
+            for (const auto* name : {"userdata", "game", "peggle2_settings.ini", "controller_slots.txt"})
             {
-                fs::path oldBundle = selfBundle;
-                oldBundle += ".old";
-                fs::remove_all(oldBundle, ec);
-                fs::rename(selfBundle, oldBundle, ec);
-                if (ec) { fs::remove_all(stage, ec); fs::remove(archive, ec); error = "Could not move existing app bundle aside."; return false; }
-                fs::rename(newApp, selfBundle, ec);
-                if (ec)
+                if (fs::exists(self.parent_path() / name, ec) || ec ||
+                    fs::exists(bundle / name, ec) || ec)
                 {
-                    // Fallback when selfBundle is on a different volume (EXDEV, e.g. external drive).
-                    std::string cpCmd = "ditto " + ShellQuote(newApp.string()) + " " + ShellQuote(selfBundle.string()) + " >/dev/null 2>&1";
-                    if (std::system(cpCmd.c_str()) == 0) ec.clear();
-                }
-                if (ec)
-                {
-                    std::error_code rc;
-                    fs::remove_all(selfBundle, rc);
-                    fs::rename(oldBundle, selfBundle, rc);
-                    fs::remove_all(stage, ec);
-                    fs::remove(archive, ec);
-                    error = "Could not install updated app bundle.";
+                    error = "Check for game or save files inside the app bundle before updating manually.";
                     return false;
                 }
-                fs::remove_all(stage, ec);
-                fs::remove(archive, ec);
-                // Clear any quarantine attribute on the freshly downloaded bundle so macOS
-                // Gatekeeper / AppTranslocation doesn't block relaunch.
-                {
-                    std::string xcmd = "xattr -dr com.apple.quarantine " + ShellQuote(selfBundle.string()) + " >/dev/null 2>&1";
-                    (void)std::system(xcmd.c_str());
-                }
-                GetSettings().lastUpdateCheck = rel.tag;
-                SavePortSettings();
-                Log("[update] installed %s (.app bundle): restarting", rel.tag.c_str());
-                SpawnAndExitPosix(selfBundle, selfBundle.parent_path(), true);
             }
-        }
-#endif
-
-        // Find the extracted folder containing the Peggle2 binary.
-        fs::path src;
-        if (fs::is_regular_file(stage / "Peggle2", ec)) src = stage;
-        else
-        {
-            for (auto& e : fs::directory_iterator(stage, ec))
-                if (e.is_directory() && fs::is_regular_file(e.path() / "Peggle2", ec)) { src = e.path(); break; }
-        }
-        if (src.empty())
-        {
-            fs::remove_all(stage, ec);
-            fs::remove(archive, ec);
-            error = "The update does not contain Peggle2.";
-            return false;
-        }
-
-        std::vector<std::pair<fs::path, fs::path>> moved;
-        auto rollback = [&] {
-            for (auto it = moved.rbegin(); it != moved.rend(); ++it)
+            const auto app = stage.files / "Peggle2.app";
+            if (!fs::is_regular_file(app / "Contents/MacOS/Peggle2-bin", ec) ||
+                !fs::is_regular_file(app / "Contents/MacOS/Peggle2", ec))
             {
-                std::error_code rc;
-                fs::remove(it->first, rc);
-                fs::rename(it->second, it->first, rc);
-            }
-        };
-
-        // POSIX allows renaming a running executable and replacing it at the original path.
-        fs::path oldSelf = self;
-        oldSelf += ".old";
-        fs::remove(oldSelf, ec);
-        fs::rename(self, oldSelf, ec);
-        if (ec)
-        {
-            fs::remove_all(stage, ec);
-            fs::remove(archive, ec);
-            error = "Could not move the running program aside.";
-            return false;
-        }
-        moved.push_back({ self, oldSelf });
-
-        for (auto& e : fs::recursive_directory_iterator(src, ec))
-        {
-            fs::path rel_ = fs::relative(e.path(), src, ec);
-            if (rel_.empty()) continue;
-            fs::path top = *rel_.begin();
-            if (top == "game" || top == "userdata" || top == "crashes" || top == "screenshots" || top == "logs" || rel_ == "peggle2_settings.ini")
-                continue;
-            fs::path dst = dir / rel_;
-            if (e.is_directory()) { fs::create_directories(dst, ec); continue; }
-            fs::create_directories(dst.parent_path(), ec);
-            if (fs::exists(dst, ec))
-            {
-                fs::path bak = dst;
-                bak += ".old";
-                std::error_code rc;
-                fs::remove(bak, rc);
-                fs::rename(dst, bak, rc);
-                if (!rc) moved.push_back({ dst, bak });
-            }
-            fs::copy_file(e.path(), dst, fs::copy_options::overwrite_existing, ec);
-            if (ec)
-            {
-                rollback();
-                fs::remove_all(stage, ec);
-                fs::remove(archive, ec);
-                error = "Could not replace " + rel_.string() + ".";
+                error = "The update does not contain a complete Peggle2.app.";
                 return false;
             }
-            // Preserve executable bits (ensure Peggle2 is always executable).
-            struct stat st{};
-            if (stat(e.path().string().c_str(), &st) == 0)
-                ::chmod(dst.string().c_str(), st.st_mode & 0777u);
-            if (dst == self)
-                ::chmod(dst.string().c_str(), 0755);
+            // Prepare on the app volume before touching the live bundle. The data
+            // directory and the app can be on different volumes.
+            auto swap = bundle.parent_path() / (".peggle2-swap-" + std::to_string(peggle2::plat::TickMs()));
+            if (!fs::create_directory(swap, ec)) { error = "Cannot write to the app folder."; return false; }
+            auto next = swap / "Peggle2.app", previous = swap / "previous.app";
+            std::string copy = "ditto " + ShellQuote(app.string()) + " " + ShellQuote(next.string());
+            std::string verify = "codesign --verify --deep --strict " + ShellQuote(next.string());
+            if (std::system(copy.c_str()) != 0 || std::system(verify.c_str()) != 0)
+            {
+                fs::remove_all(swap, ec);
+                error = "Could not stage and verify the new app bundle.";
+                return false;
+            }
+            if (!stage.ProtectSaves(rel, error)) { fs::remove_all(swap, ec); return false; }
+            fs::rename(bundle, previous, ec);
+            if (ec) { fs::remove_all(swap, ec); error = "Could not move the running app."; return false; }
+            fs::rename(next, bundle, ec);
+            if (ec)
+            {
+                fs::rename(previous, bundle, ec);
+                error = "Could not replace the app.";
+                if (ec) error += " The original is at " + previous.string();
+                else fs::remove_all(swap, ec);
+                return false;
+            }
+            fs::remove_all(swap, ec);
+            stage.Clean();
+            Log("[update] installed %s (.app bundle): restarting", rel.tag.c_str());
+            return SpawnAndExitPosix(error, bundle, bundle.parent_path(), true);
         }
-
-        fs::remove_all(stage, ec);
-        fs::remove(archive, ec);
-        GetSettings().lastUpdateCheck = rel.tag;
-        SavePortSettings();
+#endif
+        if (!stage.ProtectSaves(rel, error) || !InstallFlat(stage, self, false, error)) return false;
+        stage.Clean();
         Log("[update] installed %s: restarting", rel.tag.c_str());
-        SpawnAndExitPosix(self, dir, false);
+        return SpawnAndExitPosix(error, self, self.parent_path(), false);
     }
 
     const char* PlatformName()
@@ -775,11 +683,18 @@ namespace
 
 const char* PortVersion() { return PEGGLE2_VERSION; }
 
+void PrepareUpdateData()
+{
+    const auto root = PortDir();
+    if (!peggle2::update::BackupSaves(root, PortVersion()))
+        Log("[update] could not create the startup save backup for %s", PortVersion());
+    peggle2::update::CleanupPrevious(root);
+}
+
 // Check for a newer release. interactive: report "up to date"/errors in message boxes (Check
 // now); otherwise only offer an update that exists (startup check, update_mode ask/auto).
 void CheckForUpdates(bool interactive)
 {
-    CleanupOldUpdateFiles();
     Settings& s = GetSettings();
     // Started by RecompLauncher: it installs and updates the game, so never update ourselves.
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0)
@@ -802,7 +717,7 @@ void CheckForUpdates(bool interactive)
     // or development build: updating would replace it with the official release, losing its
     // changes. It is never updated automatically, and Check now says so before asking.
     bool modified = current.find('-') != std::string::npos;
-    bool newer = rel.tag != current && current != "dev";
+    bool newer = peggle2::update::IsNewer(current, rel.tag);
     Log("[update] latest release %s, this build %s%s", rel.tag.c_str(), current.c_str(), modified ? " (modified)" : "");
     if (!newer)
     {
@@ -852,7 +767,6 @@ void CheckForUpdates(bool interactive)
 // Non-blocking check when the start screen is skipped: only notifies the overlay (never restarts mid-game).
 void CheckForUpdatesBackground()
 {
-    CleanupOldUpdateFiles();
     Settings& s = GetSettings();
     if (const char* rl = getenv("RECOMPLAUNCHER"); rl && strcmp(rl, "1") == 0) return;
     if (s.updateMode == "off") return;
@@ -865,7 +779,7 @@ void CheckForUpdatesBackground()
     }
     std::string current = PEGGLE2_VERSION;
     bool modified = current.find('-') != std::string::npos;
-    bool newer = rel.tag != current && current != "dev";
+    bool newer = peggle2::update::IsNewer(current, rel.tag);
     Log("[update] background check: latest %s, this build %s%s", rel.tag.c_str(), current.c_str(), modified ? " (modified)" : "");
     if (!newer || rel.assetUrl.empty() || modified) return;
     OverlayNotifyUpdate(rel.tag);

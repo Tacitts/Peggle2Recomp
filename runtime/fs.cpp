@@ -251,6 +251,14 @@ static std::string LowerStr(std::string s) { for (auto& c : s) c = (char)tolower
 static std::mutex g_mountLock;
 static std::unordered_map<std::string, fs::path> g_mounts;   // lower-case root name -> host dir
 
+bool HasOpenSave()
+{
+    std::lock_guard<std::mutex> g(g_mountLock);
+    for (const auto& entry : g_mounts)
+        if (entry.second.parent_path().filename() == "00000001") return true;
+    return false;
+}
+
 void MountContentRoot(const std::string& root, const fs::path& dir)
 {
     std::lock_guard<std::mutex> g(g_mountLock);

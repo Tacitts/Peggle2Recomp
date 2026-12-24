@@ -179,6 +179,12 @@ The settings work with mouse, keyboard and controller. F1 or Esc closes them in 
   game, log and crash folders and the settings file, recapture the title art, reset all settings.
   Crashes write `crashes\crash-<time>.txt` and a minidump.
 
+### Release checks
+
+- Configure each full runtime build with `-DPEGGLE2_VERSION_OVERRIDE=vX.Y.Z` matching the GitHub release tag. Confirm the version in About. The runtime verification jobs use stubs and cannot supply playable releases.
+- Keep the v0.5.3 package layout for existing updaters. The Windows x64 ZIP contains `Peggle2.exe`, `dxcompiler.dll` and `dxil.dll`. The Linux x64 tar.gz contains executable `Peggle2` and `libdxcompiler.so` in one folder. Both packages include `LICENSE` and `THIRD_PARTY_LICENSES.md`. Put the signed `Peggle2.app` at the root of the macOS arm64 ZIP and verify the extracted bundle with `codesign --verify --deep --strict`.
+- Never package game data, saves, settings or controller assignments. Test each release over a copy of a previous install. Load an existing level, save, restart, verify progress and compare the first-launch backup against the original files. Clients running v0.5.3 still run its old installer until they restart.
+
 ## Status
 
 | Phase | State |
@@ -346,7 +352,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\run.ps1 -Seconds 30
 | `skip_intro.cpp` | Boot straight to the main menu (no intro video, black until the menu) |
 | `achievements.cpp` | Achievements from the game's XDBF resource, unlocks, pop-up chime |
 | `install.cpp` | Install from an XBLA package (STFS), with a progress window |
-| `updater.cpp` | GitHub release check and port-file update (WinHTTP, `tar.exe`) |
+| `updater.cpp`, `update_files.cpp` | GitHub releases, save backups, staged installation and rollback |
 | `zlib_native.cpp` | The title's `inflate()` on native zlib (when built with zlib) |
 | `frame_stats.h` | Frame-time histograms for the `[frames]` lines |
 | `generated/` | From `tools/gen_imports.py`: import slot tables and logging stubs for every import without an `IMPORT()` |

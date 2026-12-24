@@ -43,6 +43,7 @@
 PPC_EXTERN_FUNC(_xstart);
 
 bool ReserveGuestSpace();
+void PrepareUpdateData();   // updater.cpp
 thread_local const char* g_lastImport = "(none)";
 
 static FILE* g_logFile = nullptr;
@@ -1014,6 +1015,7 @@ static int RunMain(int argc, char** argv)
     }
 #endif
 
+    if (!isCaptureChild) PrepareUpdateData();
     g_gameDir = FindGameDir(argc, argv);
     LoadPortSettings();
     // The start screen: the settings in the game window itself, before the game starts

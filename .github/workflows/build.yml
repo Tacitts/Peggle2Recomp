@@ -12,6 +12,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test update and save preservation
+        run: |
+          c++ -std=c++20 -Iruntime runtime/update_files.cpp tools/tests/update_files_test.cpp -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
+
       - name: Clone third-party dependencies
         run: |
           mkdir -p third_party
@@ -46,6 +51,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Test update and save preservation
+        run: |
+          c++ -std=c++20 -Iruntime runtime/update_files.cpp tools/tests/update_files_test.cpp -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
 
       - name: Clone third-party dependencies
         run: |

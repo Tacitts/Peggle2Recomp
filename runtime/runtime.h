@@ -189,6 +189,8 @@ extern std::filesystem::path g_gameDir;
 // Host directory for writable guest data (<exe dir>/userdata), and content roots mounted by
 // XamContentCreateEx: guest "<root>:\..." then maps to `dir` (fs.cpp).
 std::filesystem::path UserDataDir();
+std::mutex& ContentMutationLock();
+bool HasOpenSave();
 void MountContentRoot(const std::string& root, const std::filesystem::path& dir);
 bool UnmountContentRoot(const std::string& root);
 
