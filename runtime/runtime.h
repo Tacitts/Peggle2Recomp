@@ -179,6 +179,7 @@ void StartWatchdog(int periodSeconds);
 
 void InitImports(const uint8_t* xexFile, size_t xexSize);   // fills IAT + variable slots
 bool IsHostControllerConnected(int hostIdx);                // input.cpp: true when host controller 0 or 1 is connected
+std::string HostControllerName(int hostIdx);                // input.cpp: display name of host controller 0 or 1
 bool IsPlayer2Connected();                                  // input.cpp: true when guest slot 1 has an active input
 void NotifyPlayer2SigninChanged(bool connected);            // xam.cpp: posts XN_SYS_SIGNINCHANGED (0x3 / 0x1)
 
