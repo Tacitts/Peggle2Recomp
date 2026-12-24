@@ -484,21 +484,27 @@ namespace
     // Borderless fullscreen on the window's monitor (F11 or Alt+Enter); the game is unaware.
     void ToggleFullscreen(HWND hwnd)
     {
+        LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        LONG_PTR visBit = curStyle & WS_VISIBLE;
         if (!g_fullscreen)
         {
             GetWindowRect(hwnd, &g_windowedRect);
-            g_windowedStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            g_windowedStyle = curStyle;
             MONITORINFO mi{ sizeof(mi) };
             GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
-            SetWindowLongPtrW(hwnd, GWL_STYLE, (g_windowedStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, ((curStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP) | visBit);
             SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                          mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
         }
         else
         {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, g_windowedStyle);
+            // Preserve current WS_VISIBLE: if ToggleFullscreen ran at startup before ShowWindow,
+            // g_windowedStyle lacked WS_VISIBLE and restoring it verbatim hid the window from DWM.
+            LONG_PTR restoreStyle = (g_windowedStyle ? g_windowedStyle : LONG_PTR(WS_OVERLAPPEDWINDOW)) | visBit;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restoreStyle);
+            UINT flags = SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER | (visBit ? SWP_SHOWWINDOW : 0u);
             SetWindowPos(hwnd, nullptr, g_windowedRect.left, g_windowedRect.top, g_windowedRect.right - g_windowedRect.left,
-                         g_windowedRect.bottom - g_windowedRect.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
+                         g_windowedRect.bottom - g_windowedRect.top, flags);
         }
         g_fullscreen = !g_fullscreen;
         if (!GetSettings().mouseAim) ShowCursor(g_fullscreen ? FALSE : TRUE);   // the pointer aims: keep it
