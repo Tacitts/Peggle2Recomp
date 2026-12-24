@@ -180,13 +180,13 @@ namespace
         // Bottom-left: (B) BACK
         if (px >= 45.0f && px <= 268.0f && py >= 652.0f && py <= 706.0f)
             return { DuelSettingsHitKind::Back, -1, { 45.0f, 652.0f, 268.0f, 706.0f, 24.0f } };
-        // Left / right carousel scroll arrows (only when visible)
+        // Left / right carousel scroll arrows (only when visible; tight triangle bounds)
         if (g_duelCanScrollLeft.load(std::memory_order_relaxed) &&
-            px >= 218.0f && px <= 263.0f && py >= 260.0f && py <= 360.0f)
-            return { DuelSettingsHitKind::ArrowLeft, -1, { 218.0f, 268.0f, 263.0f, 354.0f, 10.0f } };
+            px >= 232.0f && px <= 266.0f && py >= 268.0f && py <= 354.0f)
+            return { DuelSettingsHitKind::ArrowLeft, -1, { 241.0f, 278.0f, 260.0f, 344.0f, 0.0f } };
         if (g_duelCanScrollRight.load(std::memory_order_relaxed) &&
-            px >= 1079.0f && px <= 1126.0f && py >= 260.0f && py <= 360.0f)
-            return { DuelSettingsHitKind::ArrowRight, -1, { 1079.0f, 268.0f, 1126.0f, 354.0f, 10.0f } };
+            px >= 1079.0f && px <= 1113.0f && py >= 268.0f && py <= 354.0f)
+            return { DuelSettingsHitKind::ArrowRight, -1, { 1085.0f, 278.0f, 1104.0f, 344.0f, 0.0f } };
         // 5 visible level cards
         static constexpr LobbyRect kSlots[5] = {
             { 274.0f, 232.0f,  424.0f, 365.0f, 10.0f },
@@ -773,14 +773,35 @@ PPC_FUNC(sub_8227CCF8)
     uint64_t now = peggle2::plat::TickMs();
     g_mpLobbyTime.store(now, std::memory_order_relaxed);
     g_duelSessionActive.store(true, std::memory_order_relaxed);
+    auto isDialogOpen = [&](uint32_t dlg) -> bool {
+        if (!dlg) return false;
+        uint32_t vt = SLoad32(dlg);
+        uint32_t fn = vt ? SLoad32(vt + 4) : 0;
+        if (!fn) return false;
+        PPCContext dc = ctx;
+        dc.r1.u64 = ctx.r1.u64 - 0x400;
+        dc.r3.u64 = dlg;
+        CallGuest(dc, fn);   // Dialog::IsOpen()
+        return (dc.r3.u32 & 0xFF) != 0;
+    };
+
     uint8_t entering = SLoad8(self + 29);
     uint8_t leaving = SLoad8(self + 28);
-    uint32_t modal = SLoad32(self + 48);
+    bool anyModal = (SLoad32(self + 48) != 0) || isDialogOpen(SLoad32(self + 44));
+    uint32_t arrAll = SLoad32(self + 68);
+    if (!anyModal && arrAll)
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            uint32_t pi = SLoad32(arrAll + uint32_t(i) * 4);
+            if (pi && isDialogOpen(SLoad32(pi + 24))) { anyModal = true; break; }
+        }
+    }
     uint32_t state = SLoad32(self + 92);
     uint32_t lobbyData = SLoad32(self + 104);
     uint32_t readyPhase = lobbyData ? SLoad32(lobbyData + 304) : 0;   // 0..2 = interactive lobby, 3 = starting/curtains
     int view = 0;
-    if (modal == 0 && entering == 0 && leaving == 0 && readyPhase < 3)
+    if (!anyModal && entering == 0 && leaving == 0 && readyPhase < 3)
     {
         if (state == 2)
         {
@@ -1399,9 +1420,12 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     else if (duelSettings && MouseAimOwnsAim())
     {
         DuelSettingsHit hit = HitTestDuelSettings(px, py);
+        bool showRim = (hit.kind != DuelSettingsHitKind::None &&
+                        hit.kind != DuelSettingsHitKind::ArrowLeft &&
+                        hit.kind != DuelSettingsHitKind::ArrowRight);
         {
             std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
-            g_lobbyHoverActive = (hit.kind != DuelSettingsHitKind::None);
+            g_lobbyHoverActive = showRim;
             g_lobbyHoverYellowFill = (hit.kind == DuelSettingsHitKind::Back);
             g_lobbyHoverRect = hit.rect;
         }
@@ -1526,11 +1550,11 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
             TryClickDuelSettings(px, py);
             return;
         }
-        if (adventure && t_dialogOK)
+        if ((adventure || MouseMultiplayerLobbyOpen()) && t_dialogOK)
         {
             // Send only A to the modal. Never dispatch a pointer press to
             // the second live tree beneath it, including the Back button.
-            if (InBackButton(px, py) || (px >= 535 && px <= 745 && py >= 592 && py <= 665))
+            if ((adventure && InBackButton(px, py)) || (px >= 535 && px <= 745 && py >= 592 && py <= 665))
                 g_clickTap = true;
             return;
         }
