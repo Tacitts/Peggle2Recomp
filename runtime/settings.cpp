@@ -160,6 +160,11 @@ void LoadPortSettings()
     B("controls.mouse_aim_trajectory", s.mouseAimTrajectory);
     B("controls.hide_cursor_in_gameplay", s.hideCursorInGameplay);
     B("controls.confine_cursor", s.confineCursor);
+    int p1In = int(s.p1Inputs), p2In = int(s.p2Inputs);
+    I("controls.p1_inputs", p1In, 0, 31);
+    I("controls.p2_inputs", p2In, 0, 31);
+    s.p1Inputs = uint32_t(p1In);
+    s.p2Inputs = uint32_t(p2In);
     B("extras.achievement_popups", s.achievementPopups);
     B("extras.popup_icon", s.popupIcon);
     S("extras.popup_sound", s.popupSound);
@@ -198,7 +203,9 @@ bool SavePortSettings()
     o << "deadzone = " << s.deadzone << "\ninvert_lx = " << b(s.invertLX) << "\ninvert_ly = " << b(s.invertLY)
       << "\ninvert_rx = " << b(s.invertRX) << "\ninvert_ry = " << b(s.invertRY) << "\nmouse_aim = " << b(s.mouseAim)
       << "\nmouse_aim_trajectory = " << b(s.mouseAimTrajectory) << "\nhide_cursor_in_gameplay = " << b(s.hideCursorInGameplay)
-      << "\nconfine_cursor = " << b(s.confineCursor) << "\n\n";
+      << "\nconfine_cursor = " << b(s.confineCursor)
+      << "\np1_inputs = " << s.p1Inputs
+      << "\np2_inputs = " << s.p2Inputs << "\n\n";
     o << "[extras]\nachievement_popups = " << b(s.achievementPopups) << "\npopup_icon = " << b(s.popupIcon)
       << "\npopup_sound = \"" << s.popupSound << "\""
       << "\npopup_volume = " << s.popupVolume << "\nupdate_mode = " << s.updateMode

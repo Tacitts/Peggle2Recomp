@@ -31,6 +31,8 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <deque>
+#include <mutex>
 #include <numbers>
 #include <cstring>
 
@@ -56,6 +58,157 @@ namespace
     std::atomic<uint64_t> g_aimQueryTime{ 0 };
     std::atomic<uint32_t> g_mainWidget{ 0 };
     std::atomic<uint64_t> g_launcherTime{ 0 };
+    std::atomic<uint64_t> g_mpLobbyTime{ 0 };
+    std::atomic<uint64_t> g_mpLobbyMainSince{ 0 };
+    std::atomic<bool> g_duelSessionActive{ false };
+    std::atomic<int> g_activeTurnPlayer{ 0 };   // 0 = P1, 1 = P2 (from TurnManager::TickTurn 0x82253C70)
+    std::atomic<int> g_mpLobbyView{ 0 };   // 0 = none/modal, 2 = main lobby, 3 = duel settings
+    std::atomic<bool> g_mpLobbyCanStart{ false };
+    std::atomic<bool> g_mpLobbyP1Locked{ false };
+    std::atomic<int> g_mpLobbyPendingCard{ -1 };
+    std::atomic<int> g_mpLobbyPendingRelock{ -1 };
+    std::atomic<int> g_mpLobbyHoverCard{ -1 };
+    std::atomic<uint64_t> g_mpLobbyHoverMove{ 0 };
+    // Duel Settings (state == 3) mouse state:
+    std::atomic<bool> g_duelCanScrollLeft{ false };
+    std::atomic<bool> g_duelCanScrollRight{ true };
+    std::atomic<bool> g_duelSettingsBack{ false };
+    std::atomic<int> g_duelSettingsLevelAction{ 0 };   // 0 = none, 1..5 = visible slot 0..4, 10 = left arrow, 11 = right arrow
+    std::atomic<int> g_duelDragSlider{ -1 };
+    std::atomic<float> g_duelDragX{ 0.0f };
+    std::atomic<bool> g_duelDragActive{ false };
+    struct LobbyRect { float x0 = 0, y0 = 0, x1 = 0, y1 = 0, radius = 14.0f; };
+    std::mutex g_lobbyHoverLock;
+    bool g_lobbyHoverActive = false;
+    bool g_lobbyHoverYellowFill = false;
+    LobbyRect g_lobbyHoverRect{};
+    std::mutex g_lobbyPulseLock;
+    std::deque<uint16_t> g_lobbyPulseQueue;
+    uint16_t g_lobbyPulseCurrent = 0;
+    int g_lobbyPulseTicks = 0;
+
+    enum class LobbyHitKind { None, Back, Costume, Start, Settings, Card };
+    struct LobbyHit
+    {
+        LobbyHitKind kind = LobbyHitKind::None;
+        int cardIdx = -1;
+        LobbyRect rect{};
+    };
+
+    enum class DuelSettingsHitKind { None, Back, LevelSlot, ArrowLeft, ArrowRight, Slider };
+    struct DuelSettingsHit
+    {
+        DuelSettingsHitKind kind = DuelSettingsHitKind::None;
+        int index = -1;
+        LobbyRect rect{};
+    };
+
+    bool MultiplayerLobbyMainView()
+    {
+        uint64_t t = g_mpLobbyTime.load(std::memory_order_relaxed);
+        return t != 0 && peggle2::plat::TickMs() - t < 80 && g_mpLobbyView.load(std::memory_order_relaxed) == 2;
+    }
+
+    bool MultiplayerDuelSettingsView()
+    {
+        uint64_t t = g_mpLobbyTime.load(std::memory_order_relaxed);
+        return t != 0 && peggle2::plat::TickMs() - t < 80 && g_mpLobbyView.load(std::memory_order_relaxed) == 3;
+    }
+
+    void QueueLobbyPulse(uint16_t button)
+    {
+        std::lock_guard<std::mutex> lk(g_lobbyPulseLock);
+        g_lobbyPulseQueue.clear();
+        g_lobbyPulseCurrent = 0;
+        g_lobbyPulseTicks = 0;
+        g_lobbyPulseQueue.push_back(button);
+    }
+
+    LobbyHit HitTestMultiplayerLobby(float px, float py)
+    {
+        // Bottom-left: (B) BACK (same position as How to Play Back: 45..266, 652..706)
+        if (px >= 45.0f && px <= 266.0f && py >= 652.0f && py <= 706.0f)
+            return { LobbyHitKind::Back, -1, { 45.0f, 652.0f, 266.0f, 706.0f, 24.0f } };
+        // Bottom-left: (Y) CHANGE COSTUME
+        if (px >= 318.0f && px <= 537.0f && py >= 652.0f && py <= 706.0f)
+            return { LobbyHitKind::Costume, -1, { 318.0f, 652.0f, 537.0f, 706.0f, 24.0f } };
+        // Center top: (START) PRESS TO START (only active when both players are ready)
+        if (g_mpLobbyCanStart.load(std::memory_order_relaxed) &&
+            px >= 529.0f && px <= 745.0f && py >= 205.0f && py <= 261.0f)
+            return { LobbyHitKind::Start, -1, { 529.0f, 205.0f, 745.0f, 261.0f, 14.0f } };
+        // Center bottom: (RB) SETTINGS
+        if (px >= 509.0f && px <= 700.0f && py >= 446.0f && py <= 496.0f)
+            return { LobbyHitKind::Settings, -1, { 509.0f, 446.0f, 700.0f, 496.0f, 14.0f } };
+
+        // Top row: character cards (6 in vanilla, 8 with Magical Masters DLC).
+        // Internal master indices put Random (?) at 0 and the masters at 1..N-1, while the
+        // UI draws them left-to-right as [1, 2, ..., N-1, 0].
+        if (MagicalMastersSessionActive())
+        {
+            if (px >= 238.0f && px < 1042.0f && py >= 50.0f && py <= 178.0f)
+            {
+                int slot = std::clamp(int((px - 238.0f) / 100.5f), 0, 7);
+                int masterIdx = (slot + 1) % 8;
+                float x0 = 238.0f + slot * 100.5f + 3.0f;
+                return { LobbyHitKind::Card, masterIdx, { x0, 50.0f, x0 + 94.5f, 178.0f, 14.0f } };
+            }
+        }
+        else
+        {
+            static constexpr LobbyRect kCards[6] = {
+                { 265.0f, 62.0f,  375.0f, 182.0f, 16.0f },   // slot 0: Bjorn (masterIdx 1)
+                { 392.0f, 55.0f,  499.0f, 175.0f, 16.0f },   // slot 1: Jeffrey (masterIdx 2)
+                { 516.0f, 48.0f,  623.0f, 168.0f, 16.0f },   // slot 2: Berg (masterIdx 3)
+                { 651.0f, 48.0f,  758.0f, 168.0f, 16.0f },   // slot 3: Gnorman (masterIdx 4)
+                { 781.0f, 55.0f,  888.0f, 175.0f, 16.0f },   // slot 4: Luna (masterIdx 5)
+                { 905.0f, 62.0f, 1015.0f, 182.0f, 16.0f },   // slot 5: Random ? (masterIdx 0)
+            };
+            for (int i = 0; i < 6; i++)
+            {
+                if (px >= kCards[i].x0 && px <= kCards[i].x1 && py >= kCards[i].y0 && py <= kCards[i].y1)
+                    return { LobbyHitKind::Card, (i + 1) % 6, kCards[i] };
+            }
+        }
+        return {};
+    }
+
+    constexpr float kDuelSliderMinX = 561.0f;
+    constexpr float kDuelSliderMaxX = 878.0f;
+
+    DuelSettingsHit HitTestDuelSettings(float px, float py)
+    {
+        // Bottom-left: (B) BACK
+        if (px >= 45.0f && px <= 268.0f && py >= 652.0f && py <= 706.0f)
+            return { DuelSettingsHitKind::Back, -1, { 45.0f, 652.0f, 268.0f, 706.0f, 24.0f } };
+        // Left / right carousel scroll arrows (only when visible)
+        if (g_duelCanScrollLeft.load(std::memory_order_relaxed) &&
+            px >= 218.0f && px <= 263.0f && py >= 260.0f && py <= 360.0f)
+            return { DuelSettingsHitKind::ArrowLeft, -1, { 218.0f, 268.0f, 263.0f, 354.0f, 10.0f } };
+        if (g_duelCanScrollRight.load(std::memory_order_relaxed) &&
+            px >= 1079.0f && px <= 1126.0f && py >= 260.0f && py <= 360.0f)
+            return { DuelSettingsHitKind::ArrowRight, -1, { 1079.0f, 268.0f, 1126.0f, 354.0f, 10.0f } };
+        // 5 visible level cards
+        static constexpr LobbyRect kSlots[5] = {
+            { 274.0f, 232.0f,  424.0f, 365.0f, 10.0f },
+            { 437.0f, 232.0f,  586.0f, 365.0f, 10.0f },
+            { 599.0f, 232.0f,  749.0f, 365.0f, 10.0f },
+            { 760.0f, 232.0f,  910.0f, 365.0f, 10.0f },
+            { 920.0f, 232.0f, 1070.0f, 365.0f, 10.0f },
+        };
+        for (int i = 0; i < 5; i++)
+        {
+            if (px >= kSlots[i].x0 && px <= kSlots[i].x1 && py >= kSlots[i].y0 && py <= kSlots[i].y1)
+                return { DuelSettingsHitKind::LevelSlot, i, kSlots[i] };
+        }
+        // 4 sliders: Shot Clock, # of Rounds, Green Pegs, Orange Pegs
+        static constexpr float kSliderY[4] = { 435.0f, 469.0f, 502.0f, 535.0f };
+        for (int i = 0; i < 4; i++)
+        {
+            if (px >= 546.0f && px <= 892.0f && std::fabs(py - kSliderY[i]) <= 16.0f)
+                return { DuelSettingsHitKind::Slider, i, { 552.0f, kSliderY[i] - 15.0f, 886.0f, kSliderY[i] + 15.0f, 10.0f } };
+        }
+        return {};
+    }
     // Set by the handlers that actually received the current pointer move.
     thread_local bool t_settingsMenu = false, t_howToPlay = false;
     thread_local bool t_adventure = false, t_dialogOK = false;
@@ -197,12 +350,80 @@ bool MouseAimBackDown()
     if (!GetSettings().mouseAim) return false;
     // Never send B on right-click during live gameplay or in-level results/Try Again overlays
     // (where right-click is speed-up during play and overlays should require clicking a button).
-    if (MouseGameplayActive())
+    if (MouseGameplayActive() || MultiplayerLobbyMainView() || MultiplayerDuelSettingsView())
     {
         g_rightTapped.store(false);
         return false;
     }
     return g_rightButton.load() || g_rightTapped.exchange(false);
+}
+
+bool MouseMultiplayerLobbyOpen()
+{
+    uint64_t t = g_mpLobbyTime.load(std::memory_order_relaxed);
+    return t != 0 && peggle2::plat::TickMs() - t < 250;
+}
+
+bool MouseDuelSessionActive()
+{
+    return g_duelSessionActive.load(std::memory_order_relaxed);
+}
+
+bool MouseLobbyHoverRect(float& x0, float& y0, float& x1, float& y1, float& radius, bool& yellowFill)
+{
+    bool mainView = MultiplayerLobbyMainView();
+    bool duelView = MultiplayerDuelSettingsView();
+    if (!mainView && !duelView) return false;
+    if (mainView)
+    {
+        uint64_t since = g_mpLobbyMainSince.load(std::memory_order_relaxed);
+        if (!since || peggle2::plat::TickMs() - since < 480) return false;
+    }
+    std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
+    if (!g_lobbyHoverActive) return false;
+    x0 = g_lobbyHoverRect.x0;
+    y0 = g_lobbyHoverRect.y0;
+    x1 = g_lobbyHoverRect.x1;
+    y1 = g_lobbyHoverRect.y1;
+    radius = g_lobbyHoverRect.radius;
+    yellowFill = g_lobbyHoverYellowFill;
+    return true;
+}
+
+void MouseLobbyStaticButtons(bool& showSettings, bool& showStart, float& alpha)
+{
+    showSettings = false;
+    showStart = false;
+    alpha = 0.0f;
+    if (!MultiplayerLobbyMainView()) return;
+    uint64_t since = g_mpLobbyMainSince.load(std::memory_order_relaxed);
+    if (!since) return;
+    uint64_t elapsed = peggle2::plat::TickMs() - since;
+    // Wait for the stone lobby panel to finish sliding in (~480 ms), then fade in smoothly.
+    if (elapsed < 480) return;
+    alpha = std::clamp(float(elapsed - 480) / 180.0f, 0.0f, 1.0f);
+    showSettings = true;
+    showStart = g_mpLobbyCanStart.load(std::memory_order_relaxed);
+}
+
+uint16_t MouseLobbyPulseButtons()
+{
+    std::lock_guard<std::mutex> lk(g_lobbyPulseLock);
+    if (g_lobbyPulseTicks > 0)
+    {
+        --g_lobbyPulseTicks;
+        // Hold for 2 polls, then release for 2 polls so consecutive steps edge-trigger cleanly.
+        return g_lobbyPulseTicks >= 2 ? g_lobbyPulseCurrent : 0;
+    }
+    if (g_lobbyPulseQueue.empty())
+    {
+        g_lobbyPulseCurrent = 0;
+        return 0;
+    }
+    g_lobbyPulseCurrent = g_lobbyPulseQueue.front();
+    g_lobbyPulseQueue.pop_front();
+    g_lobbyPulseTicks = 3;
+    return g_lobbyPulseCurrent;
 }
 
 // ---- Menus ----------------------------------------------------------------------------------
@@ -522,8 +743,358 @@ static uint32_t SLoad32(uint32_t a)
     if (entry.address != a) entry = { a, GuestReadable(a) ? Load32(a) : 0 };
     return entry.value;
 }
+static uint8_t SLoad8(uint32_t a)
+{
+    if (a < 0x10000) return 0;
+    return GuestReadable(a) ? Load8(a) : 0;
+}
 static float SLoadF(uint32_t a) { uint32_t u = SLoad32(a); float f; memcpy(&f, &u, 4); return f; }
 constexpr uint32_t kSpatialTreeVtable = 0x820DE540;
+
+// MultiplayerLobbyState::HandleEvent (0x8227CCF8): runs every frame while the Local Duel /
+// Multiplayer lobby is open. Tracks lobby presence (for gating the Player 2 slot), drives P1's
+// character selector directly (state == 2), and drives Duel Settings level cards/sliders (state == 3).
+PPC_FUNC_IMPL(__imp__sub_8227B1B0);   // CharacterSelector::SetReady(sel, ready)
+PPC_FUNC_IMPL(__imp__sub_8227B248);   // CharacterSelector::SetMasterIndex(sel, idx)
+PPC_FUNC_IMPL(__imp__sub_822183B8);   // DuelSettingsUI::UpdateLevelCarousel(ui)
+PPC_FUNC_IMPL(__imp__sub_82218928);   // DuelSettingsUI::UpdateSliderFocus(ui)
+PPC_FUNC_IMPL(__imp__sub_822189C0);   // DuelSettingsUI::UpdateSliderValue(ui)
+PPC_FUNC_IMPL(__imp__sub_82218F58);   // DuelSettingsUI::FocusLevelCarousel(ui)
+PPC_FUNC_IMPL(__imp__sub_82219040);   // DuelSettingsUI::UnfocusLevelCarousel(ui)
+PPC_FUNC_IMPL(__imp__sub_822190E0);   // DuelSettingsUI::UnfocusSliders(ui)
+PPC_FUNC_IMPL(__imp__sub_8227CCF8);
+PPC_FUNC(sub_8227CCF8)
+{
+    uint32_t self = ctx.r3.u32;
+    uint32_t ev = ctx.r4.u32;
+    uint32_t evType = ev ? SLoad32(ev + 4) : 0;   // capture BEFORE call clobbers ctx.r4!
+    __imp__sub_8227CCF8(ctx, base);
+    if (!self) return;
+    uint64_t now = peggle2::plat::TickMs();
+    g_mpLobbyTime.store(now, std::memory_order_relaxed);
+    g_duelSessionActive.store(true, std::memory_order_relaxed);
+    uint8_t entering = SLoad8(self + 29);
+    uint8_t leaving = SLoad8(self + 28);
+    uint32_t modal = SLoad32(self + 48);
+    uint32_t state = SLoad32(self + 92);
+    uint32_t lobbyData = SLoad32(self + 104);
+    uint32_t readyPhase = lobbyData ? SLoad32(lobbyData + 304) : 0;   // 0..2 = interactive lobby, 3 = starting/curtains
+    int view = 0;
+    if (modal == 0 && entering == 0 && leaving == 0 && readyPhase < 3)
+    {
+        if (state == 2)
+        {
+            view = 2;
+        }
+        else if (state == 3)
+        {
+            // DuelSettingsState+96: 0 = opening anim, 1..3 = interactive, 4..5 = closing anim.
+            uint32_t ds = SLoad32(self + 96);
+            uint32_t dsFocus = ds ? SLoad32(ds + 96) : 0;
+            if (dsFocus >= 1 && dsFocus <= 3) view = 3;
+        }
+    }
+    int prevView = g_mpLobbyView.exchange(view, std::memory_order_relaxed);
+    if (view == 2 && prevView != 2) g_mpLobbyMainSince.store(now, std::memory_order_relaxed);
+    else if (view != 2) g_mpLobbyMainSince.store(0, std::memory_order_relaxed);
+    int readyCount = 0;
+    if (view == 2)
+    {
+        uint32_t arr = SLoad32(self + 68);
+        if (arr)
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                uint32_t pi = SLoad32(arr + uint32_t(i) * 4);
+                if (pi && SLoad32(pi + 28) == 2) ++readyCount;
+            }
+        }
+    }
+    g_mpLobbyCanStart.store(view == 2 && readyCount >= 2, std::memory_order_relaxed);
+    if (view != 2)
+    {
+        g_mpLobbyP1Locked.store(false, std::memory_order_relaxed);
+        g_mpLobbyPendingCard.store(-1, std::memory_order_relaxed);
+        g_mpLobbyPendingRelock.store(-1, std::memory_order_relaxed);
+    }
+    if (view != 3)
+    {
+        g_duelSettingsBack.store(false, std::memory_order_relaxed);
+        g_duelSettingsLevelAction.store(0, std::memory_order_relaxed);
+        g_duelDragSlider.store(-1, std::memory_order_relaxed);
+        g_duelDragActive.store(false, std::memory_order_relaxed);
+    }
+
+    // Only drive UI state once per frame (on Update event type 2).
+    if (evType != 2) return;
+
+    if (view == 2)
+    {
+        uint32_t arr = SLoad32(self + 68);
+        uint32_t sel = arr ? SLoad32(arr) : 0;   // p0 IS P1's CharacterSelector
+        uint32_t selData = sel ? SLoad32(sel + 20) : 0;
+        if (!sel || !selData) return;
+
+        int curIdx = int(SLoad8(selData + 22));
+        uint32_t selState = SLoad32(sel + 28);   // 0 = unlocked/browsing, 1 = transitioning, 2 = locked
+        g_mpLobbyP1Locked.store(selState == 2, std::memory_order_relaxed);
+
+        auto callSetMaster = [&](int idx) {
+            PPCContext c = ctx;
+            c.r1.u64 = ctx.r1.u64 - 0x400;
+            c.r3.u64 = sel;
+            c.r4.u64 = uint32_t(idx);
+            __imp__sub_8227B248(c, base);
+        };
+        auto callSetReady = [&](uint32_t ready) {
+            PPCContext c = ctx;
+            c.r1.u64 = ctx.r1.u64 - 0x400;
+            c.r3.u64 = sel;
+            c.r4.u64 = ready;
+            __imp__sub_8227B1B0(c, base);
+        };
+
+        // 1. Complete a pending lock-in after jumping directly to a new character card.
+        int relock = g_mpLobbyPendingRelock.load(std::memory_order_relaxed);
+        if (relock >= 0 && selState == 0)
+        {
+            if (curIdx != relock)
+            {
+                callSetMaster(relock);
+                curIdx = int(SLoad8(selData + 22));
+            }
+            if (curIdx == relock)
+            {
+                g_mpLobbyPendingRelock.store(-1, std::memory_order_relaxed);
+                QueueLobbyPulse(0x1000);   // XINPUT_GAMEPAD_A (plays SFX & checks unlocks)
+            }
+            return;
+        }
+
+        // 2. Direct click on a character card: jump straight to it without D-pad dragging.
+        int pending = g_mpLobbyPendingCard.exchange(-1, std::memory_order_acq_rel);
+        if (pending >= 0)
+        {
+            if (selState == 2)
+            {
+                if (pending == curIdx)
+                {
+                    callSetReady(0);   // clicking the already-locked card unlocks it
+                }
+                else
+                {
+                    callSetReady(0);
+                    callSetMaster(pending);
+                    g_mpLobbyPendingRelock.store(pending, std::memory_order_relaxed);
+                }
+            }
+            else if (selState == 0)
+            {
+                if (pending != curIdx)
+                {
+                    callSetMaster(pending);
+                    curIdx = int(SLoad8(selData + 22));
+                }
+                if (curIdx == pending) QueueLobbyPulse(0x1000);
+                else g_mpLobbyPendingRelock.store(pending, std::memory_order_relaxed);
+            }
+            return;
+        }
+
+        // 3. Hovering a character card while unlocked snaps P1's highlight directly to that card.
+        static uint64_t s_appliedHoverMove = 0;
+        uint64_t hoverMove = g_mpLobbyHoverMove.load(std::memory_order_relaxed);
+        int hoverCard = g_mpLobbyHoverCard.load(std::memory_order_relaxed);
+        if (selState == 0 && hoverCard >= 0 && hoverMove != s_appliedHoverMove && MouseAimOwnsAim())
+        {
+            s_appliedHoverMove = hoverMove;
+            if (hoverCard != curIdx) callSetMaster(hoverCard);
+        }
+        return;
+    }
+
+    if (view == 3)
+    {
+        uint32_t ds = SLoad32(self + 96);   // DuelSettingsState*
+        if (!ds) return;
+        if (g_duelSettingsBack.exchange(false, std::memory_order_acq_rel))
+        {
+            Store8(ds + 105, 1);   // native Back action
+            return;
+        }
+        uint32_t mgr = SLoad32(ds + 28);
+        uint32_t ui = SLoad32(ds + 32);
+        if (!mgr || !ui) return;
+        uint32_t sel = SLoad32(mgr + 100);
+        if (!sel) return;
+        uint32_t mode = SLoad32(sel);
+        uint32_t modeCfg = SLoad32(sel + (mode + 1) * 4);
+        if (!modeCfg) return;
+
+        // Track whether the left/right carousel scroll arrows are actually visible.
+        uint32_t lvlBeginCur = SLoad32(mgr + mode * 32 + 36);
+        uint32_t lvlEndCur = SLoad32(mgr + mode * 32 + 40);
+        int lvlCountCur = (lvlEndCur > lvlBeginCur) ? int((lvlEndCur - lvlBeginCur) / 4) : 0;
+        int curLvlUi = int(SLoad32(ui + 252));
+        g_duelCanScrollLeft.store(curLvlUi > 0, std::memory_order_relaxed);
+        g_duelCanScrollRight.store(lvlCountCur > 0 && curLvlUi + 1 < lvlCountCur, std::memory_order_relaxed);
+
+        auto callUi = [&](void (*fn)(PPCContext&, uint8_t*)) {
+            PPCContext c = ctx;
+            c.r1.u64 = ctx.r1.u64 - 0x400;
+            c.r3.u64 = ui;
+            fn(c, base);
+        };
+        auto focusSection = [&](uint32_t targetSec) {
+            uint32_t curSec = SLoad32(ds + 96);
+            if (curSec == targetSec) return;
+            if (targetSec == 2)
+            {
+                if (curSec == 3) callUi(__imp__sub_822190E0);
+                callUi(__imp__sub_82218F58);
+                Store32(ds + 96, 2);
+            }
+            else if (targetSec == 3)
+            {
+                if (curSec == 2) callUi(__imp__sub_82219040);
+                callUi(__imp__sub_82218928);
+                Store32(ds + 96, 3);
+            }
+        };
+
+        // Level carousel click (visible slot 0..4 or left/right arrows).
+        int lvlAct = g_duelSettingsLevelAction.exchange(0, std::memory_order_acq_rel);
+        if (lvlAct != 0)
+        {
+            uint32_t lvlBegin = SLoad32(mgr + mode * 32 + 36);
+            uint32_t lvlEnd = SLoad32(mgr + mode * 32 + 40);
+            int lvlCount = (lvlEnd > lvlBegin) ? int((lvlEnd - lvlBegin) / 4) : 0;
+            if (lvlCount > 0)
+            {
+                focusSection(2);
+                int curLvl = int(SLoad32(ui + 252));
+                int curSlot = int(SLoad32(ui + 268));
+                int targetLvl = curLvl;
+                if (lvlAct >= 1 && lvlAct <= 5)
+                    targetLvl = std::clamp(curLvl - curSlot + (lvlAct - 1), 0, lvlCount - 1);
+                else if (lvlAct == 10)
+                    targetLvl = std::max(0, curLvl - 1);
+                else if (lvlAct == 11)
+                    targetLvl = std::min(lvlCount - 1, curLvl + 1);
+
+                // Step through sub_822183B8 so carousel slot pointers stay synced (instant in one frame).
+                while (curLvl != targetLvl)
+                {
+                    curLvl += (targetLvl > curLvl) ? 1 : -1;
+                    Store32(modeCfg, uint32_t(curLvl));
+                    callUi(__imp__sub_822183B8);
+                }
+            }
+            return;
+        }
+
+        // Slider click or continuous drag (just like SettingsMenu).
+        int dragIdx = g_duelDragSlider.load(std::memory_order_relaxed);
+        if (dragIdx >= 0 && g_duelDragActive.load(std::memory_order_relaxed))
+        {
+            uint32_t slBegin = SLoad32(mgr + mode * 32 + 52);
+            uint32_t slEnd = SLoad32(mgr + mode * 32 + 56);
+            int slCount = (slEnd > slBegin) ? int((slEnd - slBegin) / 48) : 0;
+            if (dragIdx < slCount)
+            {
+                uint32_t slDef = slBegin + uint32_t(dragIdx) * 48;
+                uint32_t stBegin = SLoad32(slDef + 32);
+                uint32_t stEnd = SLoad32(slDef + 36);
+                int stepCount = (stEnd > stBegin) ? int((stEnd - stBegin) / 32) : 0;
+                if (stepCount > 1)
+                {
+                    focusSection(3);
+                    if (int(SLoad32(modeCfg + 4)) != dragIdx)
+                    {
+                        Store32(modeCfg + 4, uint32_t(dragIdx));
+                        callUi(__imp__sub_82218928);
+                    }
+                    float mx = g_duelDragX.load(std::memory_order_relaxed);
+                    float t = std::clamp((mx - kDuelSliderMinX) / (kDuelSliderMaxX - kDuelSliderMinX), 0.0f, 1.0f);
+                    int newStep = int(std::lround(t * float(stepCount - 1)));
+                    uint32_t valAddr = modeCfg + uint32_t(dragIdx + 2) * 4;
+                    if (int(SLoad32(valAddr)) != newStep)
+                    {
+                        Store32(valAddr, uint32_t(newStep));
+                        callUi(__imp__sub_822189C0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+static bool TryClickDuelSettings(float px, float py)
+{
+    DuelSettingsHit hit = HitTestDuelSettings(px, py);
+    switch (hit.kind)
+    {
+    case DuelSettingsHitKind::Back:
+        g_duelSettingsBack.store(true, std::memory_order_release);
+        Log("[mouse] duel settings click at %.0f,%.0f: Back", px, py);
+        return true;
+    case DuelSettingsHitKind::ArrowLeft:
+        g_duelSettingsLevelAction.store(10, std::memory_order_release);
+        Log("[mouse] duel settings click at %.0f,%.0f: Level Left", px, py);
+        return true;
+    case DuelSettingsHitKind::ArrowRight:
+        g_duelSettingsLevelAction.store(11, std::memory_order_release);
+        Log("[mouse] duel settings click at %.0f,%.0f: Level Right", px, py);
+        return true;
+    case DuelSettingsHitKind::LevelSlot:
+        g_duelSettingsLevelAction.store(hit.index + 1, std::memory_order_release);
+        Log("[mouse] duel settings click at %.0f,%.0f: Level Slot %d", px, py, hit.index);
+        return true;
+    case DuelSettingsHitKind::Slider:
+        g_duelDragX.store(px, std::memory_order_relaxed);
+        g_duelDragSlider.store(hit.index, std::memory_order_relaxed);
+        g_duelDragActive.store(true, std::memory_order_release);
+        Log("[mouse] duel settings click at %.0f,%.0f: Slider %d", px, py, hit.index);
+        return true;
+    case DuelSettingsHitKind::None:
+        break;
+    }
+    Log("[mouse] duel settings click at %.0f,%.0f: ignored (empty space)", px, py);
+    return false;
+}
+
+static bool TryClickMultiplayerLobby(float px, float py)
+{
+    LobbyHit hit = HitTestMultiplayerLobby(px, py);
+    switch (hit.kind)
+    {
+    case LobbyHitKind::Back:
+        QueueLobbyPulse(0x2000);   // XINPUT_GAMEPAD_B
+        Log("[mouse] lobby click at %.0f,%.0f: Back (B)", px, py);
+        return true;
+    case LobbyHitKind::Costume:
+        QueueLobbyPulse(0x8000);   // XINPUT_GAMEPAD_Y
+        Log("[mouse] lobby click at %.0f,%.0f: Change Costume (Y)", px, py);
+        return true;
+    case LobbyHitKind::Start:
+        QueueLobbyPulse(0x0010);   // XINPUT_GAMEPAD_START
+        Log("[mouse] lobby click at %.0f,%.0f: Press to Start (Start)", px, py);
+        return true;
+    case LobbyHitKind::Settings:
+        QueueLobbyPulse(0x0200);   // XINPUT_GAMEPAD_RIGHT_SHOULDER
+        Log("[mouse] lobby click at %.0f,%.0f: Settings (RB)", px, py);
+        return true;
+    case LobbyHitKind::Card:
+        g_mpLobbyPendingRelock.store(-1, std::memory_order_relaxed);
+        g_mpLobbyPendingCard.store(hit.cardIdx, std::memory_order_release);
+        Log("[mouse] lobby click at %.0f,%.0f: select character %d", px, py, hit.cardIdx);
+        return true;
+    case LobbyHitKind::None:
+        break;
+    }
+    Log("[mouse] lobby click at %.0f,%.0f: ignored (empty space)", px, py);
+    return false;
+}
 
 // Hit regions: RectSpatial (vtable 0x820D7B70; x, y, w, h at +4..+16, bounds x0, x1, y0, y1 at
 // +20..+32), tested by RectSpatial::Contains (0x8225C560, f1 = x, f2 = y).
@@ -606,6 +1177,7 @@ static bool MainMenuButtonBounds(float x, float y, float w, float h, Bounds& b)
     {
         if (w == button.w && h == button.h && x == button.x && y == button.y)
         {
+            g_duelSessionActive.store(false, std::memory_order_relaxed);
             b = button.hit;
             return true;
         }
@@ -798,8 +1370,52 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     }
 
     bool areaNav = !aiming && widget && AreaNavActive();
+    if (areaNav || t_adventure) g_duelSessionActive.store(false, std::memory_order_relaxed);
     AreaNavUpdateHover(px, py, areaNav && MouseAimOwnsAim());
     bool suppressAreaHover = areaNav && AreaNavSuppressHover(moves);
+
+    bool mpLobby = !aiming && widget && MultiplayerLobbyMainView() && !OverlayOpen();
+    bool duelSettings = !aiming && widget && MultiplayerDuelSettingsView() && !OverlayOpen();
+    if (duelSettings && g_duelDragActive.load(std::memory_order_relaxed))
+        g_duelDragX.store(px, std::memory_order_relaxed);
+    if (mpLobby && MouseAimOwnsAim())
+    {
+        LobbyHit hit = HitTestMultiplayerLobby(px, py);
+        // Character cards already show P1's native blue selection glow while browsing;
+        // only draw the subtle hover rim on cards when P1 is locked, or on buttons.
+        bool showRim = (hit.kind != LobbyHitKind::None) &&
+                       (hit.kind != LobbyHitKind::Card || g_mpLobbyP1Locked.load(std::memory_order_relaxed));
+        {
+            std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
+            g_lobbyHoverActive = showRim;
+            g_lobbyHoverYellowFill = (hit.kind == LobbyHitKind::Back || hit.kind == LobbyHitKind::Costume);
+            g_lobbyHoverRect = hit.rect;
+        }
+        int prevCard = g_mpLobbyHoverCard.exchange(hit.kind == LobbyHitKind::Card ? hit.cardIdx : -1,
+                                                   std::memory_order_relaxed);
+        if (hit.kind == LobbyHitKind::Card && (moves != sentMove || prevCard != hit.cardIdx))
+            g_mpLobbyHoverMove.store(moves, std::memory_order_relaxed);
+    }
+    else if (duelSettings && MouseAimOwnsAim())
+    {
+        DuelSettingsHit hit = HitTestDuelSettings(px, py);
+        {
+            std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
+            g_lobbyHoverActive = (hit.kind != DuelSettingsHitKind::None);
+            g_lobbyHoverYellowFill = (hit.kind == DuelSettingsHitKind::Back);
+            g_lobbyHoverRect = hit.rect;
+        }
+        g_mpLobbyHoverCard.store(-1, std::memory_order_relaxed);
+    }
+    else
+    {
+        {
+            std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
+            g_lobbyHoverActive = false;
+            g_lobbyHoverYellowFill = false;
+        }
+        g_mpLobbyHoverCard.store(-1, std::memory_order_relaxed);
+    }
 
     // Recheck when the pointer is still so a newly opened or animated menu can
     // highlight the button underneath it. A pending click always refreshes hover first.
@@ -829,7 +1445,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         g_treeCount = 0;   // collected again by this move
         CallWidget(ctx, base, sub_8226C4A8, widget, sentX, sentY, 0);
         g_helpBackHovered = t_howToPlay && InBackButton(sentX, sentY);
-        g_menuTargets = t_settingsMenu || t_howToPlay || TargetHovered() || AnyTargets();
+        g_menuTargets = t_settingsMenu || t_howToPlay || MultiplayerLobbyMainView() || MultiplayerDuelSettingsView() || TargetHovered() || AnyTargets();
         lastProbeTime = now;
     }
 
@@ -900,6 +1516,16 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         waitingPress = 0;
         transitionUntil = 0;
         sentPresses = presses;
+        if (!aiming && widget && MultiplayerLobbyMainView())
+        {
+            TryClickMultiplayerLobby(px, py);
+            return;
+        }
+        if (!aiming && widget && MultiplayerDuelSettingsView())
+        {
+            TryClickDuelSettings(px, py);
+            return;
+        }
         if (adventure && t_dialogOK)
         {
             // Send only A to the modal. Never dispatch a pointer press to
@@ -932,6 +1558,8 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     if (releases != sentReleases && !(pressPending && pointerClick))
     {
         sentReleases = releases;
+        g_duelDragActive.store(false, std::memory_order_release);
+        g_duelDragSlider.store(-1, std::memory_order_relaxed);
         if (pointerClick && widget)
         {
             CallWidget(ctx, base, sub_8226C3F8, widget, sentX, sentY, 1);
@@ -981,6 +1609,24 @@ bool MouseCursorHiddenForGameplay()
     return peggle2::plat::TickMs() - g_launcherTime.load() < 250 && !g_menuTargets.load();
 }
 
+// TurnManager::TickTurn (0x82253C70): runs every frame during gameplay.
+// +36..+40 = std::vector<Player*>, +56 = active player index (0 = P1, 1 = P2).
+PPC_FUNC_IMPL(__imp__sub_82253C70);
+PPC_FUNC(sub_82253C70)
+{
+    uint32_t self = ctx.r3.u32;
+    if (self)
+    {
+        uint32_t begin = SLoad32(self + 36);
+        uint32_t end = SLoad32(self + 40);
+        uint32_t count = (end > begin) ? (end - begin) / 4 : 0;
+        uint32_t idx = SLoad32(self + 56);
+        if (count >= 1 && idx < count)
+            g_activeTurnPlayer.store(int(idx), std::memory_order_relaxed);
+    }
+    __imp__sub_82253C70(ctx, base);
+}
+
 // The shared "return 0" function: also the local input source's absolute-aim query.
 PPC_FUNC_IMPL(__imp__sub_823C2A78);
 PPC_FUNC(sub_823C2A78)
@@ -996,8 +1642,11 @@ PPC_FUNC(sub_823C2A78)
         // the Try Again screen and blocks menu hit-testing.
         bool hasAimDots = shooter && Load32(shooter + 1800) != Load32(shooter + 1804);
         bool readyToFire = hasAimDots && Load32(shooter + 528) == 3 && Load32(shooter + 1528) != 0;
-        if (readyToFire) g_aimQueryTime = peggle2::plat::TickMs();
-        if (hasAimDots && (readyToFire || !g_menuTargets.load()) && MouseAimOwnsAim())
+        int activePlayer = MouseDuelSessionActive() ? g_activeTurnPlayer.load(std::memory_order_relaxed) : 0;
+        uint32_t activeMask = (activePlayer == 1) ? GetSettings().p2Inputs : GetSettings().p1Inputs;
+        bool activeHasMouse = (activeMask & kInputMouse) != 0;
+        if (readyToFire && activeHasMouse) g_aimQueryTime = peggle2::plat::TickMs();
+        if (activeHasMouse && hasAimDots && (readyToFire || !g_menuTargets.load()) && MouseAimOwnsAim())
         {
             uint32_t out = ctx.r4.u32;
             if (out)

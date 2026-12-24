@@ -476,6 +476,48 @@ namespace
         Hint("Released while the game is in the background (Alt+Tab) or minimized.");
     }
 
+    void PlayersControls(Settings& s)
+    {
+        Hint("Assign input devices to Player 1 and Player 2 for Local Duel. Leave Player 2 empty for single-player.");
+        bool c1 = IsHostControllerConnected(0);
+        bool c2 = IsHostControllerConnected(1);
+
+        auto drawPlayer = [&](const char* title, const char* idPrefix, uint32_t& mine, uint32_t& other) {
+            ImGui::SeparatorText(title);
+            auto toggle = [&](const char* label, uint32_t bit, bool exclusive) {
+                bool on = (mine & bit) != 0;
+                std::string full = std::string(label) + "##" + idPrefix;
+                if (ImGui::Checkbox(full.c_str(), &on))
+                {
+                    if (on)
+                    {
+                        mine |= bit;
+                        if (exclusive) other &= ~bit;
+                    }
+                    else
+                    {
+                        mine &= ~bit;
+                    }
+                }
+            };
+            toggle("Mouse", kInputMouse, false);
+            ImGui::SameLine(ImGui::GetFontSize() * 11);
+            toggle("Keyboard (Key 1)", kInputKeyboard1, true);
+            ImGui::SameLine(ImGui::GetFontSize() * 23);
+            toggle("Keyboard (Key 2)", kInputKeyboard2, true);
+
+            std::string c1Label = c1 ? "Controller 1 (connected)" : "Controller 1 (not detected)";
+            std::string c2Label = c2 ? "Controller 2 (connected)" : "Controller 2 (not detected)";
+            toggle(c1Label.c_str(), kInputController1, true);
+            ImGui::SameLine(ImGui::GetFontSize() * 18);
+            toggle(c2Label.c_str(), kInputController2, true);
+        };
+
+        drawPlayer("Player 1", "p1", s.p1Inputs, s.p2Inputs);
+        drawPlayer("Player 2", "p2", s.p2Inputs, s.p1Inputs);
+        if (s.p1Inputs == 0) s.p1Inputs = kInputMouse | kInputKeyboard1;   // never leave P1 without any input
+    }
+
     void ControllerControls(Settings& s)
     {
         ImGui::SeparatorText("Stick");
@@ -631,6 +673,15 @@ namespace
                 g_captureShortcut = -1;
                 ImGui::BeginChild("c_keys", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
                 KeyboardControls(s);
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Players"))
+            {
+                g_captureRow = -1;
+                g_captureShortcut = -1;
+                ImGui::BeginChild("c_players", ImVec2(0, -footerH), ImGuiChildFlags_Borders);
+                PlayersControls(s);
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }
@@ -3204,7 +3255,11 @@ bool OverlayWantsFrame(const HudInfo& hud)
 #endif
     PollBackground();
     std::string title, detail;
-    return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || AreaNavActive() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
+    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0, lAlpha = 0;
+    bool lYellow = false, showSettings = false, showStart = false;
+    MouseLobbyStaticButtons(showSettings, showStart, lAlpha);
+    bool lobbyUi = showSettings || showStart || MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || lobbyUi || AreaNavActive() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
 static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hud)
@@ -3218,6 +3273,12 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
+    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0;
+    bool lYellow = false;
+    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    bool lobbyShowSettings = false, lobbyShowStart = false;
+    float lobbyHintAlpha = 0.0f;
+    if (!interactive && !starting) MouseLobbyStaticButtons(lobbyShowSettings, lobbyShowStart, lobbyHintAlpha);
     bool areaBar = !interactive && !starting && AreaNavActive();
     // How to Play draws Back outside its pointer tree. Outline it in the
     // same viewport as the game so the hover follows letterboxing and stretch.
@@ -3230,6 +3291,35 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
         auto* draw = ImGui::GetForegroundDrawList();
         draw->AddRect(lo, hi, IM_COL32(255, 191, 43, 90), 17 * sy, 0, 8 * sy);
         draw->AddRect(lo, hi, IM_COL32(255, 241, 165, 255), 17 * sy, 0, 3 * sy);
+    }
+    if ((lobbyShowSettings || lobbyShowStart) && lobbyHintAlpha > 0.01f)
+    {
+        float sx = width / 1280.0f, sy = height / 720.0f;
+        if (!GetSettings().stretch) sx = sy = std::min(sx, sy);
+        float left = (width - 1280 * sx) * 0.5f, top = (height - 720 * sy) * 0.5f;
+        auto* draw = ImGui::GetForegroundDrawList();
+        int fillA = int(std::lround(64.0f * lobbyHintAlpha));
+        int rimA = int(std::lround(135.0f * lobbyHintAlpha));
+        auto drawHint = [&](float x0, float y0, float x1, float y1, float r) {
+            ImVec2 lo(left + x0 * sx, top + y0 * sy), hi(left + x1 * sx, top + y1 * sy);
+            draw->AddRectFilled(lo, hi, IM_COL32(14, 34, 62, fillA), r * sy);
+            draw->AddRect(lo, hi, IM_COL32(140, 205, 245, rimA), r * sy, 0, 1.8f * sy);
+        };
+        if (lobbyShowSettings) drawHint(509.0f, 446.0f, 700.0f, 496.0f, 16.0f);
+        if (lobbyShowStart)    drawHint(529.0f, 205.0f, 745.0f, 261.0f, 16.0f);
+    }
+    if (lobbyHover)
+    {
+        float sx = width / 1280.0f, sy = height / 720.0f;
+        if (!GetSettings().stretch) sx = sy = std::min(sx, sy);
+        float left = (width - 1280 * sx) * 0.5f, top = (height - 720 * sy) * 0.5f;
+        ImVec2 lo(left + lx0 * sx, top + ly0 * sy), hi(left + lx1 * sx, top + ly1 * sy);
+        auto* draw = ImGui::GetForegroundDrawList();
+        // Clean white/sky-blue outer glow matching Peggle 2's native button hover glow (no yellow tint).
+        draw->AddRectFilled(lo, hi, IM_COL32(255, 255, 255, lYellow ? 26 : 34), lrad * sy);
+        draw->AddRect(lo, hi, IM_COL32(140, 220, 255, 55), lrad * sy, 0, 12.0f * sy);
+        draw->AddRect(lo, hi, IM_COL32(210, 245, 255, 115), lrad * sy, 0, 6.0f * sy);
+        draw->AddRect(lo, hi, IM_COL32(255, 255, 255, 240), lrad * sy, 0, 2.6f * sy);
     }
     if (areaBar) AreaNavDrawOverlay(width, height);
     if (starting) DrawLoading();
@@ -3252,8 +3342,14 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
+    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0;
+    bool lYellow = false;
+    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    bool lobbyShowSettings = false, lobbyShowStart = false;
+    float lobbyHintAlpha = 0.0f;
+    if (!interactive && !starting) MouseLobbyStaticButtons(lobbyShowSettings, lobbyShowStart, lobbyHintAlpha);
     bool areaBar = !interactive && !starting && AreaNavActive();
-    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !areaBar) return;
+    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !lobbyHover && !lobbyShowSettings && !lobbyShowStart && !areaBar) return;
     // The font follows the window's height (rebuilt once the GPU is done with the old one).
     float scale = std::clamp(float(height) / 720.0f, 0.75f, 3.0f);
     if (std::fabs(scale - g_fontScale) > 0.05f)
@@ -3290,8 +3386,14 @@ bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
+    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0;
+    bool lYellow = false;
+    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    bool lobbyShowSettings = false, lobbyShowStart = false;
+    float lobbyHintAlpha = 0.0f;
+    if (!interactive && !starting) MouseLobbyStaticButtons(lobbyShowSettings, lobbyShowStart, lobbyHintAlpha);
     bool areaBar = !interactive && !starting && AreaNavActive();
-    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !areaBar) return false;
+    if (!interactive && !starting && !hud.fps && !hud.perf && !popup && !helpBack && !lobbyHover && !lobbyShowSettings && !lobbyShowStart && !areaBar) return false;
     int ww = int(width), wh = int(height), dw = int(width), dh = int(height);
     if (g_sdlWin)
     {
