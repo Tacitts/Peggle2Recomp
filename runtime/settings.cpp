@@ -163,8 +163,29 @@ void LoadPortSettings()
     int p1In = int(s.p1Inputs), p2In = int(s.p2Inputs);
     I("controls.p1_inputs", p1In, 0, 31);
     I("controls.p2_inputs", p2In, 0, 31);
-    s.p1Inputs = uint32_t(p1In);
+    s.p1Inputs = p1In ? uint32_t(p1In) : uint32_t(kInputKeyboard1 | kInputMouse);
     s.p2Inputs = uint32_t(p2In);
+    // Older versions could give Key 1 back to P1 after it was assigned to P2.
+    // Keep P2's explicit bindings if P1 still has a usable alternative.
+    const uint32_t overlap = s.p1Inputs & s.p2Inputs & ~uint32_t(kInputMouse);
+    if (overlap)
+    {
+        const uint32_t usable = s.mouseAim ? ~0u : ~uint32_t(kInputMouse);
+        if (s.p1Inputs & ~overlap & usable)
+            s.p1Inputs &= ~overlap;
+        else
+        {
+            s.p2Inputs &= ~overlap;
+            if (!(s.p2Inputs & usable))
+            {
+                // Split the keyboard instead of assuming another controller exists.
+                uint32_t column = (s.p1Inputs & kInputKeyboard1) ? kInputKeyboard2 : kInputKeyboard1;
+                s.p1Inputs &= ~column;
+                s.p2Inputs |= column;
+            }
+        }
+        Log("[settings] resolved shared devices: P1 %d -> %u, P2 %d -> %u", p1In, s.p1Inputs, p2In, s.p2Inputs);
+    }
     B("extras.achievement_popups", s.achievementPopups);
     B("extras.popup_icon", s.popupIcon);
     S("extras.popup_sound", s.popupSound);

@@ -31,7 +31,6 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
-#include <deque>
 #include <mutex>
 #include <numbers>
 #include <cstring>
@@ -64,7 +63,9 @@ namespace
     std::atomic<int> g_activeTurnPlayer{ 0 };   // 0 = P1, 1 = P2 (from TurnManager::TickTurn 0x82253C70)
     std::atomic<int> g_mpLobbyView{ 0 };   // 0 = none/modal, 2 = main lobby, 3 = duel settings
     std::atomic<bool> g_mpLobbyCanStart{ false };
-    std::atomic<bool> g_mpLobbyP1Locked{ false };
+    std::atomic<bool> g_lobbyLocked{ false };
+    std::atomic<bool> g_p2Joined{ false };
+    std::atomic<int> g_lobbyPlayer{ 0 };
     std::atomic<int> g_mpLobbyPendingCard{ -1 };
     std::atomic<int> g_mpLobbyPendingRelock{ -1 };
     std::atomic<int> g_mpLobbyHoverCard{ -1 };
@@ -83,11 +84,10 @@ namespace
     bool g_lobbyHoverYellowFill = false;
     LobbyRect g_lobbyHoverRect{};
     std::mutex g_lobbyPulseLock;
-    std::deque<uint16_t> g_lobbyPulseQueue;
-    uint16_t g_lobbyPulseCurrent = 0;
-    int g_lobbyPulseTicks = 0;
+    struct LobbyPulse { uint16_t button = 0; int polls = 0; };
+    LobbyPulse g_lobbyPulses[2];
 
-    enum class LobbyHitKind { None, Back, Costume, Start, Settings, Card };
+    enum class LobbyHitKind { None, Back, Costume, Start, Settings, Card, Player1, Player2 };
     struct LobbyHit
     {
         LobbyHitKind kind = LobbyHitKind::None;
@@ -115,17 +115,29 @@ namespace
         return t != 0 && peggle2::plat::TickMs() - t < 80 && g_mpLobbyView.load(std::memory_order_relaxed) == 3;
     }
 
-    void QueueLobbyPulse(uint16_t button)
+    void QueueLobbyPulse(uint16_t button, int player = 0)
     {
         std::lock_guard<std::mutex> lk(g_lobbyPulseLock);
-        g_lobbyPulseQueue.clear();
-        g_lobbyPulseCurrent = 0;
-        g_lobbyPulseTicks = 0;
-        g_lobbyPulseQueue.push_back(button);
+        g_lobbyPulses[player] = { button, 2 };
+    }
+
+    void SelectLobbyPlayer(int player)
+    {
+        if (g_lobbyPlayer.exchange(player) == player) return;
+        g_mpLobbyPendingCard = g_mpLobbyPendingRelock = -1;
+        g_mpLobbyHoverCard = -1;
+        g_lobbyLocked = false;
     }
 
     LobbyHit HitTestMultiplayerLobby(float px, float py)
     {
+        if (MouseDuelSessionActive() && (GetSettings().p2Inputs & kInputMouse) && py >= 32 && py <= 605)
+        {
+            if (px >= 1070 && px <= 1260)
+                return { LobbyHitKind::Player2, -1, { 1070, 32, 1260, 605, 14 } };
+            if ((GetSettings().p1Inputs & kInputMouse) && px >= 20 && px <= 210)
+                return { LobbyHitKind::Player1, -1, { 20, 32, 210, 605, 14 } };
+        }
         // Bottom-left: (B) BACK (same position as How to Play Back: 45..266, 652..706)
         if (px >= 45.0f && px <= 266.0f && py >= 652.0f && py <= 706.0f)
             return { LobbyHitKind::Back, -1, { 45.0f, 652.0f, 266.0f, 706.0f, 24.0f } };
@@ -329,7 +341,7 @@ static bool Aiming() { return peggle2::plat::TickMs() - g_aimQueryTime.load() < 
 bool MouseAimFireDown()
 {
     if (!GetSettings().mouseAim) return false;
-    return g_clickAsA.load() || g_clickTap.exchange(false);
+    return g_clickTap.exchange(false) || g_clickAsA.load();
 }
 
 // Holding right click during gameplay (no menu up) holds X to speed up pegs and the bucket,
@@ -355,7 +367,7 @@ bool MouseAimBackDown()
         g_rightTapped.store(false);
         return false;
     }
-    return g_rightButton.load() || g_rightTapped.exchange(false);
+    return g_rightTapped.exchange(false) || g_rightButton.load();
 }
 
 bool MouseMultiplayerLobbyOpen()
@@ -367,6 +379,46 @@ bool MouseMultiplayerLobbyOpen()
 bool MouseDuelSessionActive()
 {
     return g_duelSessionActive.load(std::memory_order_relaxed);
+}
+
+int MouseInputPlayer()
+{
+    if (!MouseDuelSessionActive() || MouseMultiplayerLobbyOpen() || !MouseGameplayActive()) return 0;
+    return g_activeTurnPlayer.load(std::memory_order_relaxed);
+}
+
+// MultiplayerModeLocalDuelTypeStateController slots 7/8 own the whole session,
+// including the transition between the lobby and the board. No pointer probes needed.
+static void SetDuelSession(bool active)
+{
+    Log("[input] Local Duel %s", active ? "entered" : "exited");
+    g_duelSessionActive.store(active);
+    g_activeTurnPlayer.store(0);
+    g_mpLobbyTime.store(0);
+    g_mpLobbyView.store(0);
+    g_clickTap = g_clickAsA = false;
+    g_rightTapped = g_rightButton = false;
+    std::lock_guard<std::mutex> lk(g_lobbyPulseLock);
+    g_lobbyPulses[0] = g_lobbyPulses[1] = {};
+    g_p2Joined = false;
+    g_lobbyPlayer = 0;
+    g_lobbyLocked = false;
+    g_mpLobbyPendingCard = g_mpLobbyPendingRelock = -1;
+    g_mpLobbyHoverCard = -1;
+}
+
+PPC_FUNC_IMPL(__imp__sub_82283AB0);
+PPC_FUNC(sub_82283AB0)
+{
+    SetDuelSession(true);
+    __imp__sub_82283AB0(ctx, base);
+}
+
+PPC_FUNC_IMPL(__imp__sub_82283CB0);
+PPC_FUNC(sub_82283CB0)
+{
+    __imp__sub_82283CB0(ctx, base);
+    SetDuelSession(false);
 }
 
 bool MouseLobbyHoverRect(float& x0, float& y0, float& x1, float& y1, float& radius, bool& yellowFill)
@@ -406,24 +458,24 @@ void MouseLobbyStaticButtons(bool& showSettings, bool& showStart, float& alpha)
     showStart = g_mpLobbyCanStart.load(std::memory_order_relaxed);
 }
 
-uint16_t MouseLobbyPulseButtons()
+uint16_t MouseLobbyPulseButtons(int player)
 {
     std::lock_guard<std::mutex> lk(g_lobbyPulseLock);
-    if (g_lobbyPulseTicks > 0)
+    auto& pulse = g_lobbyPulses[player];
+    if (!pulse.polls) return 0;
+    if (!MultiplayerLobbyMainView() || !GetSettings().mouseAim)
     {
-        --g_lobbyPulseTicks;
-        // Hold for 2 polls, then release for 2 polls so consecutive steps edge-trigger cleanly.
-        return g_lobbyPulseTicks >= 2 ? g_lobbyPulseCurrent : 0;
-    }
-    if (g_lobbyPulseQueue.empty())
-    {
-        g_lobbyPulseCurrent = 0;
+        pulse = {};
         return 0;
     }
-    g_lobbyPulseCurrent = g_lobbyPulseQueue.front();
-    g_lobbyPulseQueue.pop_front();
-    g_lobbyPulseTicks = 3;
-    return g_lobbyPulseCurrent;
+    --pulse.polls;
+    return pulse.button;
+}
+
+int MouseLobbySelection(bool& joined)
+{
+    joined = g_p2Joined.load();
+    return g_lobbyPlayer.load();
 }
 
 // ---- Menus ----------------------------------------------------------------------------------
@@ -752,7 +804,7 @@ static float SLoadF(uint32_t a) { uint32_t u = SLoad32(a); float f; memcpy(&f, &
 constexpr uint32_t kSpatialTreeVtable = 0x820DE540;
 
 // MultiplayerLobbyState::HandleEvent (0x8227CCF8): runs every frame while the Local Duel /
-// Multiplayer lobby is open. Tracks lobby presence (for gating the Player 2 slot), drives P1's
+// Multiplayer lobby is open. Tracks lobby presence (for gating the Player 2 slot), drives the selected player's
 // character selector directly (state == 2), and drives Duel Settings level cards/sliders (state == 3).
 PPC_FUNC_IMPL(__imp__sub_8227B1B0);   // CharacterSelector::SetReady(sel, ready)
 PPC_FUNC_IMPL(__imp__sub_8227B248);   // CharacterSelector::SetMasterIndex(sel, idx)
@@ -772,7 +824,6 @@ PPC_FUNC(sub_8227CCF8)
     if (!self) return;
     uint64_t now = peggle2::plat::TickMs();
     g_mpLobbyTime.store(now, std::memory_order_relaxed);
-    g_duelSessionActive.store(true, std::memory_order_relaxed);
     auto isDialogOpen = [&](uint32_t dlg) -> bool {
         if (!dlg) return false;
         uint32_t vt = SLoad32(dlg);
@@ -834,7 +885,7 @@ PPC_FUNC(sub_8227CCF8)
     g_mpLobbyCanStart.store(view == 2 && readyCount >= 2, std::memory_order_relaxed);
     if (view != 2)
     {
-        g_mpLobbyP1Locked.store(false, std::memory_order_relaxed);
+        g_lobbyLocked = false;
         g_mpLobbyPendingCard.store(-1, std::memory_order_relaxed);
         g_mpLobbyPendingRelock.store(-1, std::memory_order_relaxed);
     }
@@ -852,13 +903,25 @@ PPC_FUNC(sub_8227CCF8)
     if (view == 2)
     {
         uint32_t arr = SLoad32(self + 68);
-        uint32_t sel = arr ? SLoad32(arr) : 0;   // p0 IS P1's CharacterSelector
+        // The second selector exists before join. Its local user index is -1
+        // until the game processes the P2 A press. Never edit an empty selector.
+        uint32_t second = arr ? SLoad32(arr + 4) : 0;
+        uint32_t data = second ? SLoad32(second + 20) : 0;
+        bool joined = data && SLoad32(data + 12) == 1;
+        bool p2Mouse = MouseDuelSessionActive() && (GetSettings().p2Inputs & kInputMouse);
+        if (!p2Mouse || (!joined && g_p2Joined.load())) SelectLobbyPlayer(0);
+        else if (joined && !(GetSettings().p1Inputs & kInputMouse)) SelectLobbyPlayer(1);
+        g_p2Joined = joined;
+        int player = g_lobbyPlayer.load();
+        if (player == 1 && !joined) return;
+        if (player == 0 && !(GetSettings().p1Inputs & kInputMouse)) return;
+        uint32_t sel = player == 1 ? second : (arr ? SLoad32(arr) : 0);
         uint32_t selData = sel ? SLoad32(sel + 20) : 0;
         if (!sel || !selData) return;
 
         int curIdx = int(SLoad8(selData + 22));
         uint32_t selState = SLoad32(sel + 28);   // 0 = unlocked/browsing, 1 = transitioning, 2 = locked
-        g_mpLobbyP1Locked.store(selState == 2, std::memory_order_relaxed);
+        g_lobbyLocked = selState == 2;
 
         auto callSetMaster = [&](int idx) {
             PPCContext c = ctx;
@@ -887,7 +950,7 @@ PPC_FUNC(sub_8227CCF8)
             if (curIdx == relock)
             {
                 g_mpLobbyPendingRelock.store(-1, std::memory_order_relaxed);
-                QueueLobbyPulse(0x1000);   // XINPUT_GAMEPAD_A (plays SFX & checks unlocks)
+                QueueLobbyPulse(0x1000, player);   // XINPUT_GAMEPAD_A (plays SFX & checks unlocks)
             }
             return;
         }
@@ -916,13 +979,13 @@ PPC_FUNC(sub_8227CCF8)
                     callSetMaster(pending);
                     curIdx = int(SLoad8(selData + 22));
                 }
-                if (curIdx == pending) QueueLobbyPulse(0x1000);
+                if (curIdx == pending) QueueLobbyPulse(0x1000, player);
                 else g_mpLobbyPendingRelock.store(pending, std::memory_order_relaxed);
             }
             return;
         }
 
-        // 3. Hovering a character card while unlocked snaps P1's highlight directly to that card.
+        // 3. Hovering a character card while unlocked snaps the selected player's highlight directly to that card.
         static uint64_t s_appliedHoverMove = 0;
         uint64_t hoverMove = g_mpLobbyHoverMove.load(std::memory_order_relaxed);
         int hoverCard = g_mpLobbyHoverCard.load(std::memory_order_relaxed);
@@ -1089,12 +1152,20 @@ static bool TryClickMultiplayerLobby(float px, float py)
     LobbyHit hit = HitTestMultiplayerLobby(px, py);
     switch (hit.kind)
     {
+    case LobbyHitKind::Player1:
+        SelectLobbyPlayer(0);
+        return true;
+    case LobbyHitKind::Player2:
+        SelectLobbyPlayer(1);
+        if (!g_p2Joined.load()) QueueLobbyPulse(0x1000, 1);
+        Log("[mouse] lobby: %s P2", g_p2Joined.load() ? "select" : "join");
+        return true;
     case LobbyHitKind::Back:
         QueueLobbyPulse(0x2000);   // XINPUT_GAMEPAD_B
         Log("[mouse] lobby click at %.0f,%.0f: Back (B)", px, py);
         return true;
     case LobbyHitKind::Costume:
-        QueueLobbyPulse(0x8000);   // XINPUT_GAMEPAD_Y
+        QueueLobbyPulse(0x8000, g_lobbyPlayer.load());   // XINPUT_GAMEPAD_Y
         Log("[mouse] lobby click at %.0f,%.0f: Change Costume (Y)", px, py);
         return true;
     case LobbyHitKind::Start:
@@ -1108,7 +1179,7 @@ static bool TryClickMultiplayerLobby(float px, float py)
     case LobbyHitKind::Card:
         g_mpLobbyPendingRelock.store(-1, std::memory_order_relaxed);
         g_mpLobbyPendingCard.store(hit.cardIdx, std::memory_order_release);
-        Log("[mouse] lobby click at %.0f,%.0f: select character %d", px, py, hit.cardIdx);
+        Log("[mouse] lobby click at %.0f,%.0f: P%d select character %d", px, py, g_lobbyPlayer.load() + 1, hit.cardIdx);
         return true;
     case LobbyHitKind::None:
         break;
@@ -1198,7 +1269,6 @@ static bool MainMenuButtonBounds(float x, float y, float w, float h, Bounds& b)
     {
         if (w == button.w && h == button.h && x == button.x && y == button.y)
         {
-            g_duelSessionActive.store(false, std::memory_order_relaxed);
             b = button.hit;
             return true;
         }
@@ -1391,7 +1461,6 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     }
 
     bool areaNav = !aiming && widget && AreaNavActive();
-    if (areaNav || t_adventure) g_duelSessionActive.store(false, std::memory_order_relaxed);
     AreaNavUpdateHover(px, py, areaNav && MouseAimOwnsAim());
     bool suppressAreaHover = areaNav && AreaNavSuppressHover(moves);
 
@@ -1405,7 +1474,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
         // Character cards already show P1's native blue selection glow while browsing;
         // only draw the subtle hover rim on cards when P1 is locked, or on buttons.
         bool showRim = (hit.kind != LobbyHitKind::None) &&
-                       (hit.kind != LobbyHitKind::Card || g_mpLobbyP1Locked.load(std::memory_order_relaxed));
+                       (hit.kind != LobbyHitKind::Card || g_lobbyLocked.load(std::memory_order_relaxed));
         {
             std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
             g_lobbyHoverActive = showRim;
@@ -1645,8 +1714,16 @@ PPC_FUNC(sub_82253C70)
         uint32_t end = SLoad32(self + 40);
         uint32_t count = (end > begin) ? (end - begin) / 4 : 0;
         uint32_t idx = SLoad32(self + 56);
-        if (count >= 1 && idx < count)
-            g_activeTurnPlayer.store(int(idx), std::memory_order_relaxed);
+        if (MouseDuelSessionActive() && idx < count && idx < 2 && int(idx) != g_activeTurnPlayer.load())
+        {
+            // A held press must not carry over to the next player's turn.
+            g_clickTap = g_clickAsA = false;
+            g_rightTapped = g_rightButton = false;
+            g_wheelMode = false;
+            g_wheelDelta = 0;
+            g_activeTurnPlayer.store(int(idx));
+            Log("[input] Local Duel turn P%u", idx + 1);
+        }
     }
     __imp__sub_82253C70(ctx, base);
 }

@@ -229,42 +229,60 @@ IMPORT(XamEnumerate)
 namespace
 {
     std::mutex g_settingsLock;
-    std::map<uint32_t, std::vector<uint8_t>> g_settings;   // id -> raw value bytes (big-endian)
-    bool g_settingsLoaded = false;
+    using Profile = std::map<uint32_t, std::vector<uint8_t>>;
+    Profile g_profiles[2];   // id -> raw value bytes (big-endian)
+    bool g_settingsLoaded[2]{};
 
-    std::filesystem::path SettingsPath()
+    std::filesystem::path ProfilePath(uint32_t user)
     {
-        return peggle2::plat::DataDir() / "userdata" / "profile" / "settings.bin";
+        return peggle2::plat::DataDir() / "userdata" / "profile" / (user ? "settings_p2.bin" : "settings.bin");
     }
 
-    void LoadSettings()
+    Profile& LoadSettings(uint32_t user)
     {
-        if (g_settingsLoaded) return;
-        g_settingsLoaded = true;
-        std::ifstream f(SettingsPath(), std::ios::binary);
+        auto& values = g_profiles[user];
+        if (g_settingsLoaded[user]) return values;
+        g_settingsLoaded[user] = true;
+        std::ifstream f(ProfilePath(user), std::ios::binary);
         uint32_t id, len;
         while (f.read((char*)&id, 4) && f.read((char*)&len, 4))
         {
             std::vector<uint8_t> v(len);
             if (len && !f.read((char*)v.data(), len)) break;
-            g_settings[id] = std::move(v);
+            values[id] = std::move(v);
         }
-        Log("[xam] profile settings loaded: %zu stored values", g_settings.size());
+        Log("[xam] P%u profile settings loaded: %zu stored values", user + 1, values.size());
+        return values;
     }
 
-    void SaveSettings()
+    // Stage the entire file beside its destination. A failed write or rename must
+    // leave both the last successful save and the in-memory profile unchanged.
+    bool SaveSettings(uint32_t user, const Profile& values)
     {
-        auto p = SettingsPath();
+        auto path = ProfilePath(user);
+        auto temp = path;
+        temp += ".tmp";
         std::error_code ec;
-        std::filesystem::create_directories(p.parent_path(), ec);
-        std::ofstream f(p, std::ios::binary | std::ios::trunc);
-        for (auto& [id, v] : g_settings)
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) return false;
+        std::ofstream f(temp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        for (const auto& [id, v] : values)
         {
-            uint32_t len = uint32_t(v.size());
-            f.write((const char*)&id, 4);
-            f.write((const char*)&len, 4);
-            f.write((const char*)v.data(), len);
+            const uint32_t len = uint32_t(v.size());
+            f.write(reinterpret_cast<const char*>(&id), sizeof(id));
+            f.write(reinterpret_cast<const char*>(&len), sizeof(len));
+            if (len) f.write(reinterpret_cast<const char*>(v.data()), len);
+            if (!f) break;
         }
+        f.close();
+        if (f)
+        {
+            std::filesystem::rename(temp, path, ec);
+            if (!ec) return true;
+        }
+        std::filesystem::remove(temp, ec);
+        return false;
     }
 
     bool IsSized(uint32_t type) { return type == 4 || type == 6; }
@@ -279,8 +297,19 @@ IMPORT(XamUserReadProfileSettings)
     uint32_t users = xuidCount ? xuidCount : 1;
     // User 0xFF = "any user" (the voice engine queries dashboard title 0xFFFE07D1 this way,
     // first with a NULL buffer to get the size, and fails with E_FAIL on anything but 0x7A).
-    if (!xuidCount && user != 0 && user != 0xFF) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
+    if (!xuidCount && user != 0xFF && !IsSignedInUser(user)) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
     if (user == 0xFF) user = 0;
+
+    // Resolve the entire request before writing any results (including size queries).
+    // An unknown XUID must never fall through to the primary profile.
+    std::vector<uint32_t> profiles;
+    for (uint32_t u = 0; u < xuidCount; ++u)
+    {
+        uint64_t id = Load64(xuids + u * 8);
+        if (id == kXuid) profiles.push_back(0);
+        else if (id == kXuidP2 && IsSignedInUser(1)) profiles.push_back(1);
+        else { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
+    }
 
     uint32_t entries = count * users;
     uint32_t needed = 8 + entries * 0x28;
@@ -298,40 +327,41 @@ IMPORT(XamUserReadProfileSettings)
     }
 
     std::lock_guard<std::mutex> g(g_settingsLock);
-    LoadSettings();
     memset(GuestPtr(buffer), 0, needed);
     Store32(buffer + 0, entries);
     Store32(buffer + 4, buffer + 8);
     uint32_t extra = buffer + 8 + entries * 0x28;
     for (uint32_t u = 0; u < users; u++)
     {
+        const uint32_t index = xuidCount ? profiles[u] : user;
+        const auto& values = LoadSettings(index);
         for (uint32_t i = 0; i < count; i++)
         {
             uint32_t id = Load32(ids + i * 4), type = id >> 28, maxSize = (id >> 16) & 0xFFF;
             uint32_t e = buffer + 8 + (u * count + i) * 0x28;
-            if (xuidCount) Store64(e + 0x08, Load64(xuids + u * 8));
+            if (xuidCount) Store64(e + 0x08, UserXuid(index));
             else Store32(e + 0x08, user);
             Store32(e + 0x10, id);
             Store8(e + 0x18, uint8_t(type));
-            auto it = g_settings.find(id);
+            auto it = values.find(id);
             if (IsSized(type))
             {
                 uint32_t len = 0;
-                if (it != g_settings.end())
+                if (it != values.end())
                 {
                     len = std::min<uint32_t>(uint32_t(it->second.size()), maxSize);
                     memcpy(GuestPtr(extra), it->second.data(), len);
                 }
                 Store32(e + 0x20, len);
                 Store32(e + 0x24, extra);
-                Store32(e + 0x00, it != g_settings.end() ? 2 : 0);
+                Store32(e + 0x00, it != values.end() ? 2 : 0);
                 extra += maxSize;
             }
             else
             {
-                if (it != g_settings.end() && it->second.size() == 8)
+                if (it != values.end() && it->second.size() == 8)
                     memcpy(GuestPtr(e + 0x20), it->second.data(), 8);
-                Store32(e + 0x00, it != g_settings.end() ? 2 : 1);   // stored, else profile default (0)
+                Store32(e + 0x00, it != values.end() ? 2 : 1);   // stored, else profile default (0)
             }
         }
     }
@@ -342,9 +372,13 @@ IMPORT(XamUserReadProfileSettings)
 // u32 XamUserWriteProfileSettings(u32 titleId, u32 userIndex, u32 count, settings*, XOVERLAPPED*)
 IMPORT(XamUserWriteProfileSettings)
 {
+    uint32_t user = ctx.r4.u32;
+    if (user == 0xFF) user = 0;
+    if (!IsSignedInUser(user)) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
     uint32_t count = ctx.r5.u32, settings = ctx.r6.u32, ov = ctx.r7.u32;
     std::lock_guard<std::mutex> g(g_settingsLock);
-    LoadSettings();
+    auto& current = LoadSettings(user);
+    auto values = current;
     for (uint32_t i = 0; i < count; i++)
     {
         uint32_t e = settings + i * 0x28;
@@ -359,9 +393,16 @@ IMPORT(XamUserWriteProfileSettings)
         {
             v.assign(GuestPtr(e + 0x20), GuestPtr(e + 0x20) + 8);
         }
-        g_settings[id] = std::move(v);
+        values[id] = std::move(v);
     }
-    SaveSettings();
+    if (!SaveSettings(user, values))
+    {
+        constexpr uint32_t kWriteFault = 29;   // ERROR_WRITE_FAULT
+        Log("[xam] failed to save P%u profile settings", user + 1);
+        ctx.r3.u64 = CompleteOverlapped(ov, kWriteFault);
+        return;
+    }
+    current.swap(values);
     Log("[xam] wrote %u profile settings", count);
     ctx.r3.u64 = CompleteOverlapped(ov, X_ERROR_SUCCESS);
 }
