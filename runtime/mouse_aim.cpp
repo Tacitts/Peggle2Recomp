@@ -1658,19 +1658,20 @@ PPC_FUNC(sub_823C2A78)
     if (ctx.lr == kAbsoluteAimReturn)
     {
         uint32_t shooter = Load32(ctx.r31.u32 + 204);   // r31 = the aim controller (0x8223BD24)
-        // Keep moving the cannon with the mouse whenever aim dots are populated (including during
-        // ball flight so you can pre-aim the next shot), unless a menu overlay is up over the board.
-        // Only treat the player as actively "aiming" (suppressing menu probes and firing on click)
-        // when the launcher is in the ready-to-fire state (shooter+528 == 3) with a ball loaded
-        // (shooter+1528 != 0); otherwise UpdateAimDots (0x821A8068) leaves +1800..+1804 stale on
-        // the Try Again screen and blocks menu hit-testing.
-        bool hasAimDots = shooter && Load32(shooter + 1800) != Load32(shooter + 1804);
-        bool readyToFire = hasAimDots && Load32(shooter + 528) == 3 && Load32(shooter + 1528) != 0;
+        // Keep moving the cannon with the mouse once a ball has been loaded into the shooter
+        // (shooter+1528 != 0, which stays clear during intro fly-ins/dialogue and stays populated
+        // during ball flight so you can pre-aim the next shot), unless a menu overlay is up over
+        // the board. Do not gate on aim dots (+1800..+1804), since "No Aimer" trials set
+        // aimerLengthMultiplier (+140) to 0 and leave the dot vector empty. Only treat the player
+        // as actively "aiming" (suppressing menu probes and firing on click) when the launcher is
+        // in STATE_LOADED (shooter+528 == 3), so Try Again / Results overlays remain clickable.
+        bool hasBall = shooter && Load32(shooter + 1528) != 0;
+        bool readyToFire = hasBall && Load32(shooter + 528) == 3;
         int activePlayer = MouseDuelSessionActive() ? g_activeTurnPlayer.load(std::memory_order_relaxed) : 0;
         uint32_t activeMask = (activePlayer == 1) ? GetSettings().p2Inputs : GetSettings().p1Inputs;
         bool activeHasMouse = (activeMask & kInputMouse) != 0;
         if (readyToFire && activeHasMouse) g_aimQueryTime = peggle2::plat::TickMs();
-        if (activeHasMouse && hasAimDots && (readyToFire || !g_menuTargets.load()) && MouseAimOwnsAim())
+        if (activeHasMouse && hasBall && (readyToFire || !g_menuTargets.load()) && MouseAimOwnsAim())
         {
             uint32_t out = ctx.r4.u32;
             if (out)
