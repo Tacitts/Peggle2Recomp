@@ -49,6 +49,9 @@ struct Settings
     bool mouseAimTrajectory = true;    // true: the ball's path passes through the pointer; false: the barrel points at it
     bool hideCursorInGameplay = false; // hide the mouse pointer while a level is being played (shown in menus)
     bool confineCursor = false;        // keep the pointer inside the game window while it has focus
+    // Bitmask of PlayerInputBits assigned to Player 1 and Player 2 (see Controls -> Players).
+    uint32_t p1Inputs = 0x0Fu;         // Mouse | Key 1 | Key 2 | Controller 1
+    uint32_t p2Inputs = 0x00u;         // None by default (assign in Controls -> Players for Local Duel)
 
     // [extras]
     bool achievementPopups = true;
@@ -66,6 +69,17 @@ extern const char* const kButtonNames[16];
 struct KeyControl { const char* name; uint16_t button; int axis; int dir; };   // axis: 0 none, 1 LX, 2 LY, 3 RX, 4 RY, 5 LT, 6 RT
 extern const KeyControl kKeyControls[];
 extern const int kKeyControlCount;
+
+// Input devices that can be assigned to Player 1 or Player 2 in Controls -> Players.
+enum PlayerInputBits : uint32_t
+{
+    kInputNone        = 0,
+    kInputMouse       = 1u << 0,
+    kInputKeyboard1   = 1u << 1,   // 1st key column in Keyboard bindings
+    kInputKeyboard2   = 1u << 2,   // 2nd key column in Keyboard bindings
+    kInputController1 = 1u << 3,   // 1st detected host controller
+    kInputController2 = 1u << 4,   // 2nd detected host controller
+};
 
 // Rebindable window/overlay shortcuts (0 = disabled).
 enum ShortcutAction

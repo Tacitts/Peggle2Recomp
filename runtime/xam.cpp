@@ -65,22 +65,36 @@ IMPORT(XamNotifyCreateListener)
     Log("[xam] notification listener 0x%08X for areas 0x%llX", h, (unsigned long long)ctx.r3.u64);
     // Like the dashboard: a new system-area listener immediately learns who is signed in
     // (XN_SYS_SIGNINCHANGED, param = bitmask of signed-in users).
-    if (ctx.r3.u64 & 1) PostNotification(0x0000000A, 0x1);
+    if (ctx.r3.u64 & 1) PostNotification(0x0000000A, IsPlayer2Connected() ? 0x3u : 0x1u);
     ctx.r3.u64 = h;
 }
 
-// ---- Signed-in profile ------------------------------------------------------------------------
-// One local (offline) profile in slot 0.
+void NotifyPlayer2SigninChanged(bool connected)
+{
+    PostNotification(0x0000000A, connected ? 0x3u : 0x1u);
+}
+
+// ---- Signed-in profiles -----------------------------------------------------------------------
+// Local (offline) profile in slot 0 ("Player"), and slot 1 ("Player 2") when a P2 controller is connected.
 namespace
 {
-    constexpr uint64_t kXuid = 0xE000000000000001ull;   // offline XUIDs start with 0xE
+    constexpr uint64_t kXuid = 0xE000000000000001ull;     // offline XUIDs start with 0xE
+    constexpr uint64_t kXuidP2 = 0xE000000000000002ull;
     constexpr const char* kGamertag = "Player";
+    constexpr const char* kGamertagP2 = "Player 2";
     constexpr uint32_t X_ERROR_NO_SUCH_USER = 0x525;
     constexpr uint32_t X_ERROR_INSUFFICIENT_BUFFER = 0x7A;
+
+    bool IsSignedInUser(uint32_t user)
+    {
+        return user == 0 || (user == 1 && IsPlayer2Connected());
+    }
+    uint64_t UserXuid(uint32_t user) { return user == 1 ? kXuidP2 : kXuid; }
+    const char* UserGamertag(uint32_t user) { return user == 1 ? kGamertagP2 : kGamertag; }
 }
 
 // u32 XamUserGetSigninState(u32 userIndex): 0 none, 1 local, 2 Live
-IMPORT(XamUserGetSigninState) { ctx.r3.u64 = ctx.r3.u32 == 0 ? 1 : 0; }
+IMPORT(XamUserGetSigninState) { ctx.r3.u64 = IsSignedInUser(ctx.r3.u32) ? 1 : 0; }
 
 // u32 XamUserGetSigninInfo(u32 userIndex, u32 flags, X_USER_SIGNIN_INFO* info)
 // { u64 xuid; u32 flags; u32 signinState; u32 guestNumber; u32 sponsorIndex; char name[16]; }
@@ -88,31 +102,35 @@ IMPORT(XamUserGetSigninInfo)
 {
     uint32_t user = ctx.r3.u32, info = ctx.r5.u32;
     memset(GuestPtr(info), 0, 0x28);
-    if (user != 0) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
-    Store64(info + 0x00, kXuid);
+    if (!IsSignedInUser(user)) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
+    Store64(info + 0x00, UserXuid(user));
     Store32(info + 0x08, 0);
     Store32(info + 0x0C, 1);
-    memcpy(GuestPtr(info + 0x18), kGamertag, strlen(kGamertag));
+    const char* tag = UserGamertag(user);
+    memcpy(GuestPtr(info + 0x18), tag, strlen(tag));
     ctx.r3.u64 = X_ERROR_SUCCESS;
 }
 
 // u32 XamUserGetXUID(u32 userIndex, u32 typeMask, u64* xuid)
 IMPORT(XamUserGetXUID)
 {
-    if (ctx.r3.u32 != 0) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
-    if (ctx.r5.u32) Store64(ctx.r5.u32, kXuid);
+    uint32_t user = ctx.r3.u32;
+    if (!IsSignedInUser(user)) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
+    if (ctx.r5.u32) Store64(ctx.r5.u32, UserXuid(user));
     ctx.r3.u64 = X_ERROR_SUCCESS;
 }
 
 // u32 XamUserGetName(u32 userIndex, char* buffer, u32 size)
 IMPORT(XamUserGetName)
 {
-    if (ctx.r3.u32 != 0) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
+    uint32_t user = ctx.r3.u32;
+    if (!IsSignedInUser(user)) { ctx.r3.u64 = X_ERROR_NO_SUCH_USER; return; }
     uint32_t buf = ctx.r4.u32, size = ctx.r5.u32;
     if (buf && size)
     {
-        size_t n = std::min<size_t>(strlen(kGamertag), size - 1);
-        memcpy(GuestPtr(buf), kGamertag, n);
+        const char* tag = UserGamertag(user);
+        size_t n = std::min<size_t>(strlen(tag), size - 1);
+        memcpy(GuestPtr(buf), tag, n);
         Store8(buf + uint32_t(n), 0);
     }
     ctx.r3.u64 = X_ERROR_SUCCESS;
@@ -122,7 +140,7 @@ IMPORT(XamUserGetName)
 IMPORT(XamUserCheckPrivilege)
 {
     if (ctx.r5.u32) Store32(ctx.r5.u32, 1);
-    ctx.r3.u64 = ctx.r3.u32 == 0 ? X_ERROR_SUCCESS : X_ERROR_NO_SUCH_USER;
+    ctx.r3.u64 = IsSignedInUser(ctx.r3.u32) ? X_ERROR_SUCCESS : X_ERROR_NO_SUCH_USER;
 }
 
 // u32 XamUserAreUsersFriends(u32 userIndex, u64* xuids, u32 count, BOOL* results, XOVERLAPPED*)
@@ -137,7 +155,7 @@ IMPORT(XamUserAreUsersFriends)
 IMPORT(XamUserGetDeviceContext)
 {
     if (ctx.r5.u32) Store32(ctx.r5.u32, 0);
-    ctx.r3.u64 = ctx.r3.u32 == 0 ? X_ERROR_SUCCESS : X_ERROR_NO_SUCH_USER;
+    ctx.r3.u64 = IsSignedInUser(ctx.r3.u32) ? X_ERROR_SUCCESS : X_ERROR_NO_SUCH_USER;
 }
 
 // u32 XamContentGetLicenseMask(u32* mask, XOVERLAPPED*): full game, or no license bits for the

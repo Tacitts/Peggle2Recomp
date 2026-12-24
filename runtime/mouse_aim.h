@@ -15,6 +15,13 @@ bool MouseHelpBackHovered();
 bool MouseAimBackDown();                          // right button held (or tapped) in menus: B
 bool MouseCursorHiddenForGameplay();              // hide_cursor_in_gameplay and a level is being played
 bool MouseGameplayActive();                       // a level is being played (not paused)
+bool MouseMultiplayerLobbyOpen();                 // Local Duel / Multiplayer lobby is open
+bool MouseDuelSessionActive();                    // True from entering Local Duel lobby until returning to Main Menu / Adventure
+uint16_t MouseLobbyPulseButtons();                // virtual button pulse for Local Duel lobby clicks
+bool MouseLobbyHoverRect(float& x0, float& y0, float& x1, float& y1, float& radius, bool& yellowFill);
+// Always-visible subtle clickable outlines on Local Duel lobby (Settings, and Press to Start when ready).
+// alpha is 0..1 for smooth fade-in once the lobby panel finishes sliding in.
+void MouseLobbyStaticButtons(bool& showSettings, bool& showStart, float& alpha);
 
 struct PPCContext;
 void MouseMenuUpdate(PPCContext& ctx, uint8_t* base);   // game thread, once per update (hooks.cpp)
