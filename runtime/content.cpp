@@ -80,6 +80,13 @@ IMPORT(XamContentGetDeviceData)
     ctx.r3.u64 = X_ERROR_SUCCESS;
 }
 
+// Serialize create/delete with the updater, including truncation before mounting.
+std::mutex& ContentMutationLock()
+{
+    static std::mutex lock;
+    return lock;
+}
+
 // u32 XamContentCreateEx(u32 userIndex, char* rootName, XCONTENT_DATA*, u32 flags,
 //                        u32* disposition, u32* licenseMask, u32 cacheSize, u64 contentSize,
 //                        XOVERLAPPED*)
@@ -91,6 +98,7 @@ IMPORT(XamContentCreateEx)
     uint32_t mode = ctx.r6.u32 & 0xF, dispositionPtr = ctx.r7.u32, licensePtr = ctx.r8.u32;
     uint32_t ov = StackArg(ctx, 8);
 
+    std::unique_lock<std::mutex> lock(ContentMutationLock());
     auto dir = ContentDir(c);
     std::error_code ec;
     bool exists = std::filesystem::is_directory(dir, ec);
@@ -115,6 +123,7 @@ IMPORT(XamContentCreateEx)
         // when saving at the end of a level right before awarding live achievements.
         if (c.contentType == 1 && mode == 3 && disposition == 2) AchievementsSaveLoaded();
     }
+    lock.unlock();
     if (dispositionPtr) Store32(dispositionPtr, disposition);
     if (licensePtr) Store32(licensePtr, 0);
     Log("[content] create '%s' -> %s (type 0x%X, mode %u): result 0x%X, disposition %u", root.c_str(),
@@ -135,9 +144,11 @@ IMPORT(XamContentClose)
 IMPORT(XamContentDelete)
 {
     ContentData c = ReadContentData(ctx.r4.u32);
+    std::unique_lock<std::mutex> lock(ContentMutationLock());
     auto dir = ContentDir(c);
     std::error_code ec;
     uint32_t result = std::filesystem::remove_all(dir, ec) > 0 ? X_ERROR_SUCCESS : X_ERROR_FILE_NOT_FOUND;
+    lock.unlock();
     Log("[content] delete %s (type 0x%X): result 0x%X", c.fileName.c_str(), c.contentType, result);
     ctx.r3.u64 = ctx.r5.u32 ? CompleteOverlapped(ctx.r5.u32, result) : result;
 }

@@ -1,5 +1,6 @@
 // Port settings (settings.h): parse / write peggle2_settings.ini.
 #include "settings.h"
+#include "update_files.h"
 #include "runtime.h"
 #include "platform.h"
 
@@ -231,10 +232,9 @@ bool SavePortSettings()
       << "\npopup_sound = \"" << s.popupSound << "\""
       << "\npopup_volume = " << s.popupVolume << "\nupdate_mode = " << s.updateMode
       << "\nlast_update_check = " << s.lastUpdateCheck << "\n";
-    std::ofstream f(SettingsPath(), std::ios::binary | std::ios::trunc);
-    if (!f) { Log("[settings] cannot write %s", SettingsPath().string().c_str()); return false; }
-    f << o.str();
-    return bool(f);
+    if (peggle2::update::WriteText(SettingsPath(), o.str())) return true;
+    Log("[settings] cannot write settings, previous file retained");
+    return false;
 }
 
 void ResetPortSettings() { g_settings = Settings(); }

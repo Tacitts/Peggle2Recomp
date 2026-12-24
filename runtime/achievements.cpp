@@ -11,6 +11,7 @@
 #include "achievements.h"
 #include "runtime.h"
 #include "settings.h"
+#include "update_files.h"
 
 #ifdef PEGGLE2_HAVE_RL_ACHIEVEMENTS
 #include <rl_achievements.h>
@@ -110,10 +111,12 @@ namespace
             if (d.unlockedAt) g_allUnlocks[d.id] = d.unlockedAt;
         std::error_code ec;
         std::filesystem::create_directories(UnlockFile().parent_path(), ec);
-        std::ofstream f(UnlockFile(), std::ios::trunc);
+        std::ostringstream f;
         f << "# Peggle 2 recompiled: unlocked achievements (id = unix time)\n";
         for (const auto& [id, ts] : g_allUnlocks)
             if (ts) f << id << " = " << ts << "\n";
+        if (ec || !peggle2::update::WriteText(UnlockFile(), f.str()))
+            Log("[achievements] could not write unlocks, previous file retained");
     }
 
     // ---- Pop-ups -----------------------------------------------------------------------------

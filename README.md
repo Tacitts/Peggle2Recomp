@@ -65,6 +65,12 @@ A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windo
 
 **While playing:** F1 (or `Cmd+,` on macOS) opens settings, F11 / Alt+Enter (`Ctrl+Cmd+F` on macOS) toggles fullscreen, F2 shows the frame counter, F3 shows the performance overlay, and F12 takes a screenshot (all F-key shortcuts can be rebound or disabled under **Controls > Shortcuts**).
 
+## Updating and recovering saves
+
+On Windows and Linux, keep the game in its existing folder when updating manually. Extracting a release into a new folder gives it a separate save location. On macOS, replace just `Peggle2.app`. The default data folder is `~/Library/Application Support/Peggle2Recomp`. Portable Mac installs keep data and `peggle2_portable.txt` beside the app.
+
+The first launch of a new build backs up existing progress, profiles, achievements, settings and controller assignments under `userdata/backups/before-<version>/`. **About → Save folder** opens `userdata`. To recover, close the game, make a separate copy of your current files and choose a backup containing the `complete` marker. Copy the files you need back to the same relative paths in the data folder. For example, restore `userdata/content/00000001/PROFILE/DATA` for game progress. Keep the backup until you verify the restored game.
+
 ## Reporting problems
 
 [Open an issue](https://github.com/Tacitts/Peggle2Recomp/issues/new/choose) and attach:

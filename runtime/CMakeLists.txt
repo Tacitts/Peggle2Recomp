@@ -122,6 +122,7 @@ add_executable(Peggle2
     achievements.cpp
     install.cpp
     updater.cpp
+    update_files.cpp
     hd_pack.cpp
     ps4/fpkg.cpp
     ps4/rsb.cpp
