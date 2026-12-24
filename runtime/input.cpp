@@ -55,7 +55,87 @@ namespace
     // Host controllers in use for guest slots 0 (P1) and 1 (P2) (-1: none).
     // Polling disconnected XInput slots is slow, so only re-scan every 2 s.
     std::atomic<int> g_hostSlots[2]{ { -1 }, { -1 } };
+    std::mutex g_hostNameLock;
+    std::string g_hostNames[2];
     std::atomic<bool> g_p2Notified{ false };
+
+#ifdef _WIN32
+    std::string FriendlyXboxName(uint32_t vid, uint32_t pid)
+    {
+        if (vid != 0x045E) return {};
+        switch (pid)
+        {
+        case 0x028E: case 0x028F: case 0x02A1: case 0x0719: return "Xbox 360 Controller";
+        case 0x02D1: case 0x02DD: case 0x02E0: case 0x02EA: case 0x02FD: case 0x02FF: return "Xbox One Controller";
+        case 0x02E3: case 0x0B00: case 0x0B05: case 0x0B22: return "Xbox Elite Controller";
+        case 0x0B12: case 0x0B13: return "Xbox Series X|S Controller";
+        case 0x0B20: case 0x0B21: return "Xbox Adaptive Controller";
+        default: return {};
+        }
+    }
+
+    // Query connected XInput HID devices (paths containing "IG_") to get friendly product names.
+    std::vector<std::string> QueryWindowsXInputNames()
+    {
+        std::vector<std::string> out;
+        UINT count = 0;
+        if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) != 0 || count == 0)
+            return out;
+        std::vector<RAWINPUTDEVICELIST> list(count);
+        if (GetRawInputDeviceList(list.data(), &count, sizeof(RAWINPUTDEVICELIST)) == UINT(-1))
+            return out;
+
+        using HidProductFn = BOOLEAN(WINAPI*)(HANDLE, PVOID, ULONG);
+        static HidProductFn pHidD_GetProductString = []() -> HidProductFn {
+            HMODULE h = LoadLibraryW(L"hid.dll");
+            return h ? reinterpret_cast<HidProductFn>(GetProcAddress(h, "HidD_GetProductString")) : nullptr;
+        }();
+
+        for (UINT i = 0; i < count; ++i)
+        {
+            if (list[i].dwType != RIM_TYPEHID) continue;
+            UINT sz = 0;
+            if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, nullptr, &sz) == UINT(-1) || sz == 0)
+                continue;
+            std::wstring path(sz, L'\0');
+            if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, path.data(), &sz) == UINT(-1))
+                continue;
+            std::wstring upper = path;
+            for (wchar_t& ch : upper) if (ch >= L'a' && ch <= L'z') ch = wchar_t(ch - L'a' + L'A');
+            if (upper.find(L"IG_") == std::wstring::npos) continue;
+
+            // Parse VID_xxxx & PID_xxxx if present.
+            uint32_t vid = 0, pid = 0;
+            if (auto p = upper.find(L"VID_"); p != std::wstring::npos && p + 8 <= upper.size())
+                vid = wcstoul(upper.c_str() + p + 4, nullptr, 16);
+            if (auto p = upper.find(L"PID_"); p != std::wstring::npos && p + 8 <= upper.size())
+                pid = wcstoul(upper.c_str() + p + 4, nullptr, 16);
+
+            std::string name = FriendlyXboxName(vid, pid);
+            if (name.empty() && pHidD_GetProductString)
+            {
+                HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (h != INVALID_HANDLE_VALUE)
+                {
+                    wchar_t wbuf[128]{};
+                    if (pHidD_GetProductString(h, wbuf, sizeof(wbuf)) && wbuf[0])
+                    {
+                        int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
+                        if (n > 1)
+                        {
+                            name.resize(size_t(n - 1));
+                            WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, name.data(), n, nullptr, nullptr);
+                        }
+                    }
+                    CloseHandle(h);
+                }
+            }
+            if (name.empty()) name = "Xbox Controller";
+            out.push_back(std::move(name));
+        }
+        return out;
+    }
+#endif
 
     void UpdateP2SigninNotification(bool p2Connected)
     {
@@ -115,6 +195,17 @@ namespace
             if (found[1] != s1) Log("[input] host controller 2 %s", found[1] >= 0 ? "connected" : "not found");
             g_hostSlots[0].store(found[0], std::memory_order_release);
             g_hostSlots[1].store(found[1], std::memory_order_release);
+            if (found[0] != s0 || found[1] != s1 || (found[0] >= 0 && g_hostNames[0].empty()) || (found[1] >= 0 && g_hostNames[1].empty()))
+            {
+                auto names = (found[0] >= 0 || found[1] >= 0) ? QueryWindowsXInputNames() : std::vector<std::string>{};
+                std::lock_guard<std::mutex> nl(g_hostNameLock);
+                for (int k = 0; k < 2; ++k)
+                {
+                    if (found[k] < 0) g_hostNames[k].clear();
+                    else if (size_t(k) < names.size()) g_hostNames[k] = names[size_t(k)];
+                    else g_hostNames[k] = "Xbox Controller";
+                }
+            }
         }
 #endif
         UpdateP2SigninNotification(IsPlayer2Connected());
@@ -339,6 +430,13 @@ bool IsHostControllerConnected(int hostIdx)
     return hostIdx >= 0 && hostIdx < 2 && g_hostSlots[hostIdx].load(std::memory_order_acquire) >= 0;
 }
 
+std::string HostControllerName(int hostIdx)
+{
+    if (!IsHostControllerConnected(hostIdx)) return {};
+    std::lock_guard<std::mutex> lk(g_hostNameLock);
+    return g_hostNames[hostIdx].empty() ? std::string("Controller") : g_hostNames[hostIdx];
+}
+
 bool IsPlayer2Connected()
 {
     if (!MouseMultiplayerLobbyOpen() && !MouseDuelSessionActive() && !MouseGameplayActive()) return false;
@@ -467,6 +565,10 @@ void UpdateHostSdlController()
             g_sdlPads[s] = nullptr;
             g_sdlPadIds[s] = -1;
             g_hostSlots[s].store(-1, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> nl(g_hostNameLock);
+                g_hostNames[s].clear();
+            }
             std::lock_guard<std::mutex> lk(g_sdlPadLock);
             g_sdlPadConnected[s] = false;
             g_sdlCachedPads[s] = {};
@@ -489,8 +591,13 @@ void UpdateHostSdlController()
             if (g_sdlPads[freeSlot])
             {
                 g_sdlPadIds[freeSlot] = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_sdlPads[freeSlot]));
+                const char* cname = SDL_GameControllerName(g_sdlPads[freeSlot]);
+                {
+                    std::lock_guard<std::mutex> nl(g_hostNameLock);
+                    g_hostNames[freeSlot] = (cname && *cname) ? cname : "Controller";
+                }
                 g_hostSlots[freeSlot].store(i, std::memory_order_release);
-                Log("[input] host controller %d connected: %s", freeSlot + 1, SDL_GameControllerName(g_sdlPads[freeSlot]));
+                Log("[input] host controller %d connected: %s", freeSlot + 1, cname ? cname : "Controller");
             }
         }
     }

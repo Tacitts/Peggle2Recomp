@@ -481,6 +481,8 @@ namespace
         Hint("Assign input devices to Player 1 and Player 2 for Local Duel. Leave Player 2 empty for single-player.");
         bool c1 = IsHostControllerConnected(0);
         bool c2 = IsHostControllerConnected(1);
+        std::string c1Name = c1 ? HostControllerName(0) : "";
+        std::string c2Name = c2 ? HostControllerName(1) : "";
 
         auto drawPlayer = [&](const char* title, const char* idPrefix, uint32_t& mine, uint32_t& other) {
             ImGui::SeparatorText(title);
@@ -506,10 +508,9 @@ namespace
             ImGui::SameLine(ImGui::GetFontSize() * 23);
             toggle("Keyboard (Key 2)", kInputKeyboard2, true);
 
-            std::string c1Label = c1 ? "Controller 1 (connected)" : "Controller 1 (not detected)";
-            std::string c2Label = c2 ? "Controller 2 (connected)" : "Controller 2 (not detected)";
+            std::string c1Label = c1 ? ("Controller 1 (" + c1Name + ")") : "Controller 1 (not detected)";
+            std::string c2Label = c2 ? ("Controller 2 (" + c2Name + ")") : "Controller 2 (not detected)";
             toggle(c1Label.c_str(), kInputController1, true);
-            ImGui::SameLine(ImGui::GetFontSize() * 18);
             toggle(c2Label.c_str(), kInputController2, true);
         };
 
