@@ -489,6 +489,10 @@ namespace
             auto toggle = [&](const char* label, uint32_t bit, bool exclusive) {
                 bool on = (mine & bit) != 0;
                 std::string full = std::string(label) + "##" + idPrefix;
+                // Keep one P1 device without silently reassigning a P2 keyboard.
+                bool lastP1 = s.p1Inputs == bit && ((&mine == &s.p1Inputs && on) ||
+                                                     (&other == &s.p1Inputs && !on && exclusive));
+                ImGui::BeginDisabled(lastP1);
                 if (ImGui::Checkbox(full.c_str(), &on))
                 {
                     if (on)
@@ -501,6 +505,7 @@ namespace
                         mine &= ~bit;
                     }
                 }
+                ImGui::EndDisabled();
             };
             toggle("Mouse", kInputMouse, false);
             ImGui::SameLine(ImGui::GetFontSize() * 11);
@@ -516,7 +521,7 @@ namespace
 
         drawPlayer("Player 1", "p1", s.p1Inputs, s.p2Inputs);
         drawPlayer("Player 2", "p2", s.p2Inputs, s.p1Inputs);
-        if (s.p1Inputs == 0) s.p1Inputs = kInputMouse | kInputKeyboard1;   // never leave P1 without any input
+        Hint("Keep at least one device assigned to Player 1. A shared mouse follows the active turn.");
     }
 
     void ControllerControls(Settings& s)
@@ -3306,6 +3311,23 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
             draw->AddRectFilled(lo, hi, IM_COL32(14, 34, 62, fillA), r * sy);
             draw->AddRect(lo, hi, IM_COL32(140, 205, 245, rimA), r * sy, 0, 1.8f * sy);
         };
+        if (GetSettings().mouseAim && MouseDuelSessionActive() && (GetSettings().p2Inputs & kInputMouse))
+        {
+            bool joined;
+            int selected = MouseLobbySelection(joined);
+            auto panel = [&](float center, const char* label, bool active) {
+                ImVec2 size = ImGui::CalcTextSize(label);
+                float x = left + center * sx, y = top + 547 * sy;
+                float half = size.x * 0.5f + 9 * sx;
+                ImVec2 lo(x - half, y - 6 * sy), hi(x + half, y + size.y + 6 * sy);
+                draw->AddRectFilled(lo, hi, IM_COL32(10, 25, 46, 205), 10 * sy);
+                if (active) draw->AddRect(lo, hi, IM_COL32(200, 240, 255, 235), 10 * sy, 0, 2 * sy);
+                draw->AddText(ImVec2(x - size.x * 0.5f, y), IM_COL32_WHITE, label);
+            };
+            if (GetSettings().p1Inputs & kInputMouse)
+                panel(115, selected == 0 ? "Selecting P1" : "Select P1", selected == 0);
+            panel(1165, !joined ? "Click to join" : selected == 1 ? "Selecting P2" : "Select P2", selected == 1);
+        }
         if (lobbyShowSettings) drawHint(509.0f, 446.0f, 700.0f, 496.0f, 16.0f);
         if (lobbyShowStart)    drawHint(529.0f, 205.0f, 745.0f, 261.0f, 16.0f);
     }
