@@ -25,6 +25,7 @@
 //   sub_822645F8  AreaSelectState::~AreaSelectState
 //   sub_822653F0  AreaSelectState::Update
 #include "area_nav.h"
+#include "button_prompts.h"
 #include "runtime.h"
 #include "platform.h"
 #ifndef _WIN32
@@ -70,7 +71,6 @@ namespace
     constexpr float kBarTop      = 656.0f;
     constexpr float kBarBottom   = 704.0f;
     constexpr float kBarPadX     = 10.0f;
-    constexpr float kArrowW      = 54.0f;
     constexpr float kArrowGap    = 8.0f;
     constexpr float kPillW       = 44.0f;
     constexpr float kPillH       = 34.0f;
@@ -561,8 +561,9 @@ namespace
     {
         BarLayout L;
         if (count <= 0) return L;
+        const float arrowW = PromptActiveDevice() == PromptDevice::Keyboard ? 72.0f : 54.0f;
         float pillsW = count * kPillW + std::max(0, count - 1) * kPillGap;
-        float totalW = kBarPadX * 2.0f + kArrowW * 2.0f + kArrowGap * 2.0f + pillsW;
+        float totalW = kBarPadX * 2.0f + arrowW * 2.0f + kArrowGap * 2.0f + pillsW;
         float x0 = kBarCenterX - totalW * 0.5f;
         float cy = (kBarTop + kBarBottom) * 0.5f;
         float py0 = cy - kPillH * 0.5f;
@@ -570,8 +571,8 @@ namespace
 
         L.bar = { x0, kBarTop, x0 + totalW, kBarBottom };
         float x = x0 + kBarPadX;
-        L.prevBtn = { x, py0, x + kArrowW, py1 };
-        x += kArrowW + kArrowGap;
+        L.prevBtn = { x, py0, x + arrowW, py1 };
+        x += arrowW + kArrowGap;
         L.pills.reserve(size_t(count));
         for (int i = 0; i < count; ++i)
         {
@@ -579,7 +580,7 @@ namespace
             x += kPillW + kPillGap;
         }
         x += kArrowGap - kPillGap;
-        L.nextBtn = { x, py0, x + kArrowW, py1 };
+        L.nextBtn = { x, py0, x + arrowW, py1 };
         return L;
     }
 
@@ -941,8 +942,8 @@ bool AreaNavHandleKeyDown(int vk, bool repeat)
     }
     if (vk == VK_HOME) { if (!repeat) QueueJumpIndex(0); return true; }
     if (vk == VK_END)  { if (!repeat) QueueJumpIndex(count - 1); return true; }
-    if (vk == VK_PRIOR) { QueueJumpStep(-1); return true; }   // PageUp -> previous world
-    if (vk == VK_NEXT)  { QueueJumpStep(+1); return true; }   // PageDown -> next world
+    if (vk == VK_PRIOR) { PromptNotifyKeyboardInput(vk); QueueJumpStep(-1); return true; }   // PageUp -> previous world
+    if (vk == VK_NEXT)  { PromptNotifyKeyboardInput(vk); QueueJumpStep(+1); return true; }   // PageDown -> next world
     return false;
 }
 
@@ -1011,24 +1012,32 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
         float cy = (r.y0 + r.y1) * 0.5f;
         float badgeSize = std::max(11.0f, fontBase * 0.78f);
         ImVec2 tsz = font->CalcTextSizeA(badgeSize, FLT_MAX, 0.0f, badge);
-        if (dir < 0)
+        float maxWidth = (r.x1 - r.x0 - 27.0f) * sx;
+        if (tsz.x > maxWidth)
         {
-            DrawChevron(draw, left + (r.x0 + 13.0f) * sx, top + cy * sy, 6.2f * sy, -1, fg, 2.1f * sy);
-            draw->AddText(font, badgeSize,
-                          ImVec2(left + (r.x0 + 23.0f) * sx, top + cy * sy - tsz.y * 0.5f),
-                          fg, badge);
+            badgeSize *= maxWidth / tsz.x;
+            tsz = font->CalcTextSizeA(badgeSize, FLT_MAX, 0.0f, badge);
         }
-        else
-        {
-            draw->AddText(font, badgeSize,
-                          ImVec2(left + (r.x1 - 23.0f) * sx - tsz.x, top + cy * sy - tsz.y * 0.5f),
-                          fg, badge);
-            DrawChevron(draw, left + (r.x1 - 13.0f) * sx, top + cy * sy, 6.2f * sy, +1, fg, 2.1f * sy);
-        }
+        float cx = (r.x0 + r.x1) * 0.5f - dir * 8.0f;
+        float arrowX = dir < 0 ? r.x0 + 13.0f : r.x1 - 13.0f;
+        DrawChevron(draw, left + arrowX * sx, top + cy * sy, 6.2f * sy, dir, fg, 2.1f * sy);
+        draw->AddText(font, badgeSize, ImVec2(left + cx * sx - tsz.x * 0.5f,
+                                              top + cy * sy - tsz.y * 0.5f), fg, badge);
     };
 
-    drawArrowButton(L.prevBtn, -1, curArea > 0, hit.kind == HitKind::PrevBtn, "LB");
-    drawArrowButton(L.nextBtn, +1, curArea + 1 < count, hit.kind == HitKind::NextBtn, "RB");
+    auto label = [](bool next) {
+        std::string text = PromptWorldLabel(next);
+        int page = next ? VK_NEXT : VK_PRIOR;
+        if (text.empty() && !KeyBoundInSettings(page))
+        {
+            for (int shortcut : GetSettings().shortcuts)
+                if (shortcut == page) return text;
+            text = PromptKeyCapLabel(page);
+        }
+        return text;
+    };
+    drawArrowButton(L.prevBtn, -1, curArea > 0, hit.kind == HitKind::PrevBtn, label(false).c_str());
+    drawArrowButton(L.nextBtn, +1, curArea + 1 < count, hit.kind == HitKind::NextBtn, label(true).c_str());
 
     // World pills (1..N)
     float numSize = std::max(13.0f, fontBase * 0.96f);

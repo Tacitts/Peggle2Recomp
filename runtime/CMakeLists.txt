@@ -113,6 +113,7 @@ add_executable(Peggle2
     input.cpp
     mouse_aim.cpp
     area_nav.cpp
+    button_prompts.cpp
     settings_overlay.cpp
     skip_intro.cpp
     ${PEGGLE2_RENDER_SOURCES}

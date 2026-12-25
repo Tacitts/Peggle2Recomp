@@ -164,6 +164,10 @@ void LoadPortSettings()
     int p1In = int(s.p1Inputs), p2In = int(s.p2Inputs);
     I("controls.p1_inputs", p1In, 0, 31);
     I("controls.p2_inputs", p2In, 0, 31);
+    S("controls.button_prompts", s.buttonPrompts);
+    if (s.buttonPrompts != "auto" && s.buttonPrompts != "xbox" && s.buttonPrompts != "keyboard" &&
+        s.buttonPrompts != "playstation" && s.buttonPrompts != "switch")
+        s.buttonPrompts = "auto";
     s.p1Inputs = p1In ? uint32_t(p1In) : uint32_t(kInputKeyboard1 | kInputMouse);
     s.p2Inputs = uint32_t(p2In);
     // Older versions could give Key 1 back to P1 after it was assigned to P2.
@@ -227,7 +231,8 @@ bool SavePortSettings()
       << "\nmouse_aim_trajectory = " << b(s.mouseAimTrajectory) << "\nhide_cursor_in_gameplay = " << b(s.hideCursorInGameplay)
       << "\nconfine_cursor = " << b(s.confineCursor)
       << "\np1_inputs = " << s.p1Inputs
-      << "\np2_inputs = " << s.p2Inputs << "\n\n";
+      << "\np2_inputs = " << s.p2Inputs
+      << "\nbutton_prompts = " << s.buttonPrompts << "\n\n";
     o << "[extras]\nachievement_popups = " << b(s.achievementPopups) << "\npopup_icon = " << b(s.popupIcon)
       << "\npopup_sound = \"" << s.popupSound << "\""
       << "\npopup_volume = " << s.popupVolume << "\nupdate_mode = " << s.updateMode

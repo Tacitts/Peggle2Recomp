@@ -26,6 +26,7 @@
 #include "settings.h"
 #include "mouse_aim.h"
 #include "area_nav.h"
+#include "button_prompts.h"
 #include "settings_overlay.h"
 
 #include <atomic>
@@ -312,6 +313,7 @@ void MouseAimWheel(int delta)
 
 void MouseAimButton(int button, bool down)
 {
+    if (down && !OverlayOpen()) PromptNotifyMouseInput();
     if (button == 1)   // right: B (back)
     {
         g_rightButton = down;

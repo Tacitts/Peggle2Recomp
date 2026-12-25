@@ -65,6 +65,8 @@ A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windo
 
 **While playing:** F1 (or `Cmd+,` on macOS) opens settings, F11 / Alt+Enter (`Ctrl+Cmd+F` on macOS) toggles fullscreen, F2 shows the frame counter, F3 shows the performance overlay, and F12 takes a screenshot (all F-key shortcuts can be rebound or disabled under **Controls > Shortcuts**).
 
+For keyboard setup, controller symbols and custom PNGs, see [Button prompts](docs/BUTTON_PROMPTS.md).
+
 ## Updating and recovering saves
 
 On Windows and Linux, keep the game in its existing folder when updating manually. Extracting a release into a new folder gives it a separate save location. On macOS, replace just `Peggle2.app`. The default data folder is `~/Library/Application Support/Peggle2Recomp`. Portable Mac installs keep data and `peggle2_portable.txt` beside the app.
