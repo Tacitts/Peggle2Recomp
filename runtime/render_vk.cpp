@@ -1272,7 +1272,7 @@ bool InitHostSdl()
     // Hidden title-art capture windows keep X11 so offscreen frames present without compositor callbacks.
     if (!getenv("SDL_VIDEODRIVER") && getenv("WAYLAND_DISPLAY") &&
         !getenv("PEGGLE2_TEST_HIDDEN") && !getenv("PEGGLE2_CAPTURE_TITLE"))
-        SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
+        SDL_SetHint("SDL_VIDEODRIVER", "wayland,x11");
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) == 0)
     {
