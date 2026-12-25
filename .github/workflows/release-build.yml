@@ -1,0 +1,361 @@
+name: Release Build (Manual, Artifacts Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. v0.5.4)"
+        required: true
+        type: string
+      platforms:
+        description: "Which platforms to build"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - macos
+          - linux
+      ppc_repo:
+        description: "Private GitHub repo (owner/name) containing ppc-bundle.tar.gz or ppc/ + runtime/generated/"
+        required: true
+        default: "Tacitts/Peggle2Recomp-ppc"
+        type: string
+      ppc_ref:
+        description: "Branch or tag in the private ppc repo"
+        required: true
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    if: ${{ inputs.platforms == 'both' || inputs.platforms == 'macos' }}
+    runs-on: macos-latest
+    steps:
+      - name: Validate version input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid version '${VERSION}'. Expected format like v0.5.4"
+            exit 1
+          fi
+
+      - name: Checkout Peggle2Recomp
+        uses: actions/checkout@v4
+
+      - name: Test update and save preservation
+        run: |
+          c++ -std=c++20 -Iruntime runtime/update_files.cpp tools/tests/update_files_test.cpp -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
+
+      - name: Fetch private recompiled guest sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.ppc_repo }}
+          ref: ${{ inputs.ppc_ref }}
+          token: ${{ secrets.PPC_REPO_TOKEN }}
+          path: _ppc_private
+          persist-credentials: false
+
+      - name: Unpack guest sources into workspace
+        run: |
+          set -euo pipefail
+          if [ -f _ppc_private/ppc-bundle.tar.gz ]; then
+            tar -xzf _ppc_private/ppc-bundle.tar.gz -C .
+          else
+            cp -R _ppc_private/ppc ./ppc
+            mkdir -p runtime
+            cp -R _ppc_private/runtime/generated ./runtime/generated
+          fi
+          rm -rf _ppc_private
+          test -f ppc/ppc_config.h
+          test -f ppc/ppc_func_mapping.cpp
+          test -f runtime/generated/import_stubs.cpp
+          echo "Guest PPC sources ready: $(ls ppc/ppc_recomp.*.cpp | wc -l) translation units"
+
+      - name: Clone third-party dependencies
+        run: |
+          mkdir -p third_party
+          git clone --recursive https://github.com/hedge-dev/XenonRecomp.git third_party/XenonRecomp
+          git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
+          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+          git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements
+          git -C third_party/XenonRecomp apply --ignore-whitespace ../../patches/xenonrecomp-peggle2-opcodes.patch
+          git -C third_party/XenosRecomp apply --ignore-whitespace ../../patches/xenosrecomp-peggle2.patch
+
+      - name: Install dependencies (Homebrew)
+        run: |
+          brew install ninja cmake pkg-config sdl2 molten-vk vulkan-headers vulkan-loader ffmpeg dylibbundler
+
+      - name: Configure & Build full macOS arm64 binary
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          export PKG_CONFIG_PATH="${BREW_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          cmake -S runtime -B build/macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+            -DVulkan_INCLUDE_DIR="${BREW_PREFIX}/include" \
+            -DVulkan_LIBRARY="${BREW_PREFIX}/lib/libvulkan.dylib" \
+            -DPEGGLE2_VERSION_OVERRIDE="${VERSION}"
+          cmake --build build/macos
+
+      - name: Package, sign, and verify Peggle2.app
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          SHORT_VER="${VERSION#v}"
+          APP="dist/Peggle2.app"
+          mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources/vulkan/icd.d" out
+          cp build/macos/Peggle2 "${APP}/Contents/MacOS/Peggle2-bin"
+          cp build/macos/libdxcompiler.dylib "${APP}/Contents/MacOS/"
+          cp LICENSE THIRD_PARTY_LICENSES.md "${APP}/Contents/Resources/"
+          dylibbundler -od -b -x "${APP}/Contents/MacOS/Peggle2-bin" \
+            -d "${APP}/Contents/Frameworks" \
+            -p "@executable_path/../Frameworks/"
+          cp -L "${BREW_PREFIX}/lib/libMoltenVK.dylib" "${APP}/Contents/Frameworks/libMoltenVK.dylib"
+          chmod +w "${APP}/Contents/Frameworks/libMoltenVK.dylib"
+          install_name_tool -id "@executable_path/../Frameworks/libMoltenVK.dylib" "${APP}/Contents/Frameworks/libMoltenVK.dylib"
+          if [ -f "${BREW_PREFIX}/lib/libSDL3.0.dylib" ]; then
+            cp -L "${BREW_PREFIX}/lib/libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+            chmod +w "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+            install_name_tool -id "@executable_path/../Frameworks/libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.0.dylib"
+            ln -sf "libSDL3.0.dylib" "${APP}/Contents/Frameworks/libSDL3.dylib"
+            install_name_tool -add_rpath "@executable_path/../Frameworks" "${APP}/Contents/MacOS/Peggle2-bin" 2>/dev/null || true
+            for sdl2 in "${APP}/Contents/Frameworks/"libSDL2*.dylib; do
+              [ -f "${sdl2}" ] && install_name_tool -add_rpath "@loader_path" "${sdl2}" 2>/dev/null || true
+            done
+          fi
+          cat > "${APP}/Contents/Resources/vulkan/icd.d/MoltenVK_icd.json" << 'EOF'
+          {
+            "file_format_version": "1.0.0",
+            "ICD": {
+              "library_path": "../../../Frameworks/libMoltenVK.dylib",
+              "api_version": "1.2.0",
+              "is_portability_driver": true
+            }
+          }
+          EOF
+          cat > "${APP}/Contents/MacOS/Peggle2" << 'EOF'
+          #!/bin/bash
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          export VK_ICD_FILENAMES="${DIR}/../Resources/vulkan/icd.d/MoltenVK_icd.json"
+          export VK_DRIVER_FILES="${DIR}/../Resources/vulkan/icd.d/MoltenVK_icd.json"
+          if [ -f "${DIR}/../Frameworks/libSDL3.0.dylib" ]; then
+            export SDL3_DYNAMIC_API="${DIR}/../Frameworks/libSDL3.0.dylib"
+          fi
+          export DYLD_FALLBACK_LIBRARY_PATH="${DIR}/../Frameworks:${DYLD_FALLBACK_LIBRARY_PATH:-}"
+          exec "${DIR}/Peggle2-bin" "$@"
+          EOF
+          chmod +x "${APP}/Contents/MacOS/Peggle2"
+          cat > "${APP}/Contents/Info.plist" << EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>Peggle2</string>
+            <key>CFBundleIdentifier</key><string>com.peggle2recomp.peggle2</string>
+            <key>CFBundleName</key><string>Peggle 2</string>
+            <key>CFBundleShortVersionString</key><string>${SHORT_VER}</string>
+            <key>CFBundleVersion</key><string>${SHORT_VER}</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          codesign --force --deep --sign - "${APP}"
+          codesign --verify --deep --strict "${APP}"
+          otool -L "${APP}/Contents/MacOS/Peggle2-bin"
+
+          ARCHIVE="Peggle2-${VERSION}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "${APP}" "out/${ARCHIVE}"
+
+          # Round-trip unpack verification matching runtime/updater.cpp
+          VERIFY_DIR="$RUNNER_TEMP/verify-macos"
+          rm -rf "${VERIFY_DIR}"
+          mkdir -p "${VERIFY_DIR}"
+          ditto -xk "out/${ARCHIVE}" "${VERIFY_DIR}"
+          codesign --verify --deep --strict "${VERIFY_DIR}/Peggle2.app"
+          test -x "${VERIFY_DIR}/Peggle2.app/Contents/MacOS/Peggle2"
+          test -x "${VERIFY_DIR}/Peggle2.app/Contents/MacOS/Peggle2-bin"
+
+          SHA="$(shasum -a 256 "out/${ARCHIVE}" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -f%z "out/${ARCHIVE}")"
+          SIZE_MB="$(awk "BEGIN {printf \"%.1f\", ${SIZE_BYTES}/1048576}")"
+          printf "%s  %s\n" "${SHA}" "${ARCHIVE}" > "out/SHA256SUMS-macos-arm64.txt"
+          {
+            echo "### macOS arm64 (${VERSION})"
+            echo "- **Archive:** \`${ARCHIVE}\` (${SIZE_MB} MB / ${SIZE_BYTES} bytes)"
+            echo "- **SHA-256:** \`${SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Peggle2-${{ inputs.version }}-macos-arm64
+          path: out/*
+          retention-days: 14
+
+  linux-x64:
+    if: ${{ inputs.platforms == 'both' || inputs.platforms == 'linux' }}
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Validate version input
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::Invalid version '${VERSION}'. Expected format like v0.5.4"
+            exit 1
+          fi
+
+      - name: Checkout Peggle2Recomp
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (Ubuntu 22.04)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-15 libstdc++-12-dev ninja-build cmake pkg-config \
+            libsdl2-dev libvulkan-dev zlib1g-dev nasm curl xz-utils
+
+      - name: Test update and save preservation
+        run: |
+          clang++-15 -std=c++20 -Iruntime runtime/update_files.cpp tools/tests/update_files_test.cpp -o "$RUNNER_TEMP/update-tests"
+          "$RUNNER_TEMP/update-tests"
+
+      - name: Fetch private recompiled guest sources
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.ppc_repo }}
+          ref: ${{ inputs.ppc_ref }}
+          token: ${{ secrets.PPC_REPO_TOKEN }}
+          path: _ppc_private
+          persist-credentials: false
+
+      - name: Unpack guest sources into workspace
+        run: |
+          set -euo pipefail
+          if [ -f _ppc_private/ppc-bundle.tar.gz ]; then
+            tar -xzf _ppc_private/ppc-bundle.tar.gz -C .
+          else
+            cp -R _ppc_private/ppc ./ppc
+            mkdir -p runtime
+            cp -R _ppc_private/runtime/generated ./runtime/generated
+          fi
+          rm -rf _ppc_private
+          test -f ppc/ppc_config.h
+          test -f ppc/ppc_func_mapping.cpp
+          test -f runtime/generated/import_stubs.cpp
+          echo "Guest PPC sources ready: $(ls ppc/ppc_recomp.*.cpp | wc -l) translation units"
+
+      - name: Clone third-party dependencies
+        run: |
+          mkdir -p third_party
+          git clone --recursive https://github.com/hedge-dev/XenonRecomp.git third_party/XenonRecomp
+          git clone --recursive https://github.com/hedge-dev/XenosRecomp.git third_party/XenosRecomp
+          git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
+          git clone --depth 1 https://github.com/elripalda/RecompAchievements.git third_party/RecompAchievements
+          git -C third_party/XenonRecomp apply --ignore-whitespace ../../patches/xenonrecomp-peggle2-opcodes.patch
+          git -C third_party/XenosRecomp apply --ignore-whitespace ../../patches/xenosrecomp-peggle2.patch
+
+      - name: Build minimal static FFmpeg (xma2 + atrac9)
+        run: |
+          set -euo pipefail
+          FF_PREFIX="$RUNNER_TEMP/ffmpeg-static"
+          FF_SRC="$RUNNER_TEMP/ffmpeg-src"
+          mkdir -p "${FF_SRC}"
+          curl -fsSL https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz | tar -xJ -C "${FF_SRC}" --strip-components=1
+          cd "${FF_SRC}"
+          ./configure \
+            --prefix="${FF_PREFIX}" \
+            --cc=clang-15 \
+            --disable-everything \
+            --enable-decoder=xma2,atrac9 \
+            --disable-programs \
+            --disable-doc \
+            --disable-network \
+            --disable-autodetect \
+            --disable-avdevice \
+            --disable-avformat \
+            --disable-avfilter \
+            --disable-swscale \
+            --disable-swresample \
+            --disable-postproc \
+            --enable-static \
+            --disable-shared \
+            --extra-cflags="-fPIC"
+          make -j"$(nproc)"
+          make install
+          ls -lh "${FF_PREFIX}/lib/libavcodec.a" "${FF_PREFIX}/lib/libavutil.a"
+
+      - name: Configure & Build full Linux x64 binary
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cmake -S runtime -B build/linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang-15 \
+            -DCMAKE_CXX_COMPILER=clang++-15 \
+            -DPEGGLE2_FFMPEG_STATIC_ROOT="$RUNNER_TEMP/ffmpeg-static" \
+            -DPEGGLE2_VERSION_OVERRIDE="${VERSION}"
+          cmake --build build/linux
+
+      - name: Package and verify Linux x64 tar.gz
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          echo "=== Shared library dependencies ==="
+          ldd build/linux/Peggle2
+          if ldd build/linux/Peggle2 | grep -E 'libavcodec|libavutil'; then
+            echo "::error::Linux binary unexpectedly linked FFmpeg dynamically"
+            exit 1
+          fi
+          echo "=== Max GLIBC symbol version ==="
+          objdump -T build/linux/Peggle2 | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 5 || true
+
+          STAGE="dist/Peggle2-${VERSION}-linux-x64"
+          mkdir -p "${STAGE}" out
+          cp build/linux/Peggle2 "${STAGE}/Peggle2"
+          chmod +x "${STAGE}/Peggle2"
+          cp build/linux/libdxcompiler.so "${STAGE}/libdxcompiler.so"
+          cp LICENSE THIRD_PARTY_LICENSES.md "${STAGE}/"
+
+          ARCHIVE="Peggle2-${VERSION}-linux-x64.tar.gz"
+          tar -czf "out/${ARCHIVE}" -C dist "Peggle2-${VERSION}-linux-x64"
+
+          # Round-trip unpack verification
+          VERIFY_DIR="$RUNNER_TEMP/verify-linux"
+          rm -rf "${VERIFY_DIR}"
+          mkdir -p "${VERIFY_DIR}"
+          tar -xzf "out/${ARCHIVE}" -C "${VERIFY_DIR}"
+          test -x "${VERIFY_DIR}/Peggle2-${VERSION}-linux-x64/Peggle2"
+          test -f "${VERIFY_DIR}/Peggle2-${VERSION}-linux-x64/libdxcompiler.so"
+          test -f "${VERIFY_DIR}/Peggle2-${VERSION}-linux-x64/LICENSE"
+          test -f "${VERIFY_DIR}/Peggle2-${VERSION}-linux-x64/THIRD_PARTY_LICENSES.md"
+
+          SHA="$(sha256sum "out/${ARCHIVE}" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -c%s "out/${ARCHIVE}")"
+          SIZE_MB="$(awk "BEGIN {printf \"%.1f\", ${SIZE_BYTES}/1048576}")"
+          printf "%s  %s\n" "${SHA}" "${ARCHIVE}" > "out/SHA256SUMS-linux-x64.txt"
+          {
+            echo "### Linux x64 (${VERSION})"
+            echo "- **Archive:** \`${ARCHIVE}\` (${SIZE_MB} MB / ${SIZE_BYTES} bytes)"
+            echo "- **SHA-256:** \`${SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Peggle2-${{ inputs.version }}-linux-x64
+          path: out/*
+          retention-days: 14
