@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -35,6 +36,7 @@
 #pragma comment(lib, "winhttp.lib")
 #else
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -273,7 +275,8 @@ namespace
         std::unique_lock<std::mutex> contentLock;
         bool ProtectSaves(const Release& rel, std::string& error)
         {
-            contentLock = std::unique_lock<std::mutex>(ContentMutationLock());
+            if (!contentLock.owns_lock())
+                contentLock = std::unique_lock<std::mutex>(ContentMutationLock());
             if (HasOpenSave())
             {
                 error = "A save is in use. Please try again after the game finishes saving.";
@@ -600,10 +603,74 @@ namespace
         _exit(0);
     }
 
+#if defined(__APPLE__)
+    bool InstallMacBundleWithAdminPrompt(const std::filesystem::path& app,
+                                         const std::filesystem::path& bundle,
+                                         const std::filesystem::path& swap)
+    {
+        static const char kScript[] =
+            "on run argv\n"
+            "  set src to quoted form of item 1 of argv\n"
+            "  set dst to quoted form of item 2 of argv\n"
+            "  set swp to quoted form of item 3 of argv\n"
+            "  set own to quoted form of item 4 of argv\n"
+            "  set cmd to \"mkdir -p \" & swp & \" && ditto \" & src & \" \" & swp & \"/Peggle2.app && "
+            "codesign --verify --deep --strict \" & swp & \"/Peggle2.app || { rm -rf \" & swp & \"; exit 1; }; "
+            "mv \" & dst & \" \" & swp & \"/previous.app || { rm -rf \" & swp & \"; exit 1; }; "
+            "if mv \" & swp & \"/Peggle2.app \" & dst & \"; then "
+            "chown -R \" & own & \" \" & dst & \" 2>/dev/null || true; rm -rf \" & swp & \"; "
+            "else if mv \" & swp & \"/previous.app \" & dst & \"; then rm -rf \" & swp & \"; fi; exit 1; fi\"\n"
+            "  do shell script cmd with administrator privileges\n"
+            "end run\n";
+        std::string srcStr = app.string();
+        std::string dstStr = bundle.string();
+        std::string swpStr = swap.string();
+        std::string ownStr = std::to_string(getuid()) + ":" + std::to_string(getgid());
+        pid_t pid = fork();
+        if (pid < 0) return false;
+        if (pid == 0)
+        {
+            char* args[] = {
+                const_cast<char*>("/usr/bin/osascript"),
+                const_cast<char*>("-e"),
+                const_cast<char*>(kScript),
+                const_cast<char*>("--"),
+                srcStr.data(),
+                dstStr.data(),
+                swpStr.data(),
+                ownStr.data(),
+                nullptr
+            };
+            execv("/usr/bin/osascript", args);
+            _exit(127);
+        }
+        int status = 0;
+        while (waitpid(pid, &status, 0) < 0)
+        {
+            if (errno != EINTR) return false;
+        }
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+#endif
+
     bool Install(const Release& rel, std::string& error)
     {
         namespace fs = std::filesystem;
         const fs::path self = peggle2::plat::ExecutablePath();
+#if defined(__APPLE__)
+        for (auto bundle = self; bundle.has_parent_path() && bundle != bundle.parent_path(); bundle = bundle.parent_path())
+        {
+            if (bundle.extension() != ".app") continue;
+            if (bundle.string().find("/AppTranslocation/") != std::string::npos)
+            {
+                Log("[update] refusing to update translocated app at %s", bundle.string().c_str());
+                error = "Peggle2.app is running from a temporary macOS folder (App Translocation). "
+                        "Drag Peggle2.app into Applications, reopen it from there, and try updating again.";
+                return false;
+            }
+            break;
+        }
+#endif
         Staging stage;
         if (!stage.Prepare(rel, error) || !Download(rel.assetUrl, stage.archive, error)) return false;
         if (!ExtractPosixArchive(stage.archive, stage.files))
@@ -636,29 +703,86 @@ namespace
             // Prepare on the app volume before touching the live bundle. The data
             // directory and the app can be on different volumes.
             auto swap = bundle.parent_path() / (".peggle2-swap-" + std::to_string(peggle2::plat::TickMs()));
-            if (!fs::create_directory(swap, ec)) { error = "Cannot write to the app folder."; return false; }
-            auto next = swap / "Peggle2.app", previous = swap / "previous.app";
-            std::string copy = "ditto " + ShellQuote(app.string()) + " " + ShellQuote(next.string());
-            std::string verify = "codesign --verify --deep --strict " + ShellQuote(next.string());
-            if (std::system(copy.c_str()) != 0 || std::system(verify.c_str()) != 0)
+            bool needAdmin = false;
+            if (!fs::create_directory(swap, ec))
             {
-                fs::remove_all(swap, ec);
-                error = "Could not stage and verify the new app bundle.";
-                return false;
+                Log("[update] cannot create swap folder %s: %s (%d)",
+                    swap.string().c_str(), ec.message().c_str(), ec.value());
+                if (ec == std::errc::read_only_file_system)
+                {
+                    error = "Peggle2.app is on a read-only folder (" + bundle.parent_path().string() +
+                            "). Copy it to Applications, reopen it, and try updating again.";
+                    return false;
+                }
+                if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted)
+                {
+                    needAdmin = true;
+                }
+                else
+                {
+                    error = "Cannot write to the app folder (" + bundle.parent_path().string() + ": " + ec.message() + ").";
+                    return false;
+                }
             }
-            if (!stage.ProtectSaves(rel, error)) { fs::remove_all(swap, ec); return false; }
-            fs::rename(bundle, previous, ec);
-            if (ec) { fs::remove_all(swap, ec); error = "Could not move the running app."; return false; }
-            fs::rename(next, bundle, ec);
-            if (ec)
+            if (!needAdmin)
             {
-                fs::rename(previous, bundle, ec);
-                error = "Could not replace the app.";
-                if (ec) error += " The original is at " + previous.string();
-                else fs::remove_all(swap, ec);
-                return false;
+                auto next = swap / "Peggle2.app", previous = swap / "previous.app";
+                std::string copy = "ditto " + ShellQuote(app.string()) + " " + ShellQuote(next.string());
+                std::string verify = "codesign --verify --deep --strict " + ShellQuote(next.string());
+                if (std::system(copy.c_str()) != 0 || std::system(verify.c_str()) != 0)
+                {
+                    fs::remove_all(swap, ec);
+                    error = "Could not stage and verify the new app bundle.";
+                    return false;
+                }
+                if (!stage.ProtectSaves(rel, error)) { fs::remove_all(swap, ec); return false; }
+                fs::rename(bundle, previous, ec);
+                if (ec)
+                {
+                    Log("[update] cannot move running app %s: %s (%d)",
+                        bundle.string().c_str(), ec.message().c_str(), ec.value());
+                    fs::remove_all(swap, ec);
+                    if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted)
+                    {
+                        needAdmin = true;
+                    }
+                    else
+                    {
+                        error = "Could not move the running app (" + ec.message() + ").";
+                        return false;
+                    }
+                }
+                else
+                {
+                    fs::rename(next, bundle, ec);
+                    if (ec)
+                    {
+                        fs::rename(previous, bundle, ec);
+                        error = "Could not replace the app.";
+                        if (ec) error += " The original is at " + previous.string();
+                        else fs::remove_all(swap, ec);
+                        return false;
+                    }
+                    fs::remove_all(swap, ec);
+                }
             }
-            fs::remove_all(swap, ec);
+            if (needAdmin)
+            {
+                std::string preVerify = "codesign --verify --deep --strict " + ShellQuote(app.string());
+                if (std::system(preVerify.c_str()) != 0)
+                {
+                    error = "Downloaded Peggle2.app failed signature verification.";
+                    return false;
+                }
+                if (!stage.ProtectSaves(rel, error)) return false;
+                Log("[update] requesting macOS administrator permission to update %s", bundle.string().c_str());
+                if (!InstallMacBundleWithAdminPrompt(app, bundle, swap))
+                {
+                    error = "Could not update " + bundle.parent_path().string() +
+                            ". Move Peggle2.app to ~/Applications or grant administrator permission and try again.";
+                    return false;
+                }
+            }
             stage.Clean();
             Log("[update] installed %s (.app bundle): restarting", rel.tag.c_str());
             return SpawnAndExitPosix(error, bundle, bundle.parent_path(), true);
