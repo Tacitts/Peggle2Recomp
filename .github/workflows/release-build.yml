@@ -75,6 +75,22 @@ jobs:
           test -f ppc/ppc_config.h
           test -f ppc/ppc_func_mapping.cpp
           test -f runtime/generated/import_stubs.cpp
+          # Mach-O/Darwin does not support __attribute__((alias(...))); replace each weak alias
+          # with a weak tail-call wrapper to __imp__<name> so strong runtime hooks still override it.
+          python3 - << 'PY'
+          import glob, re
+          pat = re.compile(r'^__attribute__\(\(alias\("__imp__([A-Za-z0-9_]+)"\)\)\) PPC_WEAK_FUNC\(\1\);$', re.M)
+          replaced = 0
+          for path in sorted(glob.glob("ppc/ppc_recomp.*.cpp")):
+              with open(path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              out, n = pat.subn(r'PPC_FUNC_IMPL(__imp__\1); PPC_WEAK_FUNC(\1) { __imp__\1(ctx, base); }', src)
+              if n:
+                  with open(path, "w", encoding="utf-8") as f:
+                      f.write(out)
+                  replaced += n
+          print(f"Rewrote {replaced} Darwin weak-alias wrappers")
+          PY
           echo "Guest PPC sources ready: $(ls ppc/ppc_recomp.*.cpp | wc -l) translation units"
 
       - name: Clone third-party dependencies
