@@ -14,6 +14,7 @@ bool IntroSkipPressingA();   // skip_intro.cpp
 #include <mutex>
 
 #ifdef _WIN32
+#include <mmsystem.h>
 #include <xinput.h>
 #else
 #include <SDL.h>
@@ -69,60 +70,61 @@ namespace
         }
     }
 
-    // Query connected XInput HID devices (paths containing "IG_") to get friendly product names.
+    std::string QueryRegistryOemName(uint16_t vid, uint16_t pid)
+    {
+        if (!vid && !pid) return {};
+        wchar_t subkey[160]{};
+        swprintf_s(subkey,
+                   L"SYSTEM\\CurrentControlSet\\Control\\MediaProperties\\PrivateProperties\\Joystick\\OEM\\VID_%04X&PID_%04X",
+                   unsigned(vid), unsigned(pid));
+        const HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
+        for (HKEY root : roots)
+        {
+            HKEY hKey = nullptr;
+            if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) continue;
+            wchar_t wbuf[128]{};
+            DWORD type = 0, bytes = sizeof(wbuf) - sizeof(wchar_t);
+            LSTATUS rc = RegQueryValueExW(hKey, L"OEMName", nullptr, &type, reinterpret_cast<LPBYTE>(wbuf), &bytes);
+            RegCloseKey(hKey);
+            if (rc == ERROR_SUCCESS && type == REG_SZ && wbuf[0])
+            {
+                int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1)
+                {
+                    std::string out(size_t(n - 1), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out.data(), n, nullptr, nullptr);
+                    return out;
+                }
+            }
+        }
+        return {};
+    }
+
+    // Query connected multimedia joystick devices via winmm (no Raw Input / hid.dll dynamic loading).
     std::vector<std::string> QueryWindowsXInputNames()
     {
         std::vector<std::string> out;
-        UINT count = 0;
-        if (GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST)) != 0 || count == 0)
-            return out;
-        std::vector<RAWINPUTDEVICELIST> list(count);
-        if (GetRawInputDeviceList(list.data(), &count, sizeof(RAWINPUTDEVICELIST)) == UINT(-1))
-            return out;
-
-        using HidProductFn = BOOLEAN(WINAPI*)(HANDLE, PVOID, ULONG);
-        static HidProductFn pHidD_GetProductString = []() -> HidProductFn {
-            HMODULE h = LoadLibraryW(L"hid.dll");
-            return h ? reinterpret_cast<HidProductFn>(GetProcAddress(h, "HidD_GetProductString")) : nullptr;
-        }();
-
-        for (UINT i = 0; i < count; ++i)
+        UINT maxDevs = joyGetNumDevs();
+        if (maxDevs > 16) maxDevs = 16;
+        for (UINT id = 0; id < maxDevs; ++id)
         {
-            if (list[i].dwType != RIM_TYPEHID) continue;
-            UINT sz = 0;
-            if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, nullptr, &sz) == UINT(-1) || sz == 0)
-                continue;
-            std::wstring path(sz, L'\0');
-            if (GetRawInputDeviceInfoW(list[i].hDevice, RIDI_DEVICENAME, path.data(), &sz) == UINT(-1))
-                continue;
-            std::wstring upper = path;
-            for (wchar_t& ch : upper) if (ch >= L'a' && ch <= L'z') ch = wchar_t(ch - L'a' + L'A');
-            if (upper.find(L"IG_") == std::wstring::npos) continue;
+            JOYINFOEX ji{};
+            ji.dwSize = sizeof(ji);
+            ji.dwFlags = JOY_RETURNBUTTONS;
+            if (joyGetPosEx(id, &ji) != JOYERR_NOERROR) continue;
 
-            // Parse VID_xxxx & PID_xxxx if present.
-            uint32_t vid = 0, pid = 0;
-            if (auto p = upper.find(L"VID_"); p != std::wstring::npos && p + 8 <= upper.size())
-                vid = wcstoul(upper.c_str() + p + 4, nullptr, 16);
-            if (auto p = upper.find(L"PID_"); p != std::wstring::npos && p + 8 <= upper.size())
-                pid = wcstoul(upper.c_str() + p + 4, nullptr, 16);
+            JOYCAPSW caps{};
+            if (joyGetDevCapsW(id, &caps, sizeof(caps)) != JOYERR_NOERROR) continue;
 
-            std::string name = FriendlyXboxName(vid, pid);
-            if (name.empty() && pHidD_GetProductString)
+            std::string name = FriendlyXboxName(caps.wMid, caps.wPid);
+            if (name.empty()) name = QueryRegistryOemName(caps.wMid, caps.wPid);
+            if (name.empty() && caps.szPname[0] && wcscmp(caps.szPname, L"Microsoft PC-joystick driver") != 0)
             {
-                HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (h != INVALID_HANDLE_VALUE)
+                int n = WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 1)
                 {
-                    wchar_t wbuf[128]{};
-                    if (pHidD_GetProductString(h, wbuf, sizeof(wbuf)) && wbuf[0])
-                    {
-                        int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
-                        if (n > 1)
-                        {
-                            name.resize(size_t(n - 1));
-                            WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, name.data(), n, nullptr, nullptr);
-                        }
-                    }
-                    CloseHandle(h);
+                    name.resize(size_t(n - 1));
+                    WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name.data(), n, nullptr, nullptr);
                 }
             }
             if (name.empty()) name = "Xbox Controller";
