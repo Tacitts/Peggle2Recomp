@@ -185,41 +185,48 @@ namespace
     }
 #endif
 
+#ifdef _WIN32
+    void ScanWindowsHostSlots()
+    {
+        static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
+        if (hiddenTest) return;
+        static std::mutex scanLock;
+        static uint64_t nextScan = 0;
+        std::lock_guard<std::mutex> lk(scanLock);
+        uint64_t now = peggle2::plat::TickMs();
+        if (now < nextScan) return;
+        nextScan = now + 2000;
+        int s0 = g_hostSlots[0].load(std::memory_order_relaxed);
+        int s1 = g_hostSlots[1].load(std::memory_order_relaxed);
+        int found[2] = { -1, -1 };
+        int n = 0;
+        XINPUT_STATE st{};
+        for (int i = 0; i < 4 && n < 2; i++)
+            if (XInputGetState(i, &st) == ERROR_SUCCESS) found[n++] = i;
+        if (found[0] != s0) Log("[input] host controller 1 %s", found[0] >= 0 ? "connected" : "not found");
+        if (found[1] != s1) Log("[input] host controller 2 %s", found[1] >= 0 ? "connected" : "not found");
+        g_hostSlots[0].store(found[0], std::memory_order_release);
+        g_hostSlots[1].store(found[1], std::memory_order_release);
+        if (found[0] != s0 || found[1] != s1 || (found[0] >= 0 && g_hostNames[0].empty()) || (found[1] >= 0 && g_hostNames[1].empty()))
+        {
+            auto names = (found[0] >= 0 || found[1] >= 0) ? QueryWindowsXInputNames() : std::vector<std::string>{};
+            std::lock_guard<std::mutex> nl(g_hostNameLock);
+            for (int k = 0; k < 2; ++k)
+            {
+                if (found[k] < 0) g_hostNames[k].clear();
+                else if (size_t(k) < names.size()) g_hostNames[k] = names[size_t(k)];
+                else g_hostNames[k] = "Xbox Controller";
+            }
+        }
+    }
+#endif
+
     void RefreshHostSlots()
     {
         static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
         if (hiddenTest) { UpdateP2SigninNotification(IsPlayer2Connected()); return; }
 #ifdef _WIN32
-        static std::mutex scanLock;
-        static uint64_t nextScan = 0;
-        std::lock_guard<std::mutex> lk(scanLock);
-        uint64_t now = peggle2::plat::TickMs();
-        int s0 = g_hostSlots[0].load(std::memory_order_relaxed);
-        int s1 = g_hostSlots[1].load(std::memory_order_relaxed);
-        if (now >= nextScan)
-        {
-            nextScan = now + 2000;
-            int found[2] = { -1, -1 };
-            int n = 0;
-            XINPUT_STATE st{};
-            for (int i = 0; i < 4 && n < 2; i++)
-                if (XInputGetState(i, &st) == ERROR_SUCCESS) found[n++] = i;
-            if (found[0] != s0) Log("[input] host controller 1 %s", found[0] >= 0 ? "connected" : "not found");
-            if (found[1] != s1) Log("[input] host controller 2 %s", found[1] >= 0 ? "connected" : "not found");
-            g_hostSlots[0].store(found[0], std::memory_order_release);
-            g_hostSlots[1].store(found[1], std::memory_order_release);
-            if (found[0] != s0 || found[1] != s1 || (found[0] >= 0 && g_hostNames[0].empty()) || (found[1] >= 0 && g_hostNames[1].empty()))
-            {
-                auto names = (found[0] >= 0 || found[1] >= 0) ? QueryWindowsXInputNames() : std::vector<std::string>{};
-                std::lock_guard<std::mutex> nl(g_hostNameLock);
-                for (int k = 0; k < 2; ++k)
-                {
-                    if (found[k] < 0) g_hostNames[k].clear();
-                    else if (size_t(k) < names.size()) g_hostNames[k] = names[size_t(k)];
-                    else g_hostNames[k] = "Xbox Controller";
-                }
-            }
-        }
+        ScanWindowsHostSlots();
 #endif
         UpdateP2SigninNotification(IsPlayer2Connected());
     }
@@ -441,6 +448,9 @@ namespace
 
 bool IsHostControllerConnected(int hostIdx)
 {
+#ifdef _WIN32
+    ScanWindowsHostSlots();
+#endif
     return hostIdx >= 0 && hostIdx < 2 && g_hostSlots[hostIdx].load(std::memory_order_acquire) >= 0;
 }
 
