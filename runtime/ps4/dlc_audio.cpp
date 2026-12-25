@@ -1361,8 +1361,10 @@ bool AddPs4SoundAndMusic(const RsbArchive& x360,
 
         std::unordered_map<uint32_t, std::vector<uint8_t>> sfxWems;
         std::mutex wemLock;
-        for (const auto& [grp, rows] : byGroup)
+        for (const auto& kv : byGroup)
         {
+            const auto& grp = kv.first;
+            const auto& rows = kv.second;
             if (cb.cancel && cb.cancel->load(std::memory_order_relaxed)) { error = "Cancelled."; return false; }
             const RsgRecord* g = ps4.FindGroup(grp);
             std::vector<uint8_t> part0;
@@ -1517,8 +1519,10 @@ bool AddPs4SoundAndMusic(const RsbArchive& x360,
         for (const auto& [sid, _] : musWanted) musByGroup[musRowBySid[sid]->group].push_back(musRowBySid[sid]);
 
         std::unordered_map<uint32_t, std::vector<uint8_t>> musRecords;
-        for (const auto& [grp, rows] : musByGroup)
+        for (const auto& kv : musByGroup)
         {
+            const auto& grp = kv.first;
+            const auto& rows = kv.second;
             if (cb.cancel && cb.cancel->load(std::memory_order_relaxed)) { error = "Cancelled."; return false; }
             const RsgRecord* g = ps4.FindGroup(grp);
             std::vector<uint8_t> part0;
