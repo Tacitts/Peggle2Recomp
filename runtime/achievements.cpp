@@ -17,6 +17,7 @@
 #include <rl_achievements.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
