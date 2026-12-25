@@ -90,6 +90,9 @@ jobs:
           mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Frameworks" "${APP}/Contents/Resources/vulkan/icd.d"
           cp build/macos/Peggle2 "${APP}/Contents/MacOS/Peggle2-bin"
           cp build/macos/libdxcompiler.dylib "${APP}/Contents/MacOS/"
+          if [ -f docs/images/logo.png ]; then
+            bash tools/make_mac_icon.sh docs/images/logo.png "${APP}/Contents/Resources/Peggle2.icns"
+          fi
           dylibbundler -od -b -x "${APP}/Contents/MacOS/Peggle2-bin" \
             -d "${APP}/Contents/Frameworks" \
             -p "@executable_path/../Frameworks/"
@@ -134,6 +137,7 @@ jobs:
           <plist version="1.0">
           <dict>
             <key>CFBundleExecutable</key><string>Peggle2</string>
+            <key>CFBundleIconFile</key><string>Peggle2</string>
             <key>CFBundleIdentifier</key><string>com.peggle2recomp.peggle2</string>
             <key>CFBundleName</key><string>Peggle 2</string>
             <key>CFBundlePackageType</key><string>APPL</string>
