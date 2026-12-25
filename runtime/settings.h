@@ -52,6 +52,7 @@ struct Settings
     // Bitmask of PlayerInputBits assigned to Player 1 and Player 2 (see Controls -> Players).
     uint32_t p1Inputs = 0x0Fu;         // Mouse | Key 1 | Key 2 | Controller 1
     uint32_t p2Inputs = 0x00u;         // None by default (assign in Controls -> Players for Local Duel)
+    std::string buttonPrompts = "auto"; // auto, xbox, keyboard, playstation, switch
 
     // [extras]
     bool achievementPopups = true;

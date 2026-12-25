@@ -5,6 +5,13 @@ builds, include this file alongside `LICENSE`.
 
 ---
 
+## Xelu's Free Controller & Keyboard Prompts (CC0 1.0)
+
+Dark keyboard artwork by Nicolae Berbece (Xelu), embedded in `runtime/prompt_keys_xelu.inc`.
+[Source](https://thoseawesomeguys.com/prompts/) and [CC0 dedication](https://creativecommons.org/publicdomain/zero/1.0/).
+
+---
+
 ## Dear ImGui (MIT License)
 
 Used for the start screen, `F1` settings overlay, `F2`/`F3` HUD, and achievement pop-ups

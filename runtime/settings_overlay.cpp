@@ -17,6 +17,7 @@
 #include "settings_overlay.h"
 #include "mouse_aim.h"
 #include "area_nav.h"
+#include "button_prompts.h"
 #include "achievements.h"
 #include "hd_pack.h"
 
@@ -570,6 +571,16 @@ namespace
     {
         Hint(g_captureRow >= 0 ? "Press a key for the highlighted control. Esc cancels, Delete clears it."
                                : "Click a key to change it.");
+        auto owner = [&](uint32_t column) {
+            return (s.p1Inputs & column) ? "Player 1" : (s.p2Inputs & column) ? "Player 2" : "Unassigned";
+        };
+        ImGui::Text("Key 1   %s      Key 2   %s", owner(kInputKeyboard1), owner(kInputKeyboard2));
+        auto assigned = [&](int row) {
+            return ((s.p1Inputs & kInputKeyboard1) && s.keys[row][0]) ||
+                   ((s.p1Inputs & kInputKeyboard2) && s.keys[row][1]);
+        };
+        if (!assigned(10) || !assigned(14) || !assigned(15))
+            Hint("Player 1 is missing keyboard aim or fire controls. Check the columns enabled under Players.");
         if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH))
         {
             ImGui::TableSetupColumn("Control");
@@ -654,6 +665,31 @@ namespace
 
     void ControlsTab(Settings& s, float footerH)
     {
+        static const std::pair<const char*, const char*> promptModes[] = {
+            { "Auto (last device used)", "auto" },
+            { "Xbox controller",         "xbox" },
+            { "Keyboard keys",           "keyboard" },
+            { "PlayStation",             "playstation" },
+            { "Nintendo Switch",         "switch" },
+        };
+        const char* curPrompt = promptModes[0].first;
+        for (auto& [name, code] : promptModes)
+            if (s.buttonPrompts == code) curPrompt = name;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Button prompts");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+        if (ImGui::BeginCombo("##button_prompts", curPrompt))
+        {
+            for (auto& [name, code] : promptModes)
+                if (ImGui::Selectable(name, s.buttonPrompts == code)) s.buttonPrompts = code;
+            ImGui::EndCombo();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("(updates live for remapped buttons & keys)");
+        if (s.buttonPrompts == "switch")
+            Hint("Switch labels follow the physical button positions. The bottom button is B and the right button is A.");
+
         if (ImGui::BeginTabBar("controls_tabs"))
         {
             if (ImGui::BeginTabItem("Mouse"))
@@ -1292,8 +1328,8 @@ namespace
                 ImGui::End();
                 return;
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false)) { g_achFilter = (g_achFilter + 2) % 3; g_achResetScroll = true; }
-            if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false)) { g_achFilter = (g_achFilter + 1) % 3; g_achResetScroll = true; }
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) { g_achFilter = (g_achFilter + 2) % 3; g_achResetScroll = true; }
+            if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) { g_achFilter = (g_achFilter + 1) % 3; g_achResetScroll = true; }
         }
 
         const auto& list = Achievements();
@@ -1513,7 +1549,14 @@ namespace
         ImGui::Spacing();
         if (!justOpened && ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s))) CloseAchievementsOverlay();
         else if (justOpened) ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s));
-        const char* hint = "Esc / B to close   |   LB / RB to filter";
+        const char* hint = "Esc to close   |   Left / Right to filter";
+        switch (PromptActiveDevice())
+        {
+        case PromptDevice::PlayStation: hint = "Circle to close   |   L1 / R1 to filter"; break;
+        case PromptDevice::Switch: hint = "A to close   |   L / R to filter"; break;
+        case PromptDevice::Xbox: hint = "B to close   |   LB / RB to filter"; break;
+        default: break;
+        }
         float hintW = ImGui::CalcTextSize(hint).x + 6.0f * s;
         float rightX = ImGui::GetContentRegionMax().x - hintW;
         if (rightX > ImGui::GetCursorPosX() + 12.0f * s)
@@ -1662,12 +1705,17 @@ static bool DecodePng(const std::filesystem::path* file, const std::vector<uint8
 #endif
 }
 
-#ifndef _WIN32
 bool DecodePngFile(const std::filesystem::path& path, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h)
 {
     return DecodePng(&path, nullptr, rgba, w, h);
 }
-#endif
+
+bool DecodePngBytes(const uint8_t* data, size_t size, std::vector<uint8_t>& rgba, uint32_t& w, uint32_t& h)
+{
+    if (!data || !size) return false;
+    std::vector<uint8_t> bytes(data, data + size);
+    return DecodePng(nullptr, &bytes, rgba, w, h);
+}
 
 #ifdef _WIN32
 // RGBA8 pixels -> a texture with its SRV in descriptor slot `slot` of the overlay's heap.

@@ -4,6 +4,7 @@
 #include "settings.h"
 #include "mouse_aim.h"
 #include "area_nav.h"
+#include "button_prompts.h"
 #include "settings_overlay.h"
 bool IntroSkipPressingA();   // skip_intro.cpp
 
@@ -263,11 +264,17 @@ namespace
 
     void MergeHostPadForMask(XINPUT_GAMEPAD& pad, uint32_t mask, const Settings& set, int player)
     {
+        auto hasPadActivity = [](const XINPUT_GAMEPAD& c) {
+            return c.wButtons != 0 || c.bLeftTrigger > 64 || c.bRightTrigger > 64 ||
+                   std::abs(int(c.sThumbLX)) > 12000 || std::abs(int(c.sThumbLY)) > 12000 ||
+                   std::abs(int(c.sThumbRX)) > 12000 || std::abs(int(c.sThumbRY)) > 12000;
+        };
         if (mask & kInputController1)
         {
             XINPUT_GAMEPAD c{};
             if (ReadHostController(0, c))
             {
+                if (!OverlayOpen() && hasPadActivity(c)) PromptNotifyControllerInput(player);
                 pad.wButtons |= c.wButtons;
                 pad.sThumbLX = MergeAxis(pad.sThumbLX, c.sThumbLX);
                 pad.sThumbLY = MergeAxis(pad.sThumbLY, c.sThumbLY);
@@ -282,6 +289,7 @@ namespace
             XINPUT_GAMEPAD c{};
             if (ReadHostController(1, c))
             {
+                if (!OverlayOpen() && hasPadActivity(c)) PromptNotifyControllerInput(player);
                 pad.wButtons |= c.wButtons;
                 pad.sThumbLX = MergeAxis(pad.sThumbLX, c.sThumbLX);
                 pad.sThumbLY = MergeAxis(pad.sThumbLY, c.sThumbLY);
@@ -478,6 +486,7 @@ void SetHostKey(int vk, bool down)
     g_keys[vk].store(down, std::memory_order_relaxed);
     if (down)
     {
+        if (!OverlayOpen()) PromptNotifyKeyboardInput(vk);
         g_tapped[0][vk].store(true, std::memory_order_relaxed);
         if (MouseDuelSessionActive()) g_tapped[1][vk].store(true, std::memory_order_relaxed);
     }
