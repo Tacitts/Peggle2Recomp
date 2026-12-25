@@ -2,6 +2,7 @@
 // Adapted from ChanseyIsTheBest/peggle2-nx tools/ps4_dlc/rton.py (GPL-3.0).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>

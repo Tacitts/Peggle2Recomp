@@ -2,6 +2,7 @@
 // premultiplied-alpha Lanczos-3 resampling, and transparent-pixel color bleeding.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
