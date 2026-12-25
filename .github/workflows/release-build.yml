@@ -57,7 +57,7 @@ jobs:
         with:
           repository: ${{ inputs.ppc_repo }}
           ref: ${{ inputs.ppc_ref }}
-          token: ${{ secrets.PPC_REPO_TOKEN }}
+          ssh-key: ${{ secrets.PPC_REPO_SSH_KEY }}
           path: _ppc_private
           persist-credentials: false
 
@@ -236,7 +236,7 @@ jobs:
         with:
           repository: ${{ inputs.ppc_repo }}
           ref: ${{ inputs.ppc_ref }}
-          token: ${{ secrets.PPC_REPO_TOKEN }}
+          ssh-key: ${{ secrets.PPC_REPO_SSH_KEY }}
           path: _ppc_private
           persist-credentials: false
 
