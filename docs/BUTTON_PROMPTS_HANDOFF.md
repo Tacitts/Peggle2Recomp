@@ -33,3 +33,9 @@ Tests ran against isolated saves with automated window input and in-game screens
 1. Exercise physical controllers, including hot-plug and Auto transitions. Forced glyph previews only verified rendering.
 2. Run gameplay on Linux and macOS. The GitHub runtime check uses guest stubs and cannot verify the actual game hooks.
 3. Verify later tutorial sequences, replay completion, and multiplayer text in live sessions. Re-enter a screen if it cached text before a device change. English substitutions leave other translations intact.
+
+## Expanded DLC lobby
+
+The follow-up commit adds runtime hooks in `runtime/dlc/peggle2_dlc_lobby.cpp` for extra master buttons and layout placeholders. The eight-card branch in `runtime/mouse_aim.cpp` uses individual rectangles for the curved row. The stock six-card branch remains available.
+
+The Windows build included these hooks. The playtests above used the stock six-card layout. With both DLC masters installed and enabled, verify all eight slots, especially Windy, Jimmy and Random. Check hover, click, controller focus, both players locking in, and returning to the lobby. Repeat with DLC disabled to confirm the stock layout. If guest code is regenerated, verify the caller addresses and register assumptions in the hooks for `0x82203FD8` and `0x82209548`.

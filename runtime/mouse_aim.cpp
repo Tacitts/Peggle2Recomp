@@ -160,12 +160,20 @@ namespace
         // UI draws them left-to-right as [1, 2, ..., N-1, 0].
         if (DlcMultiplayerLobbyExpanded())
         {
-            if (px >= 238.0f && px < 1042.0f && py >= 50.0f && py <= 178.0f)
+            static constexpr LobbyRect kCards8[8] = {
+                { 312.0f, 91.0f,  398.0f, 187.0f, 13.0f },   // slot 0: Bjorn (masterIdx 1)
+                { 401.0f, 82.0f,  487.0f, 178.0f, 13.0f },   // slot 1: Jeffrey (masterIdx 2)
+                { 488.0f, 73.0f,  574.0f, 169.0f, 13.0f },   // slot 2: Berg (masterIdx 3)
+                { 575.0f, 64.0f,  661.0f, 160.0f, 13.0f },   // slot 3: Gnorman (masterIdx 4)
+                { 662.0f, 64.0f,  748.0f, 160.0f, 13.0f },   // slot 4: Luna (masterIdx 5)
+                { 748.0f, 73.0f,  834.0f, 169.0f, 13.0f },   // slot 5: Windy (masterIdx 6)
+                { 835.0f, 82.0f,  921.0f, 178.0f, 13.0f },   // slot 6: Jimmy (masterIdx 7)
+                { 923.0f, 91.0f, 1009.0f, 187.0f, 13.0f },   // slot 7: Random ? (masterIdx 0)
+            };
+            for (int i = 0; i < 8; i++)
             {
-                int slot = std::clamp(int((px - 238.0f) / 100.5f), 0, 7);
-                int masterIdx = (slot + 1) % 8;
-                float x0 = 238.0f + slot * 100.5f + 3.0f;
-                return { LobbyHitKind::Card, masterIdx, { x0, 50.0f, x0 + 94.5f, 178.0f, 14.0f } };
+                if (px >= kCards8[i].x0 && px <= kCards8[i].x1 && py >= kCards8[i].y0 && py <= kCards8[i].y1)
+                    return { LobbyHitKind::Card, (i + 1) % 8, kCards8[i] };
             }
         }
         else

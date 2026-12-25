@@ -245,3 +245,82 @@ REX_HOOK_RAW(sub_822346A8) {
   }
   __imp__sub_822346A8(ctx, base);
 }
+
+// Runtime hooks replacing the PPC patches from peggle2-nx's tools/mp_masters.py so Jimmy and Windy
+// appear in the Local Duel / Multiplayer lobby without needing to modify generated ppc/ files.
+extern "C" {
+REX_FUNC(__imp__sub_82203FD8);  // MultiplayerMasterButton init(button, groupNameStr)
+REX_FUNC(__imp__sub_82209048);  // map<int, MultiplayerMasterButton>::operator[]
+REX_FUNC(__imp__sub_8236DF20);  // std::string assign/copy(dst, src)
+REX_FUNC(__imp__sub_825EE8C0);  // operator delete / free
+REX_FUNC(__imp__sub_82209548);  // map<int, Placeholder*>::operator[] in sub_82207658
+}
+
+REX_HOOK_RAW(sub_82203FD8) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  const uint32_t callerSp = ctx.r1.u32;
+  const uint32_t mapAddr = ctx.r29.u32;
+  __imp__sub_82203FD8(ctx, base);
+  if (lr != 0x82206EA0u || !On() || g_buttons <= kLobbyMasters) return;
+  const peggle2::dlc::Guest g{ctx, base};
+  if (g.u32(callerSp + 80u) != kLobbyMasters - 1u) return;
+
+  // Button 4 (the 5th master) just finished initializing in sub_82206AC0's loop.
+  // Create buttons 5 .. g_buttons-1 in the same map before sub_82206AC0 walks the map.
+  const PPCContext saved = ctx;
+  const uint32_t mastersBegin = g.u32(kMastersBegin);
+  if (peggle2::dlc::Guest::Plausible(mastersBegin) && peggle2::dlc::Guest::Plausible(mapAddr)) {
+    for (uint32_t idx = kLobbyMasters; idx < g_buttons; ++idx) {
+      PPCContext c = saved;
+      c.r1.u32 = callerSp - 0x200u;
+      const uint32_t keyAddr = c.r1.u32 + 0x100u;
+      const uint32_t strAddr = c.r1.u32 + 0x120u;
+      const peggle2::dlc::Guest cg{c, base};
+      cg.set32(keyAddr, idx);
+      c.r3.u64 = mapAddr;
+      c.r4.u64 = keyAddr;
+      __imp__sub_82209048(c, base);
+      const uint32_t btn = c.r3.u32;
+      if (!peggle2::dlc::Guest::Plausible(btn)) continue;
+
+      std::memset(base + strAddr, 0, 24);
+      cg.set32(strAddr + 20u, 15u);
+      c.r3.u64 = strAddr;
+      c.r4.u64 = mastersBegin + idx * 256u + 128u;
+      __imp__sub_8236DF20(c, base);
+
+      c.r4.u64 = c.r3.u64;
+      c.r3.u64 = btn;
+      __imp__sub_82203FD8(c, base);
+
+      if (cg.u32(strAddr + 20u) >= 16u) {
+        const uint32_t heapStr = cg.u32(strAddr);
+        if (peggle2::dlc::Guest::Plausible(heapStr)) {
+          c.r3.u64 = heapStr;
+          __imp__sub_825EE8C0(c, base);
+        }
+      }
+    }
+  }
+  ctx = saved;
+}
+
+REX_HOOK_RAW(sub_82209548) {
+  const uint32_t lr = uint32_t(ctx.lr);
+  const uint32_t layout = ctx.r29.u32;
+  int32_t key = 0;
+  if (lr == 0x82207820u && peggle2::dlc::Guest::Plausible(ctx.r4.u32)) {
+    key = int32_t(peggle2::dlc::Guest{ctx, base}.u32(ctx.r4.u32));
+  }
+  __imp__sub_82209548(ctx, base);
+  if (!On() || g_buttons <= kLobbyMasters || !g_extra || !peggle2::dlc::Guest::Plausible(layout)) return;
+  if (lr == 0x822077E0u) {
+    // All 6 stock placeholders are about to finish inserting; rewrite the layout to the PS4's 8-slot row.
+    peggle2_mp_placeholder(&ctx, base, layout, kLobbyMasters);
+  } else if (lr == 0x82207820u && key >= int32_t(kLobbyMasters) && key < int32_t(g_buttons)) {
+    const uint32_t ph = peggle2_mp_placeholder(&ctx, base, layout, uint32_t(key));
+    if (ph && peggle2::dlc::Guest::Plausible(ctx.r3.u32)) {
+      peggle2::dlc::Guest{ctx, base}.set32(ctx.r3.u32, ph);
+    }
+  }
+}
