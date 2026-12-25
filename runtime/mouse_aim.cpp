@@ -35,6 +35,8 @@
 #include <numbers>
 #include <cstring>
 
+bool DlcMultiplayerLobbyExpanded();   // dlc/peggle2_dlc_lobby.cpp
+
 namespace
 {
     constexpr float kScreenX0 = 343.08f, kScreenY0 = -0.19f, kScreenScale = 7.0695f;
@@ -155,7 +157,7 @@ namespace
         // Top row: character cards (6 in vanilla, 8 with Magical Masters DLC).
         // Internal master indices put Random (?) at 0 and the masters at 1..N-1, while the
         // UI draws them left-to-right as [1, 2, ..., N-1, 0].
-        if (MagicalMastersSessionActive())
+        if (DlcMultiplayerLobbyExpanded())
         {
             if (px >= 238.0f && px < 1042.0f && py >= 50.0f && py <= 178.0f)
             {

@@ -152,6 +152,10 @@ void ScaleButton(const peggle2::dlc::Guest& g, uint32_t button) {
 
 }  // namespace
 
+bool DlcMultiplayerLobbyExpanded() {
+  return g_layout != 0 && g_buttons > kLobbyMasters;
+}
+
 // The function that builds the lobby (the one with the loop). Before it runs: how many masters get a button, and
 // the two placeholders the layout lacks (made once, from the game's heap). Its arguments are kept over the port's
 // calls of the game.
