@@ -70,7 +70,7 @@ uint32_t AllocateHostThunk(PPCFunc* fn);
 // Magical Masters DLC builder version: bump kMagicalMastersDlcVersion when a rebuild gives fixes
 // (soft recommendation banner); bump kMinMagicalMastersDlcVersion only if older main.rsb files
 // would crash or corrupt (hard gate that falls back to vanilla until reinstalled).
-constexpr uint32_t kMagicalMastersDlcVersion    = 2;
+constexpr uint32_t kMagicalMastersDlcVersion    = 3;
 constexpr uint32_t kMinMagicalMastersDlcVersion = 1;
 // True when the optional Magical Masters DLC overlay (mods/magical_masters/main.rsb) exists on disk.
 bool MagicalMastersInstalled(const std::filesystem::path& hintDir = {});
@@ -182,7 +182,14 @@ void StartWatchdog(int periodSeconds);
 void InitImports(const uint8_t* xexFile, size_t xexSize);   // fills IAT + variable slots
 bool IsHostControllerConnected(int hostIdx);                // input.cpp: true when host controller 0 or 1 is connected
 std::string HostControllerName(int hostIdx);                // input.cpp: display name of host controller 0 or 1
+int HostControllerPromptDevice(int hostIdx);                // input.cpp: PromptDevice enum value (0=Xbox, 2=PS, 3=Switch), -1 if none
 bool IsPlayer2Connected();                                  // input.cpp: true when guest slot 1 has an active input
+#ifdef _WIN32
+void InitWinControllers();
+#endif
+void UpdateHostSdlController();
+void HostControllerEvent(const void* event);
+void HostControllerFocus(bool focused);
 void NotifyPlayer2SigninChanged(bool connected);            // xam.cpp: posts XN_SYS_SIGNINCHANGED (0x3 / 0x1)
 
 // ---- Kernel objects ------------------------------------------------------------------

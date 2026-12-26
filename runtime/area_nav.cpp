@@ -599,7 +599,7 @@ namespace
 
     bool KeyBoundInSettings(int vk)
     {
-        const Settings& s = GetSettings();
+        const InputSettings& s = GetInputSettings();
         for (int i = 0; i < kKeyControlCount; ++i)
             if (s.keys[i][0] == vk || s.keys[i][1] == vk) return true;
         return false;
@@ -930,20 +930,20 @@ bool AreaNavHandleKeyDown(int vk, bool repeat)
     {
         if (repeat) return true;
         int idx = vk - '1';
-        if (idx < count) QueueJumpIndex(idx);
+        if (idx < count) { PromptNotifyNavigationKey(); QueueJumpIndex(idx); }
         return true;
     }
     if (vk >= VK_NUMPAD1 && vk <= VK_NUMPAD9)
     {
         if (repeat) return true;
         int idx = vk - VK_NUMPAD1;
-        if (idx < count) QueueJumpIndex(idx);
+        if (idx < count) { PromptNotifyNavigationKey(); QueueJumpIndex(idx); }
         return true;
     }
-    if (vk == VK_HOME) { if (!repeat) QueueJumpIndex(0); return true; }
+    if (vk == VK_HOME) { PromptNotifyNavigationKey(); if (!repeat) QueueJumpIndex(0); return true; }
     if (vk == VK_END)  { if (!repeat) QueueJumpIndex(count - 1); return true; }
-    if (vk == VK_PRIOR) { PromptNotifyKeyboardInput(vk); QueueJumpStep(-1); return true; }   // PageUp -> previous world
-    if (vk == VK_NEXT)  { PromptNotifyKeyboardInput(vk); QueueJumpStep(+1); return true; }   // PageDown -> next world
+    if (vk == VK_PRIOR) { PromptNotifyNavigationKey(); QueueJumpStep(-1); return true; }   // PageUp -> previous world
+    if (vk == VK_NEXT)  { PromptNotifyNavigationKey(); QueueJumpStep(+1); return true; }   // PageDown -> next world
     return false;
 }
 
@@ -1030,7 +1030,7 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
         int page = next ? VK_NEXT : VK_PRIOR;
         if (text.empty() && !KeyBoundInSettings(page))
         {
-            for (int shortcut : GetSettings().shortcuts)
+            for (int shortcut : GetInputSettings().shortcuts)
                 if (shortcut == page) return text;
             text = PromptKeyCapLabel(page);
         }

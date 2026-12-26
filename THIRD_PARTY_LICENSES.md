@@ -126,6 +126,6 @@ matching (`runtime/hd_pack.cpp`, `runtime/ps4/hd_builder.cpp`).
 
 ## SDL2 (zlib License)
 
-Used for windowing, Vulkan surface creation, audio output, and controller input on Linux and macOS
+Used for controller input on Windows (statically linked), Linux and macOS, plus windowing, Vulkan surface creation and audio output on Linux and macOS
 builds (`runtime/render_vk.cpp`, `runtime/audio.cpp`, `runtime/input.cpp`).
 See https://www.libsdl.org/license.php.

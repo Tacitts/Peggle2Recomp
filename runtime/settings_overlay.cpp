@@ -109,6 +109,11 @@ namespace
 }
 
 static int ShowDialog(const std::string& title, const std::string& text, bool question);
+static constexpr char kDlcReinstallNotice[] =
+    "Magical Masters update recommended. To restore invisible moving moons and cactus bumpers, "
+    "choose \"Reinstall DLC only...\" on the start screen and select your original PS4 package. "
+    "Your saves and base game stay intact.";
+
 static void DrawDialogs();
 static void RunAsync(std::function<void()> fn);
 static void InstallFrom(const std::filesystem::path& file);
@@ -544,7 +549,7 @@ namespace
             ImGui::TableHeadersRow();
             for (int b = 0; b < 16; b++)
             {
-                if (!kButtonNames[b] || !*kButtonNames[b]) continue;
+                if (b == 10 || b == 11 || !kButtonNames[b] || !*kButtonNames[b]) continue;
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
                 ImGui::AlignTextToFramePadding();
@@ -558,7 +563,7 @@ namespace
                 {
                     if (ImGui::Selectable("(none)", cur < 0)) s.buttonMap[b] = 0;
                     for (int h = 0; h < 16; h++)
-                        if (kButtonNames[h] && *kButtonNames[h] && ImGui::Selectable(kButtonNames[h], cur == h)) s.buttonMap[b] = uint16_t(1u << h);
+                        if (h != 10 && h != 11 && kButtonNames[h] && *kButtonNames[h] && ImGui::Selectable(kButtonNames[h], cur == h)) s.buttonMap[b] = uint16_t(1u << h);
                     ImGui::EndCombo();
                 }
             }
@@ -781,7 +786,7 @@ namespace
             ImGui::Indent();
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f),
-                "Your Magical Masters DLC was built with an older version. Reinstall Magical Masters DLC only from your PS4 package on the start screen for restored PS4 background animations, 5 Peg Party levels, and fixed Jimmy/Windy talkbox text.");
+                "%s", kDlcReinstallNotice);
             ImGui::PopTextWrapPos();
             ImGui::Unindent();
         }
@@ -1116,7 +1121,7 @@ namespace
                 ImGui::AlignTextToFramePadding();
                 ImGui::TextWrapped("%s", incompat
                     ? "Magical Masters DLC must be reinstalled from your PS4 package to work with this version."
-                    : "Magical Masters DLC update available: reinstall DLC from your PS4 package for restored PS4 background animations, 5 Peg Party levels, and fixed talkbox text.");
+                    : kDlcReinstallNotice);
                 ImGui::PopStyleColor();
                 ImGui::BeginDisabled(g_busy.load());
                 if (ImGui::SmallButton(incompat ? "Reinstall DLC now..." : "Reinstall DLC only..."))
@@ -1280,6 +1285,11 @@ namespace
                 ImGui::TextDisabled("%s", hint);
             }
         }
+        const auto& previous = GetInputSettings();
+        if (previous.mouseAim != set.mouseAim || ((previous.p1Inputs ^ set.p1Inputs) & kInputMouse) ||
+            ((previous.p2Inputs ^ set.p2Inputs) & kInputMouse))
+            MouseCancelInput();
+        PublishInputSettings();
         DrawDialogs();
         ImGui::End();
         (void)width; (void)height;
@@ -1292,6 +1302,51 @@ namespace
         ClearHostKeys();
         PostNotification(kXnSysUi, 0);
         Log("[overlay] achievements menu closed");
+    }
+
+    PromptDevice g_overlayDevice = PromptDevice::Keyboard;
+
+    // Use the same physical pad for navigation and glyphs, even when it is
+    // not the first SDL device. The overlay always uses physical positions.
+    void FeedOverlayGamepad(ImGuiIO& io, bool interactive)
+    {
+        XINPUT_GAMEPAD pad{};
+        int family = int(PromptDevice::Keyboard);
+        bool connected = interactive && ReadOverlayController(pad, family);
+        if (connected) io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+        else io.BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
+        g_overlayDevice = PromptDevice(family);
+        if (connected && GetInputSettings().buttonPrompts != "auto")
+            g_overlayDevice = PromptActiveDevice();
+        auto button = [&](ImGuiKey key, unsigned mask) { io.AddKeyEvent(key, (pad.wButtons & mask) != 0); };
+        button(ImGuiKey_GamepadFaceDown, XINPUT_GAMEPAD_A);
+        button(ImGuiKey_GamepadFaceRight, XINPUT_GAMEPAD_B);
+        button(ImGuiKey_GamepadFaceLeft, XINPUT_GAMEPAD_X);
+        button(ImGuiKey_GamepadFaceUp, XINPUT_GAMEPAD_Y);
+        button(ImGuiKey_GamepadStart, XINPUT_GAMEPAD_START);
+        button(ImGuiKey_GamepadBack, XINPUT_GAMEPAD_BACK);
+        button(ImGuiKey_GamepadL1, XINPUT_GAMEPAD_LEFT_SHOULDER);
+        button(ImGuiKey_GamepadR1, XINPUT_GAMEPAD_RIGHT_SHOULDER);
+        button(ImGuiKey_GamepadL3, XINPUT_GAMEPAD_LEFT_THUMB);
+        button(ImGuiKey_GamepadR3, XINPUT_GAMEPAD_RIGHT_THUMB);
+        button(ImGuiKey_GamepadDpadLeft, XINPUT_GAMEPAD_DPAD_LEFT);
+        button(ImGuiKey_GamepadDpadRight, XINPUT_GAMEPAD_DPAD_RIGHT);
+        button(ImGuiKey_GamepadDpadUp, XINPUT_GAMEPAD_DPAD_UP);
+        button(ImGuiKey_GamepadDpadDown, XINPUT_GAMEPAD_DPAD_DOWN);
+        auto axis = [&](ImGuiKey key, int value, int dead = 8000, int limit = 32767) {
+            float normalized = std::clamp(float(value - dead) / (limit - dead), 0.0f, 1.0f);
+            io.AddKeyAnalogEvent(key, normalized > 0.1f, normalized);
+        };
+        axis(ImGuiKey_GamepadL2, pad.bLeftTrigger, 30, 255);
+        axis(ImGuiKey_GamepadR2, pad.bRightTrigger, 30, 255);
+        axis(ImGuiKey_GamepadLStickLeft, -pad.sThumbLX);
+        axis(ImGuiKey_GamepadLStickRight, pad.sThumbLX);
+        axis(ImGuiKey_GamepadLStickUp, pad.sThumbLY);
+        axis(ImGuiKey_GamepadLStickDown, -pad.sThumbLY);
+        axis(ImGuiKey_GamepadRStickLeft, -pad.sThumbRX);
+        axis(ImGuiKey_GamepadRStickRight, pad.sThumbRX);
+        axis(ImGuiKey_GamepadRStickUp, pad.sThumbRY);
+        axis(ImGuiKey_GamepadRStickDown, -pad.sThumbRY);
     }
 
     void DrawAchievementsOverlay(unsigned width, unsigned height)
@@ -1550,7 +1605,7 @@ namespace
         if (!justOpened && ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s))) CloseAchievementsOverlay();
         else if (justOpened) ImGui::Button("Back", ImVec2(110.0f * s, 32.0f * s));
         const char* hint = "Esc to close   |   Left / Right to filter";
-        switch (PromptActiveDevice())
+        switch (g_overlayDevice)
         {
         case PromptDevice::PlayStation: hint = "Circle to close   |   L1 / R1 to filter"; break;
         case PromptDevice::Switch: hint = "A to close   |   L / R to filter"; break;
@@ -3192,6 +3247,7 @@ bool OverlayWndProc(HWND hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t
                 if (g_captureShortcut == kShortcutSettings) GetSettings().skipLauncher = false;
             }
             else if (vk != VK_ESCAPE) target = vk;
+            PublishInputSettings();
             g_captureRow = -1;
             g_captureShortcut = -1;
             return true;
@@ -3258,6 +3314,7 @@ bool OverlaySdlEvent(const SDL_Event* ev, int vk)
                 if (g_captureShortcut == kShortcutSettings) GetSettings().skipLauncher = false;
             }
             else if (vk != VK_ESCAPE) target = vk;
+            PublishInputSettings();
             g_captureRow = -1;
             g_captureShortcut = -1;
             return true;
@@ -3309,10 +3366,11 @@ bool OverlayWantsFrame(const HudInfo& hud)
 #endif
     PollBackground();
     std::string title, detail;
-    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0, lAlpha = 0;
-    bool lYellow = false, showSettings = false, showStart = false;
+    LobbyRect hover;
+    float lAlpha = 0;
+    bool lightFill = false, showSettings = false, showStart = false;
     MouseLobbyStaticButtons(showSettings, showStart, lAlpha);
-    bool lobbyUi = showSettings || showStart || MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    bool lobbyUi = showSettings || showStart || MouseLobbyHoverRect(hover, lightFill);
     return OverlayOpen() || g_starting.load() || MouseHelpBackHovered() || lobbyUi || AreaNavActive() || hud.fps || hud.perf || CurrentAchievementPopup(title, detail) || CurrentUpdateToast(title, detail, false);
 }
 
@@ -3327,9 +3385,9 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
-    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0;
-    bool lYellow = false;
-    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    LobbyRect hover;
+    bool lightFill = false;
+    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(hover, lightFill);
     bool lobbyShowSettings = false, lobbyShowStart = false;
     float lobbyHintAlpha = 0.0f;
     if (!interactive && !starting) MouseLobbyStaticButtons(lobbyShowSettings, lobbyShowStart, lobbyHintAlpha);
@@ -3354,10 +3412,10 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
         auto* draw = ImGui::GetForegroundDrawList();
         int fillA = int(std::lround(64.0f * lobbyHintAlpha));
         int rimA = int(std::lround(135.0f * lobbyHintAlpha));
-        auto drawHint = [&](float x0, float y0, float x1, float y1, float r) {
-            ImVec2 lo(left + x0 * sx, top + y0 * sy), hi(left + x1 * sx, top + y1 * sy);
-            draw->AddRectFilled(lo, hi, IM_COL32(14, 34, 62, fillA), r * sy);
-            draw->AddRect(lo, hi, IM_COL32(140, 205, 245, rimA), r * sy, 0, 1.8f * sy);
+        auto drawHint = [&](const LobbyRect& r) {
+            ImVec2 lo(left + r.x0 * sx, top + r.y0 * sy), hi(left + r.x1 * sx, top + r.y1 * sy);
+            draw->AddRectFilled(lo, hi, IM_COL32(14, 34, 62, fillA), r.radius * sy);
+            draw->AddRect(lo, hi, IM_COL32(140, 205, 245, rimA), r.radius * sy, 0, 1.8f * sy);
         };
         if (GetSettings().mouseAim && MouseDuelSessionActive() && (GetSettings().p2Inputs & kInputMouse))
         {
@@ -3365,7 +3423,7 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
             int selected = MouseLobbySelection(joined);
             auto panel = [&](float center, const char* label, bool active) {
                 ImVec2 size = ImGui::CalcTextSize(label);
-                float x = left + center * sx, y = top + 547 * sy;
+                float x = left + center * sx, y = top + 528 * sy - size.y * 0.5f;
                 float half = size.x * 0.5f + 9 * sx;
                 ImVec2 lo(x - half, y - 6 * sy), hi(x + half, y + size.y + 6 * sy);
                 draw->AddRectFilled(lo, hi, IM_COL32(10, 25, 46, 205), 10 * sy);
@@ -3376,21 +3434,44 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
                 panel(115, selected == 0 ? "Selecting P1" : "Select P1", selected == 0);
             panel(1165, !joined ? "Click to join" : selected == 1 ? "Selecting P2" : "Select P2", selected == 1);
         }
-        if (lobbyShowSettings) drawHint(509.0f, 446.0f, 700.0f, 496.0f, 16.0f);
-        if (lobbyShowStart)    drawHint(529.0f, 205.0f, 745.0f, 261.0f, 16.0f);
+        if (lobbyShowSettings && MouseLobbyLevelFallback())
+        {
+            const char* note = "Level locked. Kept your other settings and selected an unlocked level.";
+            const ImVec2 size = ImGui::CalcTextSize(note);
+            const ImVec2 pos(left + 640 * sx - size.x / 2, top + 590 * sy);
+            draw->AddRectFilled({pos.x - 10, pos.y - 5}, {pos.x + size.x + 10, pos.y + size.y + 5},
+                                IM_COL32(14, 34, 62, 235), 6);
+            draw->AddText(pos, IM_COL32_WHITE, note);
+        }
+        if (lobbyShowSettings) drawHint(MouseLobbySettingsRect());
+        if (lobbyShowStart)    drawHint(kLobbyStart);
     }
     if (lobbyHover)
     {
         float sx = width / 1280.0f, sy = height / 720.0f;
         if (!GetSettings().stretch) sx = sy = std::min(sx, sy);
         float left = (width - 1280 * sx) * 0.5f, top = (height - 720 * sy) * 0.5f;
-        ImVec2 lo(left + lx0 * sx, top + ly0 * sy), hi(left + lx1 * sx, top + ly1 * sy);
+        ImVec2 lo(left + hover.x0 * sx, top + hover.y0 * sy);
+        ImVec2 hi(left + hover.x1 * sx, top + hover.y1 * sy);
         auto* draw = ImGui::GetForegroundDrawList();
-        // Clean white/sky-blue outer glow matching Peggle 2's native button hover glow (no yellow tint).
-        draw->AddRectFilled(lo, hi, IM_COL32(255, 255, 255, lYellow ? 26 : 34), lrad * sy);
-        draw->AddRect(lo, hi, IM_COL32(140, 220, 255, 55), lrad * sy, 0, 12.0f * sy);
-        draw->AddRect(lo, hi, IM_COL32(210, 245, 255, 115), lrad * sy, 0, 6.0f * sy);
-        draw->AddRect(lo, hi, IM_COL32(255, 255, 255, 240), lrad * sy, 0, 2.6f * sy);
+        const float mid = (lo.y + hi.y) * 0.5f;
+        if (hover.shape == LobbyRect::LeftPanel || hover.shape == LobbyRect::RightPanel)
+        {
+            bool right = hover.shape == LobbyRect::RightPanel;
+            float outer = right ? hi.x : lo.x, inner = right ? lo.x : hi.x;
+            ImVec2 points[] = {{outer, lo.y}, {inner, lo.y}, {inner + (right ? 30 : -30) * sx, mid},
+                               {inner, hi.y}, {outer, hi.y}};
+            draw->AddPolyline(points, 5, IM_COL32(140, 220, 255, 100), ImDrawFlags_Closed, 7 * sy);
+            draw->AddPolyline(points, 5, IM_COL32(255, 255, 255, 230), ImDrawFlags_None, 2.5f * sy);
+        }
+        else
+        {
+            float radius = hover.radius * sy;
+            draw->AddRectFilled(lo, hi, IM_COL32(255, 255, 255, lightFill ? 26 : 34), radius);
+            draw->AddRect(lo, hi, IM_COL32(140, 220, 255, 70), radius, 0, 8 * sy);
+            draw->AddRect(lo, hi, IM_COL32(210, 245, 255, 115), radius, 0, 4 * sy);
+            draw->AddRect(lo, hi, IM_COL32(255, 255, 255, 240), radius, 0, 2.4f * sy);
+        }
     }
     if (areaBar) AreaNavDrawOverlay(width, height);
     if (starting) DrawLoading();
@@ -3413,9 +3494,9 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
-    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0;
-    bool lYellow = false;
-    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    LobbyRect hover;
+    bool lightFill = false;
+    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(hover, lightFill);
     bool lobbyShowSettings = false, lobbyShowStart = false;
     float lobbyHintAlpha = 0.0f;
     if (!interactive && !starting) MouseLobbyStaticButtons(lobbyShowSettings, lobbyShowStart, lobbyHintAlpha);
@@ -3436,6 +3517,7 @@ void OverlayRender(ID3D12GraphicsCommandList* list, uint64_t rtv, unsigned width
                           ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse;
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    FeedOverlayGamepad(io, interactive);
     ImGui::NewFrame();
     BuildOverlayFrame(width, height, hud);
     ImGui::Render();
@@ -3457,9 +3539,9 @@ bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
     bool popup = CurrentAchievementPopup(title, detail, &popupId);
     if (!popup) popup = CurrentUpdateToast(title, detail, true);
     bool helpBack = !interactive && !starting && MouseHelpBackHovered();
-    float lx0 = 0, ly0 = 0, lx1 = 0, ly1 = 0, lrad = 0;
-    bool lYellow = false;
-    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(lx0, ly0, lx1, ly1, lrad, lYellow);
+    LobbyRect hover;
+    bool lightFill = false;
+    bool lobbyHover = !interactive && !starting && MouseLobbyHoverRect(hover, lightFill);
     bool lobbyShowSettings = false, lobbyShowStart = false;
     float lobbyHintAlpha = 0.0f;
     if (!interactive && !starting) MouseLobbyStaticButtons(lobbyShowSettings, lobbyShowStart, lobbyHintAlpha);
@@ -3484,7 +3566,11 @@ bool OverlayPrepareVk(unsigned width, unsigned height, const HudInfo& hud)
     else io.ConfigFlags = (io.ConfigFlags & ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad)) |
                           ImGuiConfigFlags_NoMouseCursorChange | ImGuiConfigFlags_NoMouse;
     if (!g_vkFontTex.ds) RebuildVkFontTexture();
+    // Skip the backend's independent first-device poll.
+    io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     ImGui_ImplSDL2_NewFrame();
+    if (interactive) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    FeedOverlayGamepad(io, interactive);
     ImGui::NewFrame();
     BuildOverlayFrame(width, height, hud);
     ImGui::Render();

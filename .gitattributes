@@ -1,0 +1,2 @@
+tools/make_mac_icon.sh text eol=lf
+tools/tests/*.sh text eol=lf

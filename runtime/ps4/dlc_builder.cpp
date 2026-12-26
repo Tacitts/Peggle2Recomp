@@ -1,6 +1,7 @@
 // Native C++ Peggle 2: Magical Masters DLC RSB overlay builder.
 // Adapted from ChanseyIsTheBest/peggle2-nx tools/ps4_dlc/build_mod.py (GPL-3.0).
 #include "ps4/dlc_builder.h"
+#include "ps4/board_images.h"
 #include "ps4/dlc_audio.h"
 #include "ps4/dlc_convert.h"
 #include "ps4/rsb.h"
@@ -704,6 +705,35 @@ public:
             for (const auto& [k, v] : b.items())
                 if (!a.contains(k)) a[k] = v;
             SetX360Text("PROPERTIES\\DIALOGS.JSON", a.dump(1));
+        }
+
+        // Collision objects name their sprites directly in the binary level data.
+        // They are not dependencies of the background PopAnims.
+        std::set<std::string> boardImages;
+        for (const auto& [path, bytes] : filesToAdd)
+        {
+            if (path.size() < 4 || UpperAscii(path.substr(path.size() - 4)) != ".LVL") continue;
+            if (!CollectBoardImages(bytes, boardImages, error)) return false;
+        }
+        std::vector<std::string> missing;
+        for (const auto& id : boardImages)
+        {
+            if (slots.count(id)) continue;
+            if (!ps4Res.count(id))
+            {
+                error = "DLC level references a missing board image: " + id;
+                return false;
+            }
+            missing.push_back(id);
+        }
+        if (!ExtendComposite("Board", missing, {}, "", nullptr, error)) return false;
+        for (const auto& id : missing)
+        {
+            if (!slots.count(id))
+            {
+                error = "Board image was omitted from the DLC manifest: " + id;
+                return false;
+            }
         }
 
         if (!AddPlainFiles("LoadingThread", filesToAdd, error)) return false;

@@ -73,4 +73,5 @@ void OverlayRecordVk(VkCommandBuffer_T* cmd, uint32_t frameSlot);
 bool OverlayTakeClosed();
 // Input to the game while the overlay is open (input.cpp): nothing, except one Start press to
 // pause a level that was being played when the overlay opened.
+bool ReadOverlayController(_XINPUT_GAMEPAD& pad, int& family);
 void OverlayFilterPad(_XINPUT_GAMEPAD& pad);

@@ -73,6 +73,7 @@ constexpr float kPs4MasterScale = 0.8f;
 // last and the two placeholders that are not part of it.
 uint32_t g_buttons = kLobbyMasters;
 uint32_t g_layout = 0;
+uint32_t g_placed = 0;
 uint32_t g_extra = 0;
 
 bool On() {
@@ -86,14 +87,6 @@ uint32_t Placeholder(uint32_t button) {
   if (button < kLobbyMasters) return g_layout + kLayoutMaster1 + 16 * button;
   if (button < g_buttons) return g_extra + 16 * (button - kLobbyMasters);
   return g_layout + kLayoutMaster1 + 16 * kLobbyMasters;
-}
-
-bool IsRowPlaceholder(uint32_t placeholder) {
-  if (g_buttons <= kLobbyMasters || !g_layout || !g_extra) return false;
-  for (uint32_t button = 0; button <= g_buttons; ++button) {
-    if (Placeholder(button) == placeholder) return true;
-  }
-  return false;
 }
 
 // Where the PS4's row has the button: its slot when the row is full (seven masters and the random button); with
@@ -152,8 +145,11 @@ void ScaleButton(const peggle2::dlc::Guest& g, uint32_t button) {
 
 }  // namespace
 
-bool DlcMultiplayerLobbyExpanded() {
-  return g_layout != 0 && g_buttons > kLobbyMasters;
+// Keep the physical row width even when an individual placement failed.
+// Collapsing the gap would move Random and every subsequent mouse target.
+uint32_t DlcMultiplayerLobbyRow() {
+  if (!g_layout) return (6u << 8) | 0x3fu;
+  return ((g_buttons + 1) << 8) | g_placed;
 }
 
 // The function that builds the lobby (the one with the loop). Before it runs: how many masters get a button, and
@@ -161,6 +157,8 @@ bool DlcMultiplayerLobbyExpanded() {
 // calls of the game.
 extern "C" REX_FUNC(__imp__sub_82206AC0);
 REX_HOOK_RAW(sub_82206AC0) {
+  g_layout = g_placed = 0;
+  g_buttons = kLobbyMasters;
   if (On()) {
     const peggle2::dlc::Guest g{ctx, base};
     const PPCRegister saved[] = {ctx.r3, ctx.r4, ctx.r5, ctx.r6, ctx.r7, ctx.r8, ctx.r9, ctx.r10};
@@ -208,6 +206,7 @@ extern "C" uint32_t peggle2_mp_placeholder(PPCContext* context, uint8_t* base, u
                   g.i32(p + 16), g.i32(p + 20), g.i32(p + 32), g.i32(p + 36), g.i32(p + 48), g.i32(p + 52), g.i32(o),
                   g.i32(o + 4));
     }
+    if (layout != g_layout) g_placed = 0;
     g_layout = layout;
     for (uint32_t button = 0; button <= g_buttons; ++button) {
       int32_t x, y;
@@ -229,7 +228,7 @@ extern "C" uint32_t peggle2_mp_placeholder(PPCContext* context, uint8_t* base, u
 // PS4's scale as it is placed, and a null placeholder is not passed on (the game reads through it).
 extern "C" REX_FUNC(__imp__sub_822346A8);
 REX_HOOK_RAW(sub_822346A8) {
-  if (On()) {
+  if (uint32_t(ctx.lr) == 0x82207834u && On()) {
     const uint32_t placeholder = ctx.r5.u32;
     if (!placeholder) {
       static bool logged = false;
@@ -239,8 +238,13 @@ REX_HOOK_RAW(sub_822346A8) {
       }
       return;
     }
-    if (IsRowPlaceholder(placeholder)) {
-      ScaleButton(peggle2::dlc::Guest{ctx, base}, ctx.r4.u32 - kButtonAnchor);
+    if (g_layout && peggle2::dlc::Guest::Plausible(ctx.r4.u32)) {
+      for (uint32_t i = 0; i <= g_buttons; ++i) {
+        if (Placeholder(i) != placeholder) continue;
+        ScaleButton(peggle2::dlc::Guest{ctx, base}, ctx.r4.u32 - kButtonAnchor);
+        g_placed |= 1u << i;
+        break;
+      }
     }
   }
   __imp__sub_822346A8(ctx, base);
@@ -268,6 +272,7 @@ REX_HOOK_RAW(sub_82203FD8) {
   // Button 4 (the 5th master) just finished initializing in sub_82206AC0's loop.
   // Create buttons 5 .. g_buttons-1 in the same map before sub_82206AC0 walks the map.
   const PPCContext saved = ctx;
+  uint32_t created = kLobbyMasters;
   const uint32_t mastersBegin = g.u32(kMastersBegin);
   if (peggle2::dlc::Guest::Plausible(mastersBegin) && peggle2::dlc::Guest::Plausible(mapAddr)) {
     for (uint32_t idx = kLobbyMasters; idx < g_buttons; ++idx) {
@@ -281,7 +286,7 @@ REX_HOOK_RAW(sub_82203FD8) {
       c.r4.u64 = keyAddr;
       __imp__sub_82209048(c, base);
       const uint32_t btn = c.r3.u32;
-      if (!peggle2::dlc::Guest::Plausible(btn)) continue;
+      if (!peggle2::dlc::Guest::Plausible(btn)) break;
 
       std::memset(base + strAddr, 0, 24);
       cg.set32(strAddr + 20u, 15u);
@@ -292,6 +297,7 @@ REX_HOOK_RAW(sub_82203FD8) {
       c.r4.u64 = c.r3.u64;
       c.r3.u64 = btn;
       __imp__sub_82203FD8(c, base);
+      ++created;
 
       if (cg.u32(strAddr + 20u) >= 16u) {
         const uint32_t heapStr = cg.u32(strAddr);
@@ -302,6 +308,7 @@ REX_HOOK_RAW(sub_82203FD8) {
       }
     }
   }
+  g_buttons = created;
   ctx = saved;
 }
 
@@ -315,6 +322,7 @@ REX_HOOK_RAW(sub_82209548) {
   __imp__sub_82209548(ctx, base);
   if (!On() || g_buttons <= kLobbyMasters || !g_extra || !peggle2::dlc::Guest::Plausible(layout)) return;
   if (lr == 0x822077E0u) {
+    g_placed = 0;
     // All 6 stock placeholders are about to finish inserting; rewrite the layout to the PS4's 8-slot row.
     peggle2_mp_placeholder(&ctx, base, layout, kLobbyMasters);
   } else if (lr == 0x82207820u && key >= int32_t(kLobbyMasters) && key < int32_t(g_buttons)) {

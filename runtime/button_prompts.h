@@ -15,7 +15,9 @@ enum class PromptDevice : uint8_t
 // Called from input.cpp / mouse_aim.cpp on real user input to drive "auto" prompt switching.
 void PromptNotifyKeyboardInput(int vk);
 void PromptNotifyMouseInput();
-void PromptNotifyControllerInput(int player);
+void PromptNotifyControllerInput(int player, int host);
+void PromptControllerChanged(int host);
+void PromptNotifyNavigationKey();
 
 // Effective prompt device for a player (0 = P1, 1 = P2), honoring Settings::buttonPrompts.
 PromptDevice PromptActiveDevice(int player = 0);

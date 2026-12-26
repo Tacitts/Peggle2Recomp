@@ -32,7 +32,7 @@
 
 bool IntroSkipHidingScreen();   // skip_intro.cpp
 uint64_t TitleScreenSince();    // skip_intro.cpp
-void UpdateHostSdlController(); // input.cpp
+
 
 // ---- Xenos texture decoding (CPU, shared with draw_vk.cpp and gpu.cpp) ----------------------
 namespace
@@ -507,9 +507,15 @@ namespace
         if (sym >= SDLK_a && sym <= SDLK_z) return 'A' + (sym - SDLK_a);
         if (sym >= SDLK_0 && sym <= SDLK_9) return '0' + (sym - SDLK_0);
         if (sym >= SDLK_F1 && sym <= SDLK_F12) return VK_F1 + (sym - SDLK_F1);
-        if (sym >= SDLK_KP_0 && sym <= SDLK_KP_9) return VK_NUMPAD0 + (sym - SDLK_KP_0);
+        if (sym >= SDLK_KP_1 && sym <= SDLK_KP_9) return VK_NUMPAD1 + (sym - SDLK_KP_1);
         switch (sym)
         {
+        case SDLK_KP_0: return VK_NUMPAD0;
+        case SDLK_KP_MULTIPLY: return VK_MULTIPLY;
+        case SDLK_KP_PLUS: return VK_ADD;
+        case SDLK_KP_MINUS: return VK_SUBTRACT;
+        case SDLK_KP_PERIOD: return VK_DECIMAL;
+        case SDLK_KP_DIVIDE: return VK_DIVIDE;
         case SDLK_RETURN: case SDLK_KP_ENTER: return VK_RETURN;
         case SDLK_ESCAPE: return VK_ESCAPE;
         case SDLK_BACKSPACE: return VK_BACK;
@@ -1124,7 +1130,7 @@ namespace
         g_frameSlot = (g_frameSlot + 1) % kMaxFrames;
     }
 
-    void UpdatePointer()
+    void UpdatePointer(bool motion = false)
     {
         if (!g_win) return;
         const Settings& s = GetSettings();
@@ -1157,7 +1163,7 @@ namespace
         {
             float gx = (float(mx) - area[0]) * (1280.0f / area[2]);
             float gy = (float(my) - area[1]) * (720.0f / area[3]);
-            MouseAimPointer(gx, gy);
+            MouseAimPointer(gx, gy, motion);
         }
     }
 }
@@ -1266,6 +1272,7 @@ void StopRendererMainLoop(int exitCode)
 bool InitHostSdl()
 {
     if (g_sdlInited) return true;
+    SDL_SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
 #if defined(__linux__)
     // Prefer native Wayland over XWayland for visible windows in a Wayland session:
     // avoids NVIDIA + XWayland glamor diagonal tearing/triangle corruption on Vulkan swapchains.
@@ -1388,6 +1395,7 @@ int RunRendererMainLoop()
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
         {
+            HostControllerEvent(&ev);
             int vk = (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) ? SdlKeyToVk(ev.key.keysym.sym) : 0;
             if (ev.type == SDL_QUIT)
             {
@@ -1421,31 +1429,43 @@ int RunRendererMainLoop()
                         s.lastX = x; s.lastY = y;
                     }
                 }
-                else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED || ev.window.event == SDL_WINDOWEVENT_RESTORED)
+                else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED ||
+                         (ev.window.event == SDL_WINDOWEVENT_RESTORED && (SDL_GetWindowFlags(g_win) & SDL_WINDOW_INPUT_FOCUS)))
                 {
                     g_windowFocused = true;
+                    HostControllerFocus(true);
                 }
                 else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST || ev.window.event == SDL_WINDOWEVENT_MINIMIZED)
                 {
                     g_windowFocused = false;
+                    HostControllerFocus(false);
+                    MouseCancelInput();
                     if (g_cursorGrabbed && g_win) { SDL_SetWindowGrab(g_win, SDL_FALSE); g_cursorGrabbed = false; }
                     ClearHostKeys();
                 }
             }
+            if (!g_windowFocused && (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN ||
+                                     ev.type == SDL_MOUSEWHEEL || ev.type == SDL_KEYDOWN)) continue;
             if (ev.type == SDL_MOUSEMOTION || ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEWHEEL)
                 g_lastMouseMove = peggle2::plat::TickMs();
             if (OverlaySdlEvent(&ev, vk)) continue;
+            if (ev.type == SDL_MOUSEMOTION)
+                UpdatePointer(ev.motion.xrel != 0 || ev.motion.yrel != 0);
             if (ev.type == SDL_KEYDOWN && vk > 0)
             {
                 bool repeat = ev.key.repeat != 0;
+                // Ignore repeat events for reserved shortcuts, just like Win32.
+                const auto& shortcuts = GetInputSettings().shortcuts;
+                if (repeat && (std::find(std::begin(shortcuts), std::end(shortcuts), vk) != std::end(shortcuts) ||
+                               (vk == VK_RETURN && (ev.key.keysym.mod & KMOD_ALT)))) continue;
                 Settings& s = GetSettings();
 #if defined(__APPLE__)
                 // Standard macOS shortcuts: Cmd+, opens Settings (handy when MacBook F1 controls
                 // brightness without Fn), and Ctrl+Cmd+F toggles fullscreen.
-                if (!repeat && (ev.key.keysym.mod & KMOD_GUI))
+                if (ev.key.keysym.mod & KMOD_GUI)
                 {
-                    if (ev.key.keysym.sym == SDLK_COMMA) { OverlayToggle(); continue; }
-                    if (ev.key.keysym.sym == SDLK_f && (ev.key.keysym.mod & KMOD_CTRL)) { ToggleFullscreen(); continue; }
+                    if (ev.key.keysym.sym == SDLK_COMMA) { if (!repeat) OverlayToggle(); continue; }
+                    if (ev.key.keysym.sym == SDLK_f && (ev.key.keysym.mod & KMOD_CTRL)) { if (!repeat) ToggleFullscreen(); continue; }
                 }
 #endif
                 if (!repeat && vk == VK_RETURN && (ev.key.keysym.mod & KMOD_ALT)) { ToggleFullscreen(); continue; }
@@ -1463,10 +1483,10 @@ int RunRendererMainLoop()
             }
             else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP)
             {
+                UpdatePointer();
                 bool down = ev.type == SDL_MOUSEBUTTONDOWN;
                 if (ev.button.button == SDL_BUTTON_LEFT) MouseAimButton(0, down);
                 else if (ev.button.button == SDL_BUTTON_RIGHT) MouseAimButton(1, down);
-                else if (ev.button.button == SDL_BUTTON_MIDDLE) MouseAimButton(2, down);
             }
             else if (ev.type == SDL_MOUSEWHEEL)
             {

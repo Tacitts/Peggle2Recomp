@@ -367,7 +367,7 @@ bool MagicalMastersSessionActive()
         {
             active = true;
             if (ver < kMagicalMastersDlcVersion)
-                Log("[fs] Magical Masters DLC v%u is older than current v%u (reinstall DLC recommended for restored PS4 animations, Peg Party levels & fixed talkbox text)",
+                Log("[fs] Magical Masters DLC v%u is older than current v%u (reinstall DLC recommended for missing moons, cactus bumpers and other obstacles)",
                     ver, kMagicalMastersDlcVersion);
         }
     }
