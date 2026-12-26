@@ -70,7 +70,7 @@ uint32_t AllocateHostThunk(PPCFunc* fn);
 // Magical Masters DLC builder version: bump kMagicalMastersDlcVersion when a rebuild gives fixes
 // (soft recommendation banner); bump kMinMagicalMastersDlcVersion only if older main.rsb files
 // would crash or corrupt (hard gate that falls back to vanilla until reinstalled).
-constexpr uint32_t kMagicalMastersDlcVersion    = 3;
+constexpr uint32_t kMagicalMastersDlcVersion    = 4;
 constexpr uint32_t kMinMagicalMastersDlcVersion = 1;
 // True when the optional Magical Masters DLC overlay (mods/magical_masters/main.rsb) exists on disk.
 bool MagicalMastersInstalled(const std::filesystem::path& hintDir = {});

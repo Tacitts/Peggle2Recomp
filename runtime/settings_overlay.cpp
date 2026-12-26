@@ -110,8 +110,8 @@ namespace
 
 static int ShowDialog(const std::string& title, const std::string& text, bool question);
 static constexpr char kDlcReinstallNotice[] =
-    "Magical Masters update recommended. To restore invisible moving moons and cactus bumpers, "
-    "choose \"Reinstall DLC only...\" on the start screen and select your original PS4 package. "
+    "Magical Masters update recommended (restores Jimmy's Trials music and level art). "
+    "Choose \"Reinstall DLC only...\" on the start screen and select your original PS4 package. "
     "Your saves and base game stay intact.";
 
 static void DrawDialogs();

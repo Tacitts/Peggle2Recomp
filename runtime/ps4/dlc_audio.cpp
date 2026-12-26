@@ -390,6 +390,8 @@ struct Walker
     int parentAt = -1;
     std::vector<std::pair<size_t, uint32_t>> bus, aux, fx;
     std::vector<uint32_t> kids;
+    std::vector<uint32_t> dlcLeaves;
+    bool hasDlcSwitchKey = false;
 
     Walker(const std::vector<uint8_t>& body, bool bigEndian) : d(body.data()), n(body.size()), be(bigEndian)
     {
@@ -731,16 +733,23 @@ Walker WalkObject(uint8_t kind, const std::vector<uint8_t>& body, bool be)
         uint32_t sz = w.u32();
         w.u8();
         size_t end = w.p + sz;
-        std::unordered_map<uint32_t, uint32_t> levels;
-        levels[0] = 0;
+        constexpr uint32_t kSwitchHashFairy = 0x93367FACu; // FNV-1("fairy")
+        constexpr uint32_t kSwitchHashJimmy = 0xA91822D9u; // FNV-1("jimmy")
+        std::unordered_map<uint32_t, std::pair<uint32_t, bool>> levels;
+        levels[0] = { 0u, false };
         for (uint32_t idx = 0; idx < sz / 12; ++idx)
         {
-            uint32_t lvl = levels.at(idx);
-            w.u32();
+            auto [lvl, inDlc] = levels.at(idx);
+            uint32_t key = w.u32();
+            bool isDlcKey = (key == kSwitchHashFairy || key == kSwitchHashJimmy);
+            bool nowDlc = inDlc || isDlcKey;
+            if (isDlcKey) w.hasDlcSwitchKey = true;
             uint16_t first = 0, count = 0;
             if (lvl == depth)
             {
-                w.refs.push_back(w.u32());
+                uint32_t leaf = w.u32();
+                w.refs.push_back(leaf);
+                if (nowDlc) w.dlcLeaves.push_back(leaf);
             }
             else
             {
@@ -749,7 +758,7 @@ Walker WalkObject(uint8_t kind, const std::vector<uint8_t>& body, bool be)
             }
             w.u16(); w.u16();
             for (uint32_t c = first; c < uint32_t(first) + count; ++c)
-                levels[c] = lvl + 1;
+                levels[c] = { lvl + 1, nowDlc };
         }
         if (w.p != end) throw std::runtime_error("Wwise music switch tree size mismatch");
         break;
@@ -988,14 +997,42 @@ std::vector<uint8_t> MergeGlobalDataBank(
         for (const auto& o : xo)
             if (IsMusic(o.type)) xm.emplace(o.id, MusInfo{ o.type, &o.body, WalkObject(o.type, o.body, true) });
 
+        // Include PS4 music branches belonging to Windy ("Fairy") or Jimmy even when their
+        // ATRAC9 media lives in GLOBAL.BNK (e.g. Music_Trials 0x32ff8572, Ambient 0x359e4b91,
+        // and Area Select 0x37512189), while leaving base-game masters on native Xbox 360 XMA.
+        std::unordered_set<uint32_t> dlcBranchObjs;
         std::unordered_set<uint32_t> above;
+        for (const auto& [oid, mi] : pm)
+        {
+            if (mi.type != 12 || !mi.w.hasDlcSwitchKey) continue;
+            auto xit = xm.find(oid);
+            if (xit == xm.end() ||
+                xit->second.w.kids != mi.w.kids ||
+                xit->second.body->size() != mi.body->size())
+            {
+                uint32_t a = oid;
+                while (pm.count(a) && above.insert(a).second) a = pm.at(a).w.parent;
+            }
+            std::vector<uint32_t> stack = mi.w.dlcLeaves;
+            while (!stack.empty())
+            {
+                uint32_t cur = stack.back();
+                stack.pop_back();
+                if (!dlcBranchObjs.insert(cur).second) continue;
+                if (auto pit = pm.find(cur); pit != pm.end())
+                    for (uint32_t k : pit->second.w.kids) stack.push_back(k);
+            }
+        }
         for (const auto& [oid, mi] : pm)
         {
             if (mi.type == 11 && !xm.count(oid))
             {
-                bool hasWanted = false;
-                for (const auto& s : mi.w.sources)
-                    if (s.plugin && (s.plugin & 0xFu) != 2 && musicFilter(s.sid)) { hasWanted = true; break; }
+                bool hasWanted = (dlcBranchObjs.count(oid) != 0);
+                if (!hasWanted)
+                {
+                    for (const auto& s : mi.w.sources)
+                        if (s.plugin && (s.plugin & 0xFu) != 2 && musicFilter(s.sid)) { hasWanted = true; break; }
+                }
                 if (hasWanted)
                 {
                     uint32_t a = mi.w.parent;

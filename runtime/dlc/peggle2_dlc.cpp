@@ -149,9 +149,13 @@ uint32_t Simulation(const Guest& g, uint32_t self) { return g.Virtual(g.u32(self
 
 void PostSound(const Guest& g, uint32_t self, uint32_t name) {
   const uint32_t board = g.u32(self + power::kBoard);
-  if (!board || !name) return;
+  if (!Guest::Plausible(board) || !name) return;
+  const uint32_t board_vtbl = g.u32(board);
+  if (!Guest::Plausible(board_vtbl) || !g.Lookup(g.u32(board_vtbl + 4))) return;
   const uint32_t audio = g.Virtual(board, 4);
-  if (audio) g.Virtual(audio, 8, {name});
+  if (!Guest::Plausible(audio)) return;
+  const uint32_t audio_vtbl = g.u32(audio);
+  if (Guest::Plausible(audio_vtbl) && g.Lookup(g.u32(audio_vtbl + 8))) g.Virtual(audio, 8, {name});
 }
 
 std::vector<uint32_t> Pointers(const Guest& g, uint32_t vector) {

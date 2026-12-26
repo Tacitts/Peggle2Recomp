@@ -90,6 +90,8 @@ constexpr char kFeverStyleName[] = "StyleShotMultiballMadness_DLC3";
 constexpr int kDimAlpha = 128;  // m_cDimShade = (0, 0, 0, 128)
 
 constexpr float kTick = 1.0f / 60.0f;
+constexpr float kMaxSlowdownSeconds = 2.0f;     // safety cap so a false-positive loop can never hang in 0.1x slow-mo
+constexpr float kSlowdownCooldownSeconds = 0.75f;
 
 struct Pending {
   int spawn_delay, remove_delay;
@@ -112,11 +114,13 @@ struct State {
   std::vector<Lightning> lightnings;
   int bucket_count = 0;
   float slow_hold = -1.0f, miss_timer = 99999.0f;
+  float slow_elapsed = 0.0f, slow_cooldown = 0.0f;
   bool slow_latched = false, sound_on = false;
   bool fever = false, fever_seen = false;
   bool test_fired = false;  // peggle2_dlc_test anyhit
   // The last tick's position and velocity of the balls, for the measured step (see WillHitPowerPeg).
   uint32_t tracked_ball = 0;
+  int full_speed_ticks = 0;
   float last_x = 0, last_y = 0, last_vx = 0, last_vy = 0;
   float step = 0, gravity = 0;  // position change per unit of velocity and velocity change, per tick
   float width = 0;              // the board's, world units (taken when a ball is fired)
@@ -204,6 +208,9 @@ void QueueSpawn(const Guest& g, uint32_t self, State& s, uint32_t target, uint32
                 target, std::hypot(e.ball_x - e.peg_x, e.ball_y - e.peg_y), s.step, s.gravity);
   }
   s.slow_latched = false;
+  s.slow_elapsed = 0.0f;
+  s.slow_cooldown = 0.0f;
+  s.miss_timer = 99999.0f;
   s.slow_hold = g.f32(self + kSlowdownDuration);
 }
 
@@ -231,7 +238,7 @@ int ReadPegs(const Guest& g, uint32_t simulation, Peg* pegs, bool& any_power) {
   int count = 0;
   for (uint32_t a = begin; a < end && count < kMaxPegs; a += 4) {
     const uint32_t t = g.u32(a);
-    if (!Guest::Plausible(t)) continue;
+    if (!Guest::Plausible(t) || g.u8(t + 53)) continue;
     const bool power = g.i32(t + target::kType) == 3 && g.i32(t + target::kState) == 1;
     any_power |= power;
     pegs[count++] = {g.f32(t + 20), g.f32(t + 24), t, power};
@@ -240,8 +247,9 @@ int ReadPegs(const Guest& g, uint32_t simulation, Peg* pegs, bool& any_power) {
 }
 
 bool WillHitPowerPeg(const Guest& g, uint32_t self, const State& s, uint32_t ball, const Peg* pegs, int count) {
+  if (!Guest::Plausible(ball) || g.u8(ball + 53)) return false;
   const uint32_t body = g.u32(ball + 44);
-  if (!body || s.step <= 0) return false;
+  if (!Guest::Plausible(body) || s.step <= 0) return false;
   float x = g.f32(ball + 20), y = g.f32(ball + 24);
   float vx = g.f32(body + 8), vy = g.f32(body + 12);
   const int steps = std::clamp(g.i32(self + kSlowdownLookAhead), 0, 64);
@@ -310,10 +318,20 @@ bool WillHitPowerPeg(const Guest& g, uint32_t self, const State& s, uint32_t bal
 
 // ---- the virtual functions (r3 = this) ----
 REX_FUNC(JimmyDestroy) {  // (this, flags)
+  const uint64_t self = ctx.r3.u64, flags = ctx.r4.u64, saved_lr = ctx.lr;
   {
     std::lock_guard lock(g_mutex);
-    g_states.erase(ctx.r3.u32);
+    if (const auto it = g_states.find(uint32_t(self)); it != g_states.end()) {
+      if (it->second.sound_on) {
+        const Guest g{ctx, base};
+        PostStop(g, uint32_t(self), it->second);
+      }
+      g_states.erase(it);
+    }
   }
+  ctx.r3.u64 = self;
+  ctx.r4.u64 = flags;
+  ctx.lr = saved_lr;
   __imp__sub_821B3538(ctx, base);
 }
 
@@ -321,7 +339,7 @@ REX_FUNC(JimmyGreenHit) {  // (this, target, ball)   PS4 0x1C7400
   const Guest g{ctx, base};
   const uint32_t self = ctx.r3.u32, target = ctx.r4.u32, ball = ctx.r5.u32;
   __imp__sub_822B7B68(ctx, base);
-  if (!target || g.i32(target + target::kState) != 2) return;
+  if (!g.u8(self + power::kAttached) || !target || g.i32(target + target::kState) != 2) return;
   std::lock_guard lock(g_mutex);
   QueueSpawn(g, self, StateOf(self), target, ball);
 }
@@ -351,6 +369,12 @@ REX_FUNC(JimmyUpdate) {  // every tick   PS4 0x1C7C40, and the timers of 0x1C7BC
   std::lock_guard lock(g_mutex);
   State& s = StateOf(self);
   if (s.slow_hold >= 0) s.slow_hold -= kTick;
+  if (s.slow_cooldown > 0) s.slow_cooldown = std::max(0.0f, s.slow_cooldown - kTick);
+  if (s.slow_latched) {
+    s.slow_elapsed += kTick;
+  } else {
+    s.slow_elapsed = 0.0f;
+  }
   if (s.miss_timer >= 0 && s.miss_timer < 99999.0f) s.miss_timer -= kTick;
   for (Lightning& l : s.lightnings) l.life -= kTick, ++l.frame;
   std::erase_if(s.lightnings, [](const Lightning& l) { return l.life <= 0; });
@@ -383,31 +407,47 @@ REX_FUNC(JimmyUpdate) {  // every tick   PS4 0x1C7C40, and the timers of 0x1C7BC
   const uint32_t body = first ? g.u32(first + 44) : 0;
   if (body) {
     const float x = g.f32(first + 20), y = g.f32(first + 24), vx = g.f32(body + 8), vy = g.f32(body + 12);
-    if (first == s.tracked_ball && !s.slow_latched && s.slow_hold <= 0) {
-      const float speed2 = s.last_vx * s.last_vx + s.last_vy * s.last_vy;
-      const float moved = (x - s.last_x) * s.last_vx + (y - s.last_y) * s.last_vy;
-      const float dvx = vx - s.last_vx, dvy = vy - s.last_vy;
-      // A free-flight tick: the velocity changed only downwards and by little.
-      if (speed2 > 1e-6f && std::fabs(dvx) < 1e-5f && dvy > 0 && dvy < 0.05f && moved > 0) {
-        s.step = moved / speed2;
-        s.gravity = dvy;
-      } else if (Logging() && speed2 > 1e-6f && std::hypot(dvx, dvy) > 0.1f) {
-        // A bounce: the velocity's change is along the line of centres; how much of the speed along it came back.
-        static int logged = 0;
-        const float change = std::hypot(dvx, dvy);
-        const float into = -(s.last_vx * dvx + s.last_vy * dvy) / change;
-        if (into > 0.05f && logged++ < 40) {
-          REXLOG_INFO("[dlc] Jimmy: bounce: speed along the line of centres {:.3f} in, {:.3f} out (ratio {:.3f})", into,
-                      change - into, (change - into) / into);
+    const float sim_scale = g.f32(simulation + 176) * g.f32(simulation + 180);
+    const bool full_speed = !s.slow_latched && s.slow_hold <= 0 && sim_scale >= 0.99f;
+    if (first == s.tracked_ball && full_speed) {
+      if (++s.full_speed_ticks >= 2) {
+        // PhysicsWorld::Step (sub_822DA4B0) uses symplectic Euler: ApplyForce updates (vx, vy) first, then
+        // Integrate translates by (vx * dt, vy * dt). Measuring against post-gravity (vx, vy) with a
+        // speed floor and collinearity check makes s.step exact and immune to bounce-apex blow-ups.
+        const float speed2 = vx * vx + vy * vy;
+        const float dx = x - s.last_x, dy = y - s.last_y;
+        const float moved = dx * vx + dy * vy;
+        const float cross = std::fabs(dx * vy - dy * vx);
+        const float dvx = vx - s.last_vx, dvy = vy - s.last_vy;
+        // A free-flight tick: the velocity changed only downwards and by little.
+        if (speed2 > 0.02f && std::fabs(dvx) < 1e-5f && dvy > 1e-5f && dvy < 0.05f && moved > 0.0f &&
+            cross <= 0.01f * moved) {
+          const float measured = moved / speed2;
+          if (measured > 0.001f && measured < 5.0f) {
+            s.step = measured;
+            s.gravity = dvy;
+          }
+        } else if (Logging() && speed2 > 1e-6f && std::hypot(dvx, dvy) > 0.1f) {
+          // A bounce: the velocity's change is along the line of centres; how much of the speed along it came back.
+          static int logged = 0;
+          const float change = std::hypot(dvx, dvy);
+          const float into = -(s.last_vx * dvx + s.last_vy * dvy) / change;
+          if (into > 0.05f && logged++ < 40) {
+            REXLOG_INFO("[dlc] Jimmy: bounce: speed along the line of centres {:.3f} in, {:.3f} out (ratio {:.3f})",
+                        into, change - into, (change - into) / into);
+          }
         }
       }
+    } else {
+      s.full_speed_ticks = 0;
     }
     s.tracked_ball = first, s.last_x = x, s.last_y = y, s.last_vx = vx, s.last_vy = vy;
   } else {
     s.tracked_ball = 0;
+    s.full_speed_ticks = 0;
   }
 
-  if (s.pending.empty() && s.removals.empty() && !s.sound_on) return;
+  if (s.pending.empty() && s.removals.empty() && !s.sound_on && !s.slow_latched) return;
   const std::vector<uint32_t> targets = Pointers(g, simulation + sim::kTargets);
   const auto alive = [&targets](uint32_t t) { return std::find(targets.begin(), targets.end(), t) != targets.end(); };
   for (size_t i = 0; i < s.pending.size();) {
@@ -439,17 +479,29 @@ REX_FUNC(JimmyUpdate) {  // every tick   PS4 0x1C7C40, and the timers of 0x1C7BC
     }
     ++i;
   }
-  if (s.slow_latched && s.sound_on && s.miss_timer < 0 && balls.size() == 1) {
-    PostStop(g, self, s);
+  if (s.slow_latched && (s.miss_timer < 0.0f || s.slow_elapsed >= kMaxSlowdownSeconds)) {
+    const bool hit_cap = s.slow_elapsed >= kMaxSlowdownSeconds;
     s.slow_latched = false;
+    s.slow_elapsed = 0.0f;
     s.miss_timer = 99999.0f;
+    if (hit_cap) s.slow_cooldown = kSlowdownCooldownSeconds;
+    if (s.sound_on && balls.size() <= 1 && s.pending.empty()) PostStop(g, self, s);
   }
-  if (s.sound_on && balls.empty()) PostStop(g, self, s);
+  if (balls.empty() && s.pending.empty()) {
+    s.slow_latched = false;
+    s.slow_elapsed = 0.0f;
+    s.miss_timer = 99999.0f;
+    if (s.sound_on) PostStop(g, self, s);
+  }
 }
 
 REX_FUNC(JimmyTimeScale) {  // PS4 0x1C9770
   const Guest g{ctx, base};
   const uint32_t self = ctx.r3.u32;
+  if (!g.u8(self + power::kAttached)) {
+    ctx.f1.f64 = 1.0;
+    return;
+  }
   std::lock_guard lock(g_mutex);
   State& s = StateOf(self);
   const uint32_t simulation = Simulation(g, self);
@@ -457,13 +509,15 @@ REX_FUNC(JimmyTimeScale) {  // PS4 0x1C9770
   if (g.f32(simulation + 176) >= 1.0f) {  // not while the game itself runs slowly
     static Peg pegs[kMaxPegs];  // under g_mutex
     bool any_power = false, hit = false;
-    const int count = ReadPegs(g, simulation, pegs, any_power);
-    if (any_power) {
-      const uint32_t begin = g.u32(simulation + sim::kBalls), end = g.u32(simulation + sim::kBalls + 4);
-      for (uint32_t a = begin; Guest::Plausible(begin) && a < end && end - begin <= 0x1000; a += 4) {
-        if (WillHitPowerPeg(g, self, s, g.u32(a), pegs, count)) {
-          hit = true;
-          break;
+    if (s.slow_cooldown <= 0.0f) {
+      const int count = ReadPegs(g, simulation, pegs, any_power);
+      if (any_power) {
+        const uint32_t begin = g.u32(simulation + sim::kBalls), end = g.u32(simulation + sim::kBalls + 4);
+        for (uint32_t a = begin; Guest::Plausible(begin) && a < end && end - begin <= 0x1000; a += 4) {
+          if (WillHitPowerPeg(g, self, s, g.u32(a), pegs, count)) {
+            hit = true;
+            break;
+          }
         }
       }
     }
@@ -483,13 +537,16 @@ REX_FUNC(JimmyTimeScale) {  // PS4 0x1C9770
 REX_FUNC(JimmyBallFired) {  // (this, ball)   PS4 0x1C9A70 (its turn start: a new shot)
   const uint32_t self = ctx.r3.u32;
   __imp__sub_822B7D28(ctx, base);
+  const Guest g{ctx, base};
   std::lock_guard lock(g_mutex);
   State& s = StateOf(self);
+  if (s.sound_on) PostStop(g, self, s);
   s.bucket_count = 0;
   s.slow_latched = false;
+  s.slow_elapsed = 0.0f;
+  s.slow_cooldown = 0.0f;
   s.miss_timer = 99999.0f;
   s.test_fired = false;
-  const Guest g{ctx, base};
   if (Motion()) {
     const Geometry board = BoardGeometry(g, Simulation(g, self));
     s.width = board.scale > 0 ? float(board.w) / board.scale : 0.0f;
@@ -516,21 +573,28 @@ REX_FUNC(JimmyReset) {  // PS4 0x1C7360
   std::lock_guard lock(g_mutex);
   State& s = StateOf(self);
   s.bucket_count = 0;
-  if (s.slow_latched && s.sound_on) PostStop(g, self, s);
+  if (s.sound_on) PostStop(g, self, s);
   s.slow_latched = false;
   s.slow_hold = -1.0f;
+  s.slow_elapsed = 0.0f;
+  s.slow_cooldown = 0.0f;
   s.miss_timer = 99999.0f;
   s.tracked_ball = 0;
+  s.full_speed_ticks = 0;
 }
 
 extern "C" REX_FUNC(__imp__sub_822B8458);  // MasterPower slot 43: the power was switched off
 REX_FUNC(JimmySwitchedOff) {  // PS4 0x1C9AA0
   const uint32_t self = ctx.r3.u32;
   __imp__sub_822B8458(ctx, base);
+  const Guest g{ctx, base};
   std::lock_guard lock(g_mutex);
   State& s = StateOf(self);
+  if (s.sound_on) PostStop(g, self, s);
   s.slow_latched = false;
   s.slow_hold = -1.0f;
+  s.slow_elapsed = 0.0f;
+  s.slow_cooldown = 0.0f;
   s.miss_timer = 99999.0f;
 }
 
