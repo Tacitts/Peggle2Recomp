@@ -63,7 +63,7 @@ namespace
     std::atomic<uint32_t> g_mainWidget{ 0 };
     std::atomic<uint64_t> g_launcherTime{ 0 };
     std::atomic<uint64_t> g_mpLobbyTime{ 0 };
-    std::atomic<uint64_t> g_mpLobbyMainSince{ 0 };
+    std::atomic<uint64_t> g_lobbyReadySince{ 0 };
     std::atomic<bool> g_duelSessionActive{ false };
     std::atomic<int> g_activeTurnPlayer{ 0 };   // 0 = P1, 1 = P2 (from TurnManager::TickTurn 0x82253C70)
     constexpr uint32_t kStockRow = (6u << 8) | 0x3fu;
@@ -426,7 +426,7 @@ static void SetDuelSession(bool active)
     g_duelSessionActive.store(active);
     g_activeTurnPlayer.store(0);
     g_mpLobbyTime.store(0);
-    g_mpLobbyMainSince = g_levelFallbackUntil = 0;
+    g_lobbyReadySince = g_levelFallbackUntil = 0;
     g_mpLobbyView.store(0);
     g_lobbyRow.store(kStockRow);
     g_clickTap = g_clickAsA = false;
@@ -466,11 +466,7 @@ bool MouseLobbyHoverRect(LobbyRect& rect, bool& lightFill)
     bool mainView = MultiplayerLobbyMainView();
     bool duelView = MultiplayerDuelSettingsView();
     if (!mainView && !duelView) return false;
-    if (mainView)
-    {
-        uint64_t since = g_mpLobbyMainSince.load(std::memory_order_relaxed);
-        if (!since || peggle2::plat::TickMs() - since < 480) return false;
-    }
+    if (mainView && !g_lobbyReadySince.load(std::memory_order_relaxed)) return false;
     std::lock_guard<std::mutex> lk(g_lobbyHoverLock);
     if (!g_lobbyHoverActive) return false;
     rect = g_lobbyHoverRect;
@@ -484,12 +480,10 @@ void MouseLobbyStaticButtons(bool& showSettings, bool& showStart, float& alpha)
     showStart = false;
     alpha = 0.0f;
     if (!MultiplayerLobbyMainView()) return;
-    uint64_t since = g_mpLobbyMainSince.load(std::memory_order_relaxed);
+    uint64_t since = g_lobbyReadySince.load(std::memory_order_relaxed);
     if (!since) return;
     uint64_t elapsed = peggle2::plat::TickMs() - since;
-    // Wait for the stone lobby panel to finish sliding in (~480 ms), then fade in smoothly.
-    if (elapsed < 480) return;
-    alpha = std::clamp(float(elapsed - 480) / 180.0f, 0.0f, 1.0f);
+    alpha = std::clamp(float(elapsed) / 180.0f, 0.0f, 1.0f);
     showSettings = true;
     showStart = g_mpLobbyCanStart.load(std::memory_order_relaxed);
 }
@@ -990,8 +984,24 @@ PPC_FUNC(sub_8227CCF8)
     }
     if (view == 2) g_lobbyRow.store(DlcMultiplayerLobbyRow(), std::memory_order_relaxed);
     int prevView = g_mpLobbyView.exchange(view, std::memory_order_relaxed);
-    if (view == 2 && prevView != 2) g_mpLobbyMainSince.store(now, std::memory_order_relaxed);
-    else if (view != 2) g_mpLobbyMainSince.store(0, std::memory_order_relaxed);
+    // State 2 can resume while the victory curtains still cover the lobby.
+    // sub_82221170 sets scene +80 once the active panel (+84) has settled.
+    // Latch readiness on entry: selecting a master also briefly clears +80.
+    static uint64_t mainViewSince = 0;
+    if (view != 2 || prevView != 2)
+    {
+        mainViewSince = now;
+        g_lobbyReadySince.store(0, std::memory_order_relaxed);
+    }
+    else if (evType == 2 && !g_lobbyReadySince.load(std::memory_order_relaxed) &&
+             now - mainViewSince >= 480)
+    {
+        uint32_t ui = SLoad32(self + 36);
+        uint32_t summary = ui ? SLoad32(ui + 160) : 0;
+        if (!MouseDuelSessionActive() ||
+            (summary && SLoad32(ui + 84) == summary && SLoad8(ui + 80)))
+            g_lobbyReadySince.store(now, std::memory_order_relaxed);
+    }
     int readyCount = 0;
     if (view == 2)
     {
@@ -1304,8 +1314,7 @@ static bool TryClickDuelSettings(float px, float py)
 
 static bool TryClickMultiplayerLobby(float px, float py)
 {
-    const auto since = g_mpLobbyMainSince.load();
-    if (!since || peggle2::plat::TickMs() - since < 480) return false;
+    if (!g_lobbyReadySince.load(std::memory_order_relaxed)) return false;
     LobbyHit hit = HitTestMultiplayerLobby(px, py);
     switch (hit.kind)
     {
@@ -1641,7 +1650,7 @@ void MouseMenuUpdate(PPCContext& ctx, uint8_t* base)
     bool duelSettings = !aiming && widget && MultiplayerDuelSettingsView() && !OverlayOpen();
     if (duelSettings && g_duelDragActive.load(std::memory_order_relaxed))
         g_duelDragX.store(px, std::memory_order_relaxed);
-    if (mpLobby && now - g_mpLobbyMainSince.load() >= 480 && MouseAimOwnsAim())
+    if (mpLobby && g_lobbyReadySince.load(std::memory_order_relaxed) && MouseAimOwnsAim())
     {
         LobbyHit hit = HitTestMultiplayerLobby(px, py);
         // Character cards already show P1's native blue selection glow while browsing;

@@ -3421,14 +3421,18 @@ static void BuildOverlayFrame(unsigned width, unsigned height, const HudInfo& hu
         {
             bool joined;
             int selected = MouseLobbySelection(joined);
+            // Fade both player labels in with the native lobby's Settings hint.
+            const int labelA = int(std::lround(255.0f * lobbyHintAlpha));
+            const int panelA = int(std::lround(205.0f * lobbyHintAlpha));
+            const int borderA = int(std::lround(235.0f * lobbyHintAlpha));
             auto panel = [&](float center, const char* label, bool active) {
                 ImVec2 size = ImGui::CalcTextSize(label);
                 float x = left + center * sx, y = top + 528 * sy - size.y * 0.5f;
                 float half = size.x * 0.5f + 9 * sx;
                 ImVec2 lo(x - half, y - 6 * sy), hi(x + half, y + size.y + 6 * sy);
-                draw->AddRectFilled(lo, hi, IM_COL32(10, 25, 46, 205), 10 * sy);
-                if (active) draw->AddRect(lo, hi, IM_COL32(200, 240, 255, 235), 10 * sy, 0, 2 * sy);
-                draw->AddText(ImVec2(x - size.x * 0.5f, y), IM_COL32_WHITE, label);
+                draw->AddRectFilled(lo, hi, IM_COL32(10, 25, 46, panelA), 10 * sy);
+                if (active) draw->AddRect(lo, hi, IM_COL32(200, 240, 255, borderA), 10 * sy, 0, 2 * sy);
+                draw->AddText(ImVec2(x - size.x * 0.5f, y), IM_COL32(255, 255, 255, labelA), label);
             };
             if (GetSettings().p1Inputs & kInputMouse)
                 panel(115, selected == 0 ? "Selecting P1" : "Select P1", selected == 0);
