@@ -6,6 +6,7 @@
 #include "runtime.h"
 #include "platform.h"
 #include "settings.h"
+#include "mouse_aim.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -28,6 +30,8 @@
 #include "prompt_keys_xelu.inc"
 
 // Original guest functions invoked via __imp__ (keeps direct_calls intact and CI-compatible).
+PPC_FUNC_IMPL(__imp__sub_8218DA98);   // TextEntry::RebuildWrappedText
+PPC_FUNC_IMPL(__imp__sub_8218DF10);   // GameAnim::DrawTextLabel
 PPC_FUNC_IMPL(__imp__sub_8218EF20);   // GameAnim::PopAnimImageDraw
 PPC_FUNC_IMPL(__imp__sub_8218E910);   // GameAnim::DrawReplacementImage
 PPC_FUNC_IMPL(__imp__sub_823C1568);   // Sexy::Graphics::DrawImage(g, img, x, y)
@@ -49,13 +53,16 @@ namespace
 {
     constexpr uint32_t kAppGlobalPtr = 0x82D8D748u;
 
-    // -1 = no input observed yet; 0 = Xbox, 1 = Keyboard.
+    // Store the source slot, not yesterday's controller family. A replacement
+    // or assignment change invalidates this selection before the next input.
+    constexpr int kHostActivity = 8;
+    constexpr int kMouseActivity = -2; // Keyboard help text, mouse glyphs for supported actions.
     std::atomic<int> g_lastDevice[2]{ { -1 }, { -1 } };
 
     bool IsShortcutKey(int vk)
     {
         if (vk <= 0) return false;
-        const Settings& s = GetSettings();
+        const InputSettings& s = GetInputSettings();
         for (int i = 0; i < kShortcutCount; ++i)
             if (s.shortcuts[i] == vk) return true;
         return false;
@@ -63,27 +70,31 @@ namespace
 
     int KeyPlayerForVk(int vk)
     {
-        const Settings& s = GetSettings();
-        bool inCol0 = false, inCol1 = false;
-        for (int r = 0; r < kKeyControlCount; ++r)
+        const InputSettings& s = GetInputSettings();
+        for (int col = 0; col < 2; ++col)
         {
-            if (s.keys[r][0] == vk) inCol0 = true;
-            if (s.keys[r][1] == vk) inCol1 = true;
+            const uint32_t bit = kInputKeyboard1 << col;
+            for (const auto& row : s.keys)
+            {
+                if (row[col] != vk) continue;
+                if (s.p1Inputs & bit) return 0;
+                if (MouseDuelSessionActive() && (s.p2Inputs & bit)) return 1;
+            }
         }
-        bool p2UsesCol0 = (s.p2Inputs & kInputKeyboard1) && !(s.p1Inputs & kInputKeyboard1);
-        bool p2UsesCol1 = (s.p2Inputs & kInputKeyboard2) && !(s.p1Inputs & kInputKeyboard2);
-        if (inCol0 && p2UsesCol0 && !inCol1) return 1;
-        if (inCol1 && p2UsesCol1 && !inCol0) return 1;
-        return 0;
+        return -1;
     }
 
-    bool PlayerHasConnectedController(int player)
+    int PlayerConnectedControllerDevice(int player)
     {
-        const Settings& s = GetSettings();
+        const InputSettings& s = GetInputSettings();
         uint32_t mask = (player == 1) ? s.p2Inputs : s.p1Inputs;
-        if ((mask & kInputController1) && IsHostControllerConnected(0)) return true;
-        if ((mask & kInputController2) && IsHostControllerConnected(1)) return true;
-        return false;
+        for (int i = 0; i < 2; ++i)
+        {
+            if (!(mask & (kInputController1 << i))) continue;
+            int dev = HostControllerPromptDevice(i);
+            if (dev >= 0) return dev;
+        }
+        return -1;
     }
 
     enum class PromptAction : uint8_t
@@ -112,7 +123,7 @@ namespace
         Up, Down, Left, Right,
     };
 
-    enum class Lesson { None, AimPanel, FirePanel, Controller, Detail };
+    enum class Lesson { None, Controller, Detail, NudgeOk };
 
     struct SpriteInfo
     {
@@ -121,6 +132,10 @@ namespace
         int player = 0;
         bool pressed = false;
         bool checked = false;
+        bool dialogue = false;
+        bool speechBubbleBg = false;
+        bool highRes = false;
+        bool lobbySettings = false;
         Lesson lesson = Lesson::None;
         int insetDirection = 0; // +1 for left Back, -1 for right Select
     };
@@ -235,7 +250,7 @@ namespace
     {
         int row = KeyRowForAction(action);
         if (row < 0 || row >= kKeyControlCount) return 0;
-        const Settings& s = GetSettings();
+        const InputSettings& s = GetInputSettings();
         uint32_t mask = (player == 1) ? s.p2Inputs : s.p1Inputs;
         bool hasCol0 = (mask & kInputKeyboard1) != 0;
         bool hasCol1 = (mask & kInputKeyboard2) != 0;
@@ -363,14 +378,19 @@ namespace
         if (Contains(path, "tutorial/backgrounds/backgrounds_"))
         {
             auto id = path.substr(path.rfind("backgrounds_") + 12);
-            if (id == "369x317") info.lesson = Lesson::AimPanel;
-            else if (id == "369x317_2") info.lesson = Lesson::FirePanel;
-            else if (id == "990x695") info.lesson = Lesson::Controller;
+            if (id == "990x695") info.lesson = Lesson::Controller;
+            else if (id == "562x471" || id == "562x471_2")
+            {
+                info.lesson = Lesson::NudgeOk;
+                info.pressed = (id == "562x471_2");
+            }
             else if (id.rfind("445x290", 0) == 0 || id == "68x68" || id == "328x140" ||
                      id == "21x34" || id == "454x288" || id == "282x88" || id == "205x128" ||
                      id == "266x60" || id == "29x47" || id == "24x39" || id == "178x178" ||
                      id == "228x228" || id == "303x303" || id == "410x410" || id == "18x28" ||
-                     id == "417x244" || id == "30x49" || id == "38x63" || id == "19x30")
+                     id == "417x244" || id == "30x49" || id == "38x63" || id == "19x30" ||
+                     id == "712x421" || id == "270x85" || id == "388x234" ||
+                     id == "305x180" || id == "305x180_2")
                 info.lesson = Lesson::Detail;
         }
         if (Contains(path, "multiplayer_lobby_presstocontinuebutton"))
@@ -379,11 +399,18 @@ namespace
             if (w == 21 || w == 31 || w == 45 || w == 66) info.action = PromptAction::Start;
             return info;
         }
+        if (Contains(path, "speechbubble/bubble"))
+        {
+            info.speechBubbleBg = true;
+            return info;
+        }
         // Prompt button icons are compact (26x26 up to ~64x62). Reject wide pill backgrounds,
         // dialog frames, banners, and labels outright.
         if (w < 16 || h < 16 || w > 96 || h > 96) return info;
 
         std::string ctx = ToLowerAscii(rawContext);
+        info.dialogue = Contains(path, "speechbubble") || Contains(ctx, "speechbubble") ||
+                        Contains(path, "tutorial/backgrounds/");
 
         std::string stem = path;
         size_t dot = stem.find_last_of('.');
@@ -428,10 +455,28 @@ namespace
         }
         // 2. PopAnim UI button orbs (control_button_a/b/x/y, dialog_*button, optionshelp_*button, navbutton)
         else if (Contains(path, "multiplayer_lobby_advancedoptionsbutton") && w == 56 && h == 39)
+        {
             info.action = PromptAction::RB;
+            info.lobbySettings = true;
+        }
         else if (Contains(path, "tutorial/backgrounds/backgrounds_204x198"))
         {
-            info.action = PromptAction::A;
+            if (EndsWith(stem, "_3") || EndsWith(stem, "_4"))
+            {
+                info.action = PromptAction::X;
+                info.pressed = EndsWith(stem, "_4");
+            }
+            else
+            {
+                info.action = PromptAction::A;
+                info.pressed = EndsWith(stem, "_2");
+            }
+            info.insetDirection = 1;
+        }
+        else if (Contains(path, "tutorial/backgrounds/backgrounds_204x199"))
+        {
+            info.action = PromptAction::Start;
+            info.pressed = EndsWith(stem, "_2");
             info.insetDirection = 1;
         }
         else if (Contains(path, "control_button_a"))
@@ -751,29 +796,47 @@ namespace
         }
     }
 
-    // Render either a matte black Xelu-matched fallback keycap (for uncommon VK keys not in the
-    // embedded Xelu pack) or a circular Xbox fallback badge (for LS/RS remaps).
+    std::string DisplayKeyCapText(const std::string& label)
+    {
+        if (label == "SPACE") return "Space";
+        if (label == "ENTER") return "Enter";
+        if (label == "SHIFT") return "Shift";
+        if (label == "CTRL")  return "Ctrl";
+        if (label == "ALT")   return "Alt";
+        if (label == "TAB")   return "Tab";
+        if (label == "ESC")   return "Esc";
+        if (label == "BKSP")  return "Bksp";
+        return label;
+    }
+
+    // Render either a matte black Xelu-matched keycap (fallback for uncommon VK keys, or
+    // crisp vector-rendered HD keycaps for large tutorial lessons) or a circular badge.
     void RenderPromptPixels(std::vector<uint32_t>& outPx, int& outW, int& outH,
                             bool circularBadge, PromptRole role, bool pressed,
-                            const std::string& label, ArrowDir arrow)
+                            const std::string& label, ArrowDir arrow, float resScale = 1.0f)
     {
-        outH = 100;
-        if (circularBadge || arrow != ArrowDir::None || label.size() <= 2)
-            outW = 100;
-        else if (label.size() == 3)
-            outW = 120;
-        else
-            outW = 144;
+        float baseH = 100.0f;
+        float baseW = 100.0f;
+        if (!circularBadge && arrow == ArrowDir::None)
+        {
+            if (label == "SPACE")       baseW = 196.0f;
+            else if (label.size() >= 5) baseW = 176.0f;
+            else if (label.size() == 4) baseW = 148.0f;
+            else if (label.size() == 3) baseW = 122.0f;
+        }
+        outH = int(std::lround(baseH * resScale));
+        outW = int(std::lround(baseW * resScale));
 
         outPx.assign(size_t(outW) * size_t(outH), 0u);
         float cx = outW * 0.5f;
         float cy = outH * 0.5f;
+        float aa = 0.7f * std::max(1.0f, resScale * 0.5f);
 
         if (circularBadge)
         {
             Palette pal = PaletteForRole(role, pressed);
-            float outerR = 45.0f;
-            float innerR = 39.0f;
+            float outerR = 45.0f * resScale;
+            float innerR = 39.0f * resScale;
             for (int y = 0; y < outH; ++y)
             {
                 for (int x = 0; x < outW; ++x)
@@ -781,11 +844,11 @@ namespace
                     float fx = x + 0.5f, fy = y + 0.5f;
                     uint32_t col = 0;
                     float dOut = SdCircle(fx, fy, cx, cy, outerR);
-                    float aOut = 1.0f - SmoothStep(-0.8f, 0.8f, dOut);
+                    float aOut = 1.0f - SmoothStep(-aa, aa, dOut);
                     if (aOut > 0.001f) BlendOver(col, 16.0f, 18.0f, 22.0f, aOut);
 
                     float dIn = SdCircle(fx, fy, cx, cy, innerR);
-                    float aIn = 1.0f - SmoothStep(-0.8f, 0.8f, dIn);
+                    float aIn = 1.0f - SmoothStep(-aa, aa, dIn);
                     if (aIn > 0.001f)
                     {
                         float t = std::clamp((fy - (cy - innerR)) / (innerR * 2.0f), 0.0f, 1.0f);
@@ -801,13 +864,13 @@ namespace
             return;
         }
 
-        // Clean flat dark/black keycap matching Xelu's Dark Keyboard PNG pack exactly:
+        // Clean flat dark/black keycap matching Xelu's Dark Keyboard PNG pack:
         // outer #181818, bevel #313131, inner rim #666666, flat face #4D4D4D, text #D8D8D8.
         float lift = pressed ? 18.0f : 0.0f;
-        float pad = 4.0f;
+        float pad = 4.0f * resScale;
         float hx = (outW - pad * 2.0f) * 0.5f;
         float hy = (outH - pad * 2.0f) * 0.5f;
-        float rOuter = 10.0f;
+        float rOuter = 10.0f * resScale;
 
         for (int y = 0; y < outH; ++y)
         {
@@ -817,22 +880,22 @@ namespace
                 uint32_t col = 0;
 
                 float dOuter = SdRoundedBox(fx, fy, cx, cy, hx, hy, rOuter);
-                float aOuter = 1.0f - SmoothStep(-0.7f, 0.7f, dOuter);
+                float aOuter = 1.0f - SmoothStep(-aa, aa, dOuter);
                 if (aOuter > 0.001f)
                     BlendOver(col, 24.0f + lift * 0.4f, 24.0f + lift * 0.4f, 24.0f + lift * 0.4f, aOuter);
 
-                float dBevel = SdRoundedBox(fx, fy, cx, cy, hx - 5.0f, hy - 5.0f, 7.0f);
-                float aBevel = 1.0f - SmoothStep(-0.7f, 0.7f, dBevel);
+                float dBevel = SdRoundedBox(fx, fy, cx, cy, hx - 5.0f * resScale, hy - 5.0f * resScale, 7.0f * resScale);
+                float aBevel = 1.0f - SmoothStep(-aa, aa, dBevel);
                 if (aBevel > 0.001f)
                     BlendOver(col, 49.0f + lift * 0.6f, 49.0f + lift * 0.6f, 49.0f + lift * 0.6f, aBevel);
 
-                float dRim = SdRoundedBox(fx, fy, cx, cy, hx - 11.0f, hy - 11.0f, 6.0f);
-                float aRim = 1.0f - SmoothStep(-0.7f, 0.7f, dRim);
+                float dRim = SdRoundedBox(fx, fy, cx, cy, hx - 11.0f * resScale, hy - 11.0f * resScale, 6.0f * resScale);
+                float aRim = 1.0f - SmoothStep(-aa, aa, dRim);
                 if (aRim > 0.001f)
                     BlendOver(col, 102.0f + lift * 0.7f, 102.0f + lift * 0.7f, 102.0f + lift * 0.7f, aRim);
 
-                float dFace = SdRoundedBox(fx, fy, cx, cy, hx - 15.0f, hy - 15.0f, 4.0f);
-                float aFace = 1.0f - SmoothStep(-0.7f, 0.7f, dFace);
+                float dFace = SdRoundedBox(fx, fy, cx, cy, hx - 15.0f * resScale, hy - 15.0f * resScale, 4.0f * resScale);
+                float aFace = 1.0f - SmoothStep(-aa, aa, dFace);
                 if (aFace > 0.001f)
                     BlendOver(col, 77.0f + lift, 77.0f + lift, 77.0f + lift, aFace);
 
@@ -842,15 +905,16 @@ namespace
 
         if (arrow != ArrowDir::None)
         {
-            DrawVectorArrow(outPx, outW, outH, cx, cy, (hy - 18.0f) * 0.72f, arrow);
+            DrawVectorArrow(outPx, outW, outH, cx, cy, (hy - 18.0f * resScale) * 0.72f, arrow);
         }
         else
         {
-            float maxTextW = (hx - 17.0f) * 1.70f;
-            float maxTextH = (label.size() <= 1) ? ((hy - 15.0f) * 1.15f)
-                           : (label.size() <= 3) ? ((hy - 15.0f) * 0.88f)
-                                                 : ((hy - 15.0f) * 0.68f);
-            DrawCenteredLabel(outPx, outW, outH, cx, cy, maxTextW, maxTextH, label, 218.0f, 218.0f, 218.0f, false);
+            std::string displayText = DisplayKeyCapText(label);
+            float maxTextW = (hx - 17.0f * resScale) * 1.65f;
+            float maxTextH = (displayText.size() <= 1) ? ((hy - 15.0f * resScale) * 1.15f)
+                           : (displayText.size() <= 3) ? ((hy - 15.0f * resScale) * 0.88f)
+                                                       : ((hy - 15.0f * resScale) * 0.72f);
+            DrawCenteredLabel(outPx, outW, outH, cx, cy, maxTextW, maxTextH, displayText, 218.0f, 218.0f, 218.0f, false);
         }
     }
 
@@ -904,7 +968,7 @@ namespace
 
     // Try loading a dark keyboard keycap PNG from either user override (<exe>/prompts/keyboard/<name>.png)
     // or the embedded CC0 Xelu Dark Keyboard pack.
-    bool LoadKeyboardKeyPng(int vk, const std::string& label, bool pressed,
+    bool LoadKeyboardKeyPng(int vk, const std::string& label, bool pressed, bool allowEmbedded,
                             std::vector<uint32_t>& outArgb, int& outW, int& outH)
     {
         std::vector<uint8_t> rgba;
@@ -916,11 +980,12 @@ namespace
             std::filesystem::path customDir = PortDir() / "prompts" / "keyboard";
             std::filesystem::path customPath = customDir / (label + ".png");
             std::error_code ec;
-            if (std::filesystem::exists(customPath, ec) && DecodePngFile(customPath, rgba, w, h))
-                return ConvertTrimmedRgbaToArgb(rgba, w, h, pressed, outArgb, outW, outH);
+            if (std::filesystem::exists(customPath, ec) && DecodePngFile(customPath, rgba, w, h) &&
+                ConvertTrimmedRgbaToArgb(rgba, w, h, pressed, outArgb, outW, outH)) return true;
         }
 
-        // 2. Embedded Xelu CC0 Dark Keyboard PNG pack
+        // 2. Embedded Xelu CC0 Dark Keyboard PNG pack (100x100; skipped for large high-res lesson prompts).
+        if (!allowEmbedded) return false;
         for (const auto& entry : kXeluKeyEntries)
         {
             if (entry.vk == vk)
@@ -936,9 +1001,15 @@ namespace
     // ---- Game-Thread Guest Image & Resource Cache ----
     // Everything below is touched ONLY on the guest game/render thread inside hooked PPC_FUNCs.
     uint32_t g_cachedAppPtr = 0;
-    std::unordered_map<std::string, uint32_t> g_nativeResCache;
+    std::unordered_set<std::string> g_nativeOverridesMissing;
     std::unordered_map<std::string, uint32_t> g_deviceImgCache;
-    std::unordered_map<uint64_t, SpriteInfo> g_spriteCache;
+    struct CachedSprite
+    {
+        std::string path, context;
+        int width, height;
+        SpriteInfo info;
+    };
+    std::unordered_map<uint32_t, CachedSprite> g_spriteCache;
     std::unordered_set<std::string> g_loggedDiscovery;
     bool g_loggedInit = false;
 
@@ -948,39 +1019,57 @@ namespace
         if (app != g_cachedAppPtr)
         {
             g_cachedAppPtr = app;
-            g_nativeResCache.clear();
+            g_nativeOverridesMissing.clear();
             g_deviceImgCache.clear();
             g_spriteCache.clear();
         }
     }
 
-    // Resolve an existing Sexy::Image* from Peggle 2's ResourceManager by ID (e.g. "IMAGE_GAMEPAD_B").
-    uint32_t ResolveNativeResourceImage(PPCContext& ctx, uint8_t* base, const char* resId)
+    // Keep native image references alive through the draw, including both
+    // sides of a tutorial pair. Never retain a borrowed image across draws.
+    struct NativePromptRefs
+    {
+        PPCContext& ctx;
+        uint8_t* base;
+        std::optional<ScopedGuestFrame> frame;
+        uint32_t refs[2]{};
+        unsigned count = 0;
+
+        NativePromptRefs(PPCContext& c, uint8_t* b) : ctx(c), base(b) {}
+        NativePromptRefs(const NativePromptRefs&) = delete;
+        uint32_t Acquire()
+        {
+            if (count == 2) return 0;
+            if (!frame) frame.emplace(ctx, 32);
+            return refs[count++] = frame->Alloc(16);
+        }
+        ~NativePromptRefs()
+        {
+            if (!count) return;
+            PPCContext call = ctx;
+            while (count)
+                CallGuestFn(call, base, __imp__sub_8214FC30, { refs[--count], 0 });
+        }
+    };
+
+    uint32_t ResolveNativeResourceImage(PPCContext& ctx, uint8_t* base, const char* resId, NativePromptRefs& refs)
     {
         if (!resId || !*resId) return 0;
         CheckAppEpoch();
-        auto it = g_nativeResCache.find(resId);
-        if (it != g_nativeResCache.end())
-        {
-            uint32_t img = it->second;
-            if (img && PlausibleGuest(img) && Load32(img + 64) > 0 && Load32(img + 68) > 0)
-                return img;
-            // If cached as 0, only retry occasionally? InterfaceCommon stays loaded once booted,
-            // so if it wasn't loaded yet, allow retrying later until found.
-            if (img != 0) g_nativeResCache.erase(it);
-        }
-
+        // Native images are owned by the resource manager. Reacquire on use
+        // so an unloaded image cannot be mistaken for another resource.
         uint32_t app = Load32(kAppGlobalPtr);
         if (!PlausibleGuest(app)) return 0;
         uint32_t resMgr = Load32(app + 1760);
         if (!PlausibleGuest(resMgr)) return 0;
 
+        uint32_t outRef = refs.Acquire();
+        if (!outRef) return 0;
         ScopedGuestFrame frame(ctx, 256);
         size_t len = strlen(resId);
         uint32_t cstrAddr = frame.Alloc(uint32_t(len + 1));
         uint32_t strObj = frame.Alloc(32);
-        uint32_t outRef = frame.Alloc(16);
-        if (!cstrAddr || !strObj || !outRef) return 0;
+        if (!cstrAddr || !strObj) return 0;
 
         memcpy(GuestPtr(cstrAddr), resId, len + 1);
         CallGuestFn(ctx, base, __imp__sub_8236D6A0, { strObj, cstrAddr });
@@ -1000,11 +1089,8 @@ namespace
                 }
             }
         }
-        CallGuestFn(ctx, base, __imp__sub_8214FC30, { outRef, 0 });
         CallGuestFn(ctx, base, __imp__sub_82382BB8, { strObj });
 
-        if (resolved)
-            g_nativeResCache[resId] = resolved;
         return resolved;
     }
 
@@ -1029,23 +1115,77 @@ namespace
         return img;
     }
 
+    enum class MousePart { Left, Right, Wheel };
+
+    // Dark mouse silhouette with the active button or scroll wheel lit. Like the keyboard art,
+    // the generated pixels are uploaded once per part and pressed state.
+    void RenderMouseButton(std::vector<uint32_t>& px, int& w, int& h, MousePart part, bool pressed)
+    {
+        w = 192;
+        h = 256;
+        px.assign(w * h, 0);
+        for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            float u = (x + 0.5f) * 0.5f, v = (y + 0.5f) * 0.5f;
+            float d = SdRoundedBox(u, v, 48, 64, 45, 61, 39);
+            auto& pixel = px[y * w + x];
+            auto layer = [&](float distance, float r, float g, float b) {
+                BlendOver(pixel, r, g, b, 1 - SmoothStep(-0.45f, 0.45f, distance));
+            };
+            layer(d, 15, 19, 26);
+            layer(d + 4, 205, 219, 233);
+            layer(d + 8, 52, 60, 72);
+            if (v < 59 && std::fabs(u - 48) > 3)
+            {
+                bool lit = (part == MousePart::Left && u < 48) || (part == MousePart::Right && u > 48);
+                if (lit)
+                    layer(d + 8, pressed ? 255 : 107, pressed ? 210 : 223, pressed ? 70 : 255);
+                else layer(d + 8, 86, 97, 110);
+            }
+            if (part == MousePart::Wheel)
+            {
+                layer(SdRoundedBox(u, v, 48, 40, 12, 22, 10), 20, 24, 31);
+                layer(SdRoundedBox(u, v, 48, 40, 7.5f, 17, 6.5f),
+                      pressed ? 255 : 107, pressed ? 210 : 223, pressed ? 70 : 255);
+                for (float ry : { 32.0f, 40.0f, 48.0f })
+                    layer(SdRoundedBox(u, v, 48, ry, 5.0f, 1.3f, 0.8f), 20, 24, 31);
+                float up = std::min(SdSegment(u, v, 39, 80, 48, 72), SdSegment(u, v, 57, 80, 48, 72)) - 2.3f;
+                float dn = std::min(SdSegment(u, v, 39, 92, 48, 100), SdSegment(u, v, 57, 92, 48, 100)) - 2.3f;
+                layer(up, pressed ? 255 : 107, pressed ? 210 : 223, pressed ? 70 : 255);
+                layer(dn, pressed ? 255 : 107, pressed ? 210 : 223, pressed ? 70 : 255);
+            }
+            else
+            {
+                layer(SdRoundedBox(u, v, 48, 40, 10, 19, 9), 20, 24, 31);
+                layer(SdRoundedBox(u, v, 48, 40, 5, 13, 5), 211, 221, 231);
+            }
+        }
+    }
+
     uint32_t GetOrCreateKeyPrompt(PPCContext& ctx, uint8_t* base,
-                                  int vk, bool pressed, const std::string& label, ArrowDir arrow)
+                                  int vk, bool pressed, const std::string& label, ArrowDir arrow,
+                                  bool highRes = false)
     {
         CheckAppEpoch();
-        std::string key = "K|" + std::to_string(vk) + (pressed ? "|P|" : "|N|") + label;
+        std::string key = std::string(highRes ? "KH|" : "K|") + std::to_string(vk) + (pressed ? "|P|" : "|N|") + label;
         auto it = g_deviceImgCache.find(key);
         if (it != g_deviceImgCache.end())
             return it->second;
 
-        if (g_deviceImgCache.size() >= 192)
-            return 0;
 
         std::vector<uint32_t> px;
         int w = 0, h = 0;
-        const bool loadedPng = LoadKeyboardKeyPng(vk, label, pressed, px, w, h);
-        if (!loadedPng)
-            RenderPromptPixels(px, w, h, false, PromptRole::Neutral, pressed, label, arrow);
+        const bool loadedPng = LoadKeyboardKeyPng(vk, label, pressed, !highRes, px, w, h);
+        if (!loadedPng && (label == "LMB" || label == "RMB" || label == "MWHEEL"))
+        {
+            MousePart part = label == "RMB" ? MousePart::Right
+                           : label == "MWHEEL" ? MousePart::Wheel
+                           : MousePart::Left;
+            RenderMouseButton(px, w, h, part, pressed);
+        }
+        else if (!loadedPng)
+            RenderPromptPixels(px, w, h, false, PromptRole::Neutral, pressed, label, arrow, highRes ? 2.4f : 1.0f);
 
         uint32_t img = CreateGuestDeviceImage(ctx, base, w, h, px);
         if (img)
@@ -1065,7 +1205,7 @@ namespace
     {
         int bit = GuestButtonBitForAction(action);
         if (bit < 0) return -1;
-        uint16_t mask = GetSettings().buttonMap[bit];
+        uint16_t mask = GetInputSettings().buttonMap[bit];
         for (int i = 0; i < 16; ++i)
             if (mask & (1u << i)) return i;
         return -1;
@@ -1087,8 +1227,177 @@ namespace
         return XboxBadgeLabelForBit(bit);
     }
 
+    float SdRoundedBox4(float px, float py, float cx, float cy, float hx, float hy,
+                        float rTL, float rTR, float rBR, float rBL)
+    {
+        float dx = px - cx, dy = py - cy;
+        float r = (dx >= 0.0f) ? ((dy >= 0.0f) ? rBR : rTR) : ((dy >= 0.0f) ? rBL : rTL);
+        float qx = std::fabs(dx) - hx + r;
+        float qy = std::fabs(dy) - hy + r;
+        float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
+        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - r;
+    }
+
+    void RenderPlayStationPill(std::vector<uint32_t>& px, int& w, int& h, bool options, bool pressed)
+    {
+        w = 160;
+        h = 220;
+        px.assign(size_t(w) * size_t(h), 0);
+        Palette pal = PaletteForRole(PromptRole::Neutral, pressed);
+        const float cx = 80.0f;
+        const float pillCy = 134.0f;
+        const float pillRx = 39.0f;
+        const float pillHy = 74.0f;
+
+        for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            float u = x + 0.5f, v = y + 0.5f;
+            uint32_t& pixel = px[size_t(y) * w + x];
+            auto layer = [&](float dist, float r, float g, float b, float alpha = 1.0f) {
+                float a = (1.0f - SmoothStep(-0.85f, 0.85f, dist)) * alpha;
+                if (a > 0.001f) BlendOver(pixel, r, g, b, a);
+            };
+
+            // Top symbol above the pill: three horizontal bars (Options) or radiating ticks (Create/Share).
+            float symDist = 1e6f;
+            if (options)
+            {
+                for (float by : { 14.0f, 26.0f, 38.0f })
+                    symDist = std::min(symDist, SdRoundedBox(u, v, cx, by, 25.0f, 3.2f, 2.8f));
+            }
+            else
+            {
+                float d0 = SdSegment(u, v, cx, 12.0f, cx, 38.0f) - 3.2f;
+                float d1 = SdSegment(u, v, cx - 22.0f, 20.0f, cx - 12.0f, 40.0f) - 3.2f;
+                float d2 = SdSegment(u, v, cx + 22.0f, 20.0f, cx + 12.0f, 40.0f) - 3.2f;
+                symDist = std::min(d0, std::min(d1, d2));
+            }
+            layer(symDist - 3.2f, 14.0f, 17.0f, 22.0f, 0.92f);
+            layer(symDist, pressed ? 255.0f : 242.0f, pressed ? 236.0f : 247.0f, pressed ? 160.0f : 252.0f);
+
+            // PS4/PS5 vertical pill button (stadium capsule with semicircular ends).
+            float d = SdRoundedBox(u, v, cx, pillCy, pillRx, pillHy, pillRx);
+            layer(d, 14.0f, 17.0f, 23.0f);
+            layer(d + 5.5f, pressed ? 255.0f : 196.0f, pressed ? 220.0f : 210.0f, pressed ? 110.0f : 226.0f);
+
+            float dFace = d + 11.0f;
+            float aFace = 1.0f - SmoothStep(-0.85f, 0.85f, dFace);
+            if (aFace > 0.001f)
+            {
+                float t = std::clamp((v - (pillCy - (pillHy - 11.0f))) / ((pillHy - 11.0f) * 2.0f), 0.0f, 1.0f);
+                float r = pal.top.r * (1.0f - t) + pal.bottom.r * t;
+                float g = pal.top.g * (1.0f - t) + pal.bottom.g * t;
+                float b = pal.top.b * (1.0f - t) + pal.bottom.b * t;
+                BlendOver(pixel, r, g, b, aFace);
+                // Subtle top highlight along the upper curve of the capsule.
+                float hi = std::max(0.0f, 1.0f - t * 2.4f);
+                if (hi > 0.001f) BlendOver(pixel, 235.0f, 245.0f, 255.0f, aFace * hi * 0.16f);
+            }
+        }
+    }
+
+    void RenderShoulderBumper(std::vector<uint32_t>& px, int& w, int& h, bool rightSide, const std::string& label, bool pressed)
+    {
+        w = 240;
+        h = 152;
+        px.assign(size_t(w) * size_t(h), 0);
+        Palette pal = PaletteForRole(PromptRole::Neutral, pressed);
+        const float cx = 120.0f, cy = 76.0f, hx = 108.0f, hy = 58.0f;
+        const float rTL = rightSide ? 22.0f : 66.0f;
+        const float rTR = rightSide ? 66.0f : 22.0f;
+        const float rBR = rightSide ? 20.0f : 16.0f;
+        const float rBL = rightSide ? 16.0f : 20.0f;
+
+        for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            float u = x + 0.5f, v = y + 0.5f;
+            uint32_t& pixel = px[size_t(y) * w + x];
+            auto layer = [&](float dist, float r, float g, float b, float alpha = 1.0f) {
+                float a = (1.0f - SmoothStep(-0.85f, 0.85f, dist)) * alpha;
+                if (a > 0.001f) BlendOver(pixel, r, g, b, a);
+            };
+            float d = SdRoundedBox4(u, v, cx, cy, hx, hy, rTL, rTR, rBR, rBL);
+            layer(d, 14.0f, 17.0f, 23.0f);
+            layer(d + 5.5f, pressed ? 255.0f : 196.0f, pressed ? 220.0f : 210.0f, pressed ? 110.0f : 226.0f);
+
+            float dFace = d + 11.0f;
+            float aFace = 1.0f - SmoothStep(-0.85f, 0.85f, dFace);
+            if (aFace > 0.001f)
+            {
+                float t = std::clamp((v - (cy - (hy - 11.0f))) / ((hy - 11.0f) * 2.0f), 0.0f, 1.0f);
+                float r = pal.top.r * (1.0f - t) + pal.bottom.r * t;
+                float g = pal.top.g * (1.0f - t) + pal.bottom.g * t;
+                float b = pal.top.b * (1.0f - t) + pal.bottom.b * t;
+                BlendOver(pixel, r, g, b, aFace);
+                float hi = std::max(0.0f, 1.0f - t * 2.5f);
+                if (hi > 0.001f) BlendOver(pixel, 235.0f, 245.0f, 255.0f, aFace * hi * 0.16f);
+            }
+        }
+        DrawCenteredLabel(px, w, h, cx + (rightSide ? -5.0f : 5.0f), cy + 4.0f, 140.0f, 64.0f, label, 255, 255, 255, false);
+    }
+
+    void RenderShoulderTrigger(std::vector<uint32_t>& px, int& w, int& h, bool rightSide, const std::string& label, bool pressed)
+    {
+        w = 200;
+        h = 220;
+        px.assign(size_t(w) * size_t(h), 0);
+        Palette pal = PaletteForRole(PromptRole::Neutral, pressed);
+        const float cx = 100.0f, cy = 112.0f, hx = 74.0f, hy = 94.0f;
+        // Steep outer-top curve and broad rounded bottom match PlayStation L2/R2 and Switch ZL/ZR triggers.
+        const float rTL = rightSide ? 24.0f : 94.0f;
+        const float rTR = rightSide ? 94.0f : 24.0f;
+        const float rBR = 26.0f;
+        const float rBL = 26.0f;
+
+        for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+        {
+            float u = x + 0.5f, v = y + 0.5f;
+            uint32_t& pixel = px[size_t(y) * w + x];
+            auto layer = [&](float dist, float r, float g, float b, float alpha = 1.0f) {
+                float a = (1.0f - SmoothStep(-0.85f, 0.85f, dist)) * alpha;
+                if (a > 0.001f) BlendOver(pixel, r, g, b, a);
+            };
+            float d = SdRoundedBox4(u, v, cx, cy, hx, hy, rTL, rTR, rBR, rBL);
+            layer(d, 14.0f, 17.0f, 23.0f);
+            layer(d + 5.5f, pressed ? 255.0f : 196.0f, pressed ? 220.0f : 210.0f, pressed ? 110.0f : 226.0f);
+
+            float dFace = d + 11.0f;
+            float aFace = 1.0f - SmoothStep(-0.85f, 0.85f, dFace);
+            if (aFace > 0.001f)
+            {
+                float t = std::clamp((v - (cy - (hy - 11.0f))) / ((hy - 11.0f) * 2.0f), 0.0f, 1.0f);
+                float r = pal.top.r * (1.0f - t) + pal.bottom.r * t;
+                float g = pal.top.g * (1.0f - t) + pal.bottom.g * t;
+                float b = pal.top.b * (1.0f - t) + pal.bottom.b * t;
+                BlendOver(pixel, r, g, b, aFace);
+                // Subtle contoured ridge near the top curve like a sculpted trigger pull.
+                float ridge = std::exp(-std::pow((t - 0.18f) * 7.0f, 2.0f));
+                if (ridge > 0.01f) BlendOver(pixel, 235.0f, 245.0f, 255.0f, aFace * ridge * 0.18f);
+            }
+        }
+        DrawCenteredLabel(px, w, h, cx + (rightSide ? -4.0f : 4.0f), cy + 16.0f, 110.0f, 70.0f, label, 255, 255, 255, false);
+    }
+
     void RenderPad(std::vector<uint32_t>& px, int& w, int& h, PromptDevice device, int bit, bool pressed)
     {
+        if (device == PromptDevice::PlayStation && (bit == 4 || bit == 5))
+        {
+            RenderPlayStationPill(px, w, h, bit == 4, pressed);
+            return;
+        }
+        if (bit == 8 || bit == 9)
+        {
+            RenderShoulderBumper(px, w, h, bit == 9, PadName(device, bit), pressed);
+            return;
+        }
+        if (bit == 10 || bit == 11)
+        {
+            RenderShoulderTrigger(px, w, h, bit == 11, PadName(device, bit), pressed);
+            return;
+        }
         bool shape = device == PromptDevice::PlayStation && bit >= 12 && bit <= 15;
         std::string label = PadName(device, bit);
         ArrowDir arrow = ArrowDir::None;
@@ -1097,11 +1406,11 @@ namespace
             static constexpr ArrowDir directions[] = {ArrowDir::Up, ArrowDir::Down, ArrowDir::Left, ArrowDir::Right};
             arrow = directions[bit];
         }
-        RenderPromptPixels(px, w, h, true, PromptRole::Neutral, pressed, "", ArrowDir::None);
+        RenderPromptPixels(px, w, h, true, PromptRole::Neutral, pressed, "", ArrowDir::None, 2.0f);
         if (arrow != ArrowDir::None)
-            DrawVectorArrow(px, w, h, 50, 50, 34, arrow);
+            DrawVectorArrow(px, w, h, 100.0f, 100.0f, 68.0f, arrow);
         else if (!shape)
-            DrawCenteredLabel(px, w, h, 50, 50, 65, 45, label, 255, 255, 255, false);
+            DrawCenteredLabel(px, w, h, 100.0f, 100.0f, 130.0f, 90.0f, label, 255, 255, 255, false);
         else
         {
             constexpr Rgb ink[] = {{129,192,255},{255,117,114},{255,164,218},{106,244,196}};
@@ -1109,13 +1418,13 @@ namespace
             for (int y = 0; y < h; ++y)
                 for (int x = 0; x < w; ++x)
                 {
-                    float u = std::abs(x - 49.5f), v = y - 49.5f;
+                    float u = std::abs(x - 99.5f), v = y - 99.5f;
                     float d;
-                    if (bit == 12) d = SdSegment(u, std::abs(v), 0, 0, 17, 17);
-                    else if (bit == 13) d = std::abs(SdCircle(u, v, 0, 0, 21));
-                    else if (bit == 14) d = std::abs(std::max(u, std::abs(v)) - 18);
-                    else d = std::min(SdSegment(u, v, 0, -22, 23, 17), SdSegment(u, v, 0, 17, 23, 17));
-                    BlendOver(px[y*w+x], color.r, color.g, color.b, 1 - SmoothStep(2.4f, 3.8f, d));
+                    if (bit == 12) d = SdSegment(u, std::abs(v), 0, 0, 34, 34);
+                    else if (bit == 13) d = std::abs(SdCircle(u, v, 0, 0, 42));
+                    else if (bit == 14) d = std::abs(std::max(u, std::abs(v)) - 36);
+                    else d = std::min(SdSegment(u, v, 0, -44, 46, 34), SdSegment(u, v, 0, 34, 46, 34));
+                    BlendOver(px[y*w+x], color.r, color.g, color.b, 1 - SmoothStep(4.8f, 7.6f, d));
                 }
         }
     }
@@ -1133,7 +1442,7 @@ namespace
         std::string key = std::string(dir) + "|" + name + (pressed ? "|P" : "|N");
         auto it = g_deviceImgCache.find(key);
         if (it != g_deviceImgCache.end()) return it->second;
-        if (g_deviceImgCache.size() >= 192) return 0;
+        if (g_nativeOverridesMissing.count(key)) return 0;
         int w = 0, h = 0;
         uint32_t width = 0, height = 0;
         std::vector<uint32_t> px;
@@ -1145,7 +1454,7 @@ namespace
         {
             if (device == PromptDevice::Xbox && NativeGamepadResourceForBit(bit))
             {
-                g_deviceImgCache.emplace(key, 0); // No override. Use the native sprite.
+                g_nativeOverridesMissing.insert(key);
                 return 0;
             }
             RenderPad(px, w, h, device, bit, pressed);
@@ -1156,7 +1465,8 @@ namespace
     }
 
     // Decide whether `info` needs a replacement image right now; returns 0 to keep original sprite.
-    uint32_t ResolveReplacementImage(PPCContext& ctx, uint8_t* base, const SpriteInfo& info, PromptDevice dev)
+    uint32_t ResolveReplacementImage(PPCContext& ctx, uint8_t* base, const SpriteInfo& info, PromptDevice dev,
+                                     NativePromptRefs& refs)
     {
         if (info.action == PromptAction::None) return 0;
 
@@ -1169,23 +1479,36 @@ namespace
             if (info.action == PromptAction::LT) bit = 10;
             if (info.action == PromptAction::RT) bit = 11;
             if (uint32_t img = PadImage(ctx, base, dev, bit, info.pressed)) return img;
-            if (dev == PromptDevice::Xbox && bit != GuestButtonBitForAction(info.action))
+            if (dev == PromptDevice::Xbox && (info.lesson != Lesson::None || bit != GuestButtonBitForAction(info.action)))
                 if (const char* resource = NativeGamepadResourceForBit(bit))
-                    return ResolveNativeResourceImage(ctx, base, resource);
+                    return ResolveNativeResourceImage(ctx, base, resource, refs);
             return 0;
         }
 
         // Keyboard mode: resolve bound VK for this action & player and load Xelu Dark PNG (or dark fallback).
         int vk = ResolveBoundVk(info.action, info.player);
-        ArrowDir arrow = ArrowForVk(vk);
-        std::string label = (vk > 0) ? PromptKeyCapLabel(vk) : "-";
-        if (!vk && GetSettings().mouseAim &&
-            ((info.player ? GetSettings().p2Inputs : GetSettings().p1Inputs) & kInputMouse))
+        const auto& settings = GetInputSettings();
+        const bool mouse = settings.mouseAim && ((info.player ? settings.p2Inputs : settings.p1Inputs) & kInputMouse);
+        const bool usingMouse = settings.buttonPrompts == "auto" &&
+            g_lastDevice[info.player].load(std::memory_order_relaxed) == kMouseActivity;
+        if (mouse && (usingMouse || !vk))
         {
-            if (info.action == PromptAction::A) label = "LMB";
-            if (info.action == PromptAction::B) label = "RMB";
+            const bool onBoard = MouseGameplayActive() && !MouseMenuTargetsActive();
+            // Show LMB only for direct click-anywhere prompts (speech bubbles & fire tutorial),
+            // never on clickable UI buttons like Victory Next/Continue or modal OK dialogs.
+            if (info.action == PromptAction::A && info.dialogue)
+                return GetOrCreateKeyPrompt(ctx, base, 0, info.pressed, "LMB", ArrowDir::None);
+            // X is speed-up on the board, but can mean e.g. Change Costume in a menu.
+            if ((info.action == PromptAction::X && (info.dialogue || onBoard)) ||
+                (!vk && info.action == PromptAction::B && !MouseGameplayActive() && !MouseMultiplayerLobbyOpen()))
+                return GetOrCreateKeyPrompt(ctx, base, 0, info.pressed, "RMB", ArrowDir::None);
         }
-        return GetOrCreateKeyPrompt(ctx, base, vk, info.pressed, label, arrow);
+        if (mouse && !vk && MouseMultiplayerLobbyOpen() &&
+            (info.action == PromptAction::B || info.lobbySettings || info.action == PromptAction::Start))
+            return GetOrCreateKeyPrompt(ctx, base, 0, info.pressed, "LMB", ArrowDir::None);
+        ArrowDir arrow = ArrowForVk(vk);
+        std::string label = vk > 0 ? PromptKeyCapLabel(vk) : "-";
+        return GetOrCreateKeyPrompt(ctx, base, vk, info.pressed, label, arrow, info.highRes);
     }
 
     std::string ReadPopAnimContextNames(uint32_t spriteInst, uint32_t objInst)
@@ -1222,19 +1545,20 @@ namespace
         if (!PlausibleGuest(imgPtr)) return {};
         CheckAppEpoch();
 
-        uint32_t spriteDef = PlausibleGuest(spriteInst) ? Load32(spriteInst + 24) : 0u;
-        uint64_t cacheKey = (uint64_t(imgPtr) << 32) | uint64_t(spriteDef);
-        auto it = g_spriteCache.find(cacheKey);
-        if (it != g_spriteCache.end())
-            return it->second;
-
         int w = int(int32_t(Load32(imgPtr + 64)));
         int h = int(int32_t(Load32(imgPtr + 68)));
         std::string path = ReadGuestStdString(imgPtr + 36);
         std::string ctxName = ReadPopAnimContextNames(spriteInst, objInst);
-
+        auto it = g_spriteCache.find(imgPtr);
+        if (it != g_spriteCache.end())
+        {
+            const auto& prev = it->second;
+            if (prev.width == w && prev.height == h && prev.path == path && prev.context == ctxName)
+                return prev.info;
+        }
         SpriteInfo info = ClassifyPathAndAnim(path, ctxName, w, h);
-        g_spriteCache[cacheKey] = info;
+        if (g_spriteCache.size() >= 4096) g_spriteCache.clear();
+        g_spriteCache[imgPtr] = {path, ctxName, w, h, info};
 
         if (info.action != PromptAction::None && g_loggedDiscovery.size() < 40)
         {
@@ -1264,14 +1588,17 @@ namespace
     }
 
     // Build local fit matrix placing a (dstW x dstH) replacement centered inside (origW x origH).
-    void BuildFitMatrix(float origW, float origH, float dstW, float dstH, PromptDevice device, int insetDirection, float outA[9])
+    void BuildFitMatrix(float origW, float origH, float dstW, float dstH, PromptDevice device, const SpriteInfo& info, float outA[9])
     {
         float sx = origW / std::max(dstW, 1.0f);
         float sy = origH / std::max(dstH, 1.0f);
         const bool wide = dstW > dstH * 1.05f;
         const bool keyboard = device == PromptDevice::Keyboard;
         // Give long labels like Space extra width while keeping the same height cap as Esc.
-        const float widthLimit = keyboard ? (wide ? 1.42f : 0.82f) : (wide ? 1.18f : 1.0f);
+        // The lobby's bumper sits between the rounded border and the Settings label.
+        // Keep wide icons inside that slot, including custom and remapped prompts.
+        const float widthLimit = info.lobbySettings && wide ? 0.95f :
+                                 keyboard ? (wide ? 1.42f : 0.82f) : (wide ? 1.18f : 1.0f);
         const float heightLimit = keyboard ? 0.82f : 1.0f;
         const float s = std::min(sx * widthLimit, sy * heightLimit);
 
@@ -1280,7 +1607,7 @@ namespace
 
         // Reclaim most of the overhang toward the label, proportional to the rendered width.
         if (keyboard && wide)
-            tx += insetDirection * 0.36f * std::max(0.0f, dstW * s - origW);
+            tx += info.insetDirection * 0.36f * std::max(0.0f, dstW * s - origW);
 
         outA[0] = s;    outA[1] = 0.0f; outA[2] = tx;
         outA[3] = 0.0f; outA[4] = s;    outA[5] = ty;
@@ -1291,7 +1618,7 @@ namespace
 
     void DrawFittedReplacement(PPCContext& ctx, uint8_t* base,
                                uint32_t gameAnim, uint32_t origImg, uint32_t repImg,
-                               const float baseMat[9], uint32_t graphics, PromptDevice device, int insetDirection)
+                               const float baseMat[9], uint32_t graphics, PromptDevice device, const SpriteInfo& info = {})
     {
         float origW = float(int32_t(Load32(origImg + 64)));
         float origH = float(int32_t(Load32(origImg + 68)));
@@ -1300,7 +1627,7 @@ namespace
         if (origW <= 0.0f || origH <= 0.0f || dstW <= 0.0f || dstH <= 0.0f) return;
 
         float fitA[9], finalM[9];
-        BuildFitMatrix(origW, origH, dstW, dstH, device, insetDirection, fitA);
+        BuildFitMatrix(origW, origH, dstW, dstH, device, info, fitA);
         MulMat3(baseMat, fitA, finalM);
 
         ScopedGuestFrame frame(ctx, 192);
@@ -1320,51 +1647,252 @@ namespace
         t_inPromptDraw = false;
     }
 
-    // The first two lessons share a PopAnim controller and separate highlights.
+    enum class TutorialKind { None, Aim, Fire, Nudge, SlowAim, Pause, SpeedUp };
+
+    // Read the root PopAnim timeline frame (GameAnim +152 -> PopAnim +216 -> PASpriteInst +28)
+    // to distinguish all six controller tutorials while leaving the HUD arrow lessons (323..820) untouched.
+    TutorialKind ActiveTutorialKind(uint32_t gameAnim)
+    {
+        if (!PlausibleGuest(gameAnim)) return TutorialKind::None;
+        uint32_t popAnim = Load32(gameAnim + 152);
+        if (!PlausibleGuest(popAnim)) return TutorialKind::None;
+        uint32_t mainInst = Load32(popAnim + 216);
+        if (!PlausibleGuest(mainInst)) return TutorialKind::None;
+        float f = LoadFloat(mainInst + 28);
+        if (!std::isfinite(f)) return TutorialKind::None;
+        if (f >= 1.0f && f < 162.0f)    return TutorialKind::Aim;
+        if (f >= 162.0f && f < 323.0f)  return TutorialKind::Fire;
+        if (f >= 821.0f && f < 985.0f)  return TutorialKind::Nudge;
+        if (f >= 985.0f && f < 1155.0f) return TutorialKind::SlowAim;
+        if (f >= 1155.0f && f < 1320.0f) return TutorialKind::Pause;
+        if (f >= 1320.0f && f < 1485.0f) return TutorialKind::SpeedUp;
+        return TutorialKind::None;
+    }
+
+    bool NeedsTutorialReplacement(TutorialKind kind, PromptDevice device)
+    {
+        if (kind == TutorialKind::None) return false;
+        if (device != PromptDevice::Xbox) return true;
+        switch (kind)
+        {
+        case TutorialKind::Fire:    return MappedBit(PromptAction::A) != 12;
+        case TutorialKind::Nudge:   return MappedBit(PromptAction::LB) != 8 || MappedBit(PromptAction::RB) != 9;
+        case TutorialKind::Pause:   return MappedBit(PromptAction::Start) != 4;
+        case TutorialKind::SpeedUp: return MappedBit(PromptAction::X) != 14;
+        default:                    return false;
+        }
+    }
+
+    // All six controller lessons share backgrounds_990x695 plus per-lesson highlights/arrows.
     // Draw the active keys in its local coordinates, retaining the panel's animation.
     bool DrawLesson(PPCContext& ctx, uint8_t* base, const SpriteInfo& info, uint32_t anim,
-                    uint32_t original, uint32_t matrix, uint32_t graphics)
+                    uint32_t original, uint32_t matrix, uint32_t graphics, NativePromptRefs& refs)
     {
-        static thread_local bool firing = false;
-        if (info.lesson == Lesson::AimPanel || info.lesson == Lesson::FirePanel)
-        {
-            firing = info.lesson == Lesson::FirePanel;
-            return false;
-        }
+        TutorialKind kind = ActiveTutorialKind(anim);
         PromptDevice device = PromptActiveDevice();
-        if (device == PromptDevice::Xbox && MappedBit(PromptAction::A) == 12) return false;
-        if (info.lesson == Lesson::Detail) return true;
-        if (info.lesson != Lesson::Controller) return false;
+        // The controller base precedes its decorative layers in this animation.
+        // Keep native details if the base could not be replaced.
+        static thread_local uint32_t replacedAnim = 0;
+        static thread_local TutorialKind replacedKind = TutorialKind::None;
+        static thread_local PromptDevice replacedDevice = PromptDevice::Xbox;
+        if (info.lesson == Lesson::Controller) replacedAnim = 0;
+        if (!NeedsTutorialReplacement(kind, device)) return false;
+        if (info.lesson == Lesson::Detail)
+            return replacedAnim == anim && replacedKind == kind && replacedDevice == device;
+
+        float origW = float(int32_t(Load32(original + 64)));
+        float origH = float(int32_t(Load32(original + 68)));
+        if (origW <= 0.0f || origH <= 0.0f) return false;
 
         float parent[9];
-        for (int i = 0; i < 9; ++i) parent[i] = LoadFloat(matrix + 4*i);
-        auto place = [&](PromptAction action, float center, float scale)
+        for (int i = 0; i < 9; ++i) parent[i] = LoadFloat(matrix + 4 * i);
+
+        auto resolveNudgePair = [&](PromptAction& leftAct, PromptAction& rightAct) -> bool
+        {
+            if (device != PromptDevice::Keyboard)
+            {
+                leftAct = PromptAction::LB;
+                rightAct = PromptAction::RB;
+                return true;
+            }
+            if (ResolveBoundVk(PromptAction::LB, 0) && ResolveBoundVk(PromptAction::RB, 0))
+            {
+                leftAct = PromptAction::LB;
+                rightAct = PromptAction::RB;
+                return true;
+            }
+            if (ResolveBoundVk(PromptAction::DPadL, 0) && ResolveBoundVk(PromptAction::DPadR, 0))
+            {
+                leftAct = PromptAction::DPadL;
+                rightAct = PromptAction::DPadR;
+                return true;
+            }
+            return false;
+        };
+
+        const auto& settings = GetInputSettings();
+        const bool mouse = device == PromptDevice::Keyboard && settings.mouseAim && (settings.p1Inputs & kInputMouse);
+        const bool usingMouse = mouse && settings.buttonPrompts == "auto" &&
+            g_lastDevice[0].load(std::memory_order_relaxed) == kMouseActivity;
+
+        // Right-side "OK" prompt in the Nudge tutorial: replace the Xbox bumper + D-pad
+        // with the scroll-wheel mouse icon (when using mouse) or the active key/bumper pair.
+        if (info.lesson == Lesson::NudgeOk)
+        {
+            if (kind != TutorialKind::Nudge) return true;
+            auto drawOkImage = [&](uint32_t image, float cxFrac)
+            {
+                if (!image) return false;
+                // Uniform scale (198 / (471 * 0.68655) ~= 0.612) matches 204x198 OK button height without squishing.
+                constexpr float s = 0.612f;
+                float cx = origW * cxFrac;
+                float cy = origH * 0.65f;
+                float local[9] = { s, 0, cx - 0.5f * origW * s, 0, s, cy - 0.5f * origH * s, 0, 0, 1 };
+                float final[9];
+                MulMat3(parent, local, final);
+                DrawFittedReplacement(ctx, base, anim, original, image, final, graphics, device);
+                return true;
+            };
+            PromptAction leftAct = PromptAction::LB, rightAct = PromptAction::RB;
+            bool hasPair = resolveNudgePair(leftAct, rightAct);
+            if (usingMouse || (mouse && !hasPair))
+            {
+                uint32_t wheelImg = GetOrCreateKeyPrompt(ctx, base, 0, info.pressed, "MWHEEL", ArrowDir::None);
+                return drawOkImage(wheelImg, 0.34f);
+            }
+            if (!hasPair) return true;
+
+            auto okKey = [&](PromptAction action)
+            {
+                SpriteInfo part;
+                part.lesson = info.lesson;
+                part.action = action;
+                part.pressed = info.pressed;
+                return ResolveReplacementImage(ctx, base, part, device, refs);
+            };
+            uint32_t left = okKey(leftAct), right = okKey(rightAct);
+            if (!left || !right) return false;
+            drawOkImage(left, 0.34f);
+            return drawOkImage(right, device == PromptDevice::Keyboard ? 0.90f : 0.98f);
+        }
+
+        if (info.lesson != Lesson::Controller) return false;
+
+        const float halfW = origW * 0.5f;
+        const float halfH = origH * 0.5f;
+        auto lessonImage = [&](PromptAction action)
         {
             SpriteInfo part;
+            part.lesson = info.lesson;
             part.action = action;
-            uint32_t image = ResolveReplacementImage(ctx, base, part, device);
+            part.dialogue = true;
+            part.highRes = true;
+            return ResolveReplacementImage(ctx, base, part, device, refs);
+        };
+        auto placeImage = [&](uint32_t image, float centerFrac, float scale, bool single)
+        {
             if (!image) return false;
-            float local[9] = {scale, 0, center - 155*scale, 0, scale, 108.5f*(1-scale), 0, 0, 1};
+            // Wide keys (Space, Shift, Enter, etc.) already get a width boost in BuildFitMatrix; keep them balanced.
+            int imgW = int(int32_t(Load32(image + 64)));
+            int imgH = int(int32_t(Load32(image + 68)));
+            float s = (single && imgW > imgH * 1.25f) ? scale * 0.78f : scale;
+            float cx = origW * centerFrac;
+            float local[9] = { s, 0, cx - halfW * s, 0, s, halfH * (1.0f - s), 0, 0, 1 };
             float final[9];
             MulMat3(parent, local, final);
-            DrawFittedReplacement(ctx, base, anim, original, image, final, graphics, device, 0);
+            DrawFittedReplacement(ctx, base, anim, original, image, final, graphics, device);
             return true;
         };
-        if (firing) return place(PromptAction::A, 155, 0.64f);
-        if (device == PromptDevice::Keyboard && ResolveBoundVk(PromptAction::LStickL, 0)
-            && ResolveBoundVk(PromptAction::LStickR, 0))
+
+        auto place = [&](PromptAction action, float centerFrac, float scale, bool single)
         {
-            bool left = place(PromptAction::LStickL, 92, 0.54f);
-            return place(PromptAction::LStickR, 218, 0.54f) || left;
-        }
-        const bool mouse = GetSettings().mouseAim && (GetSettings().p1Inputs & kInputMouse);
-        auto image = device == PromptDevice::Keyboard
-            ? GetOrCreateKeyPrompt(ctx, base, 0, false, mouse ? "MOUSE" : "AIM", ArrowDir::None)
-            : PadImage(ctx, base, device, 16, false);
-        if (!image) return false;
-        float local[9] = {0.58f, 0, 65.1f, 0, 0.58f, 45.57f, 0, 0, 1}, final[9];
-        MulMat3(parent, local, final);
-        DrawFittedReplacement(ctx, base, anim, original, image, final, graphics, device, 0);
+            return placeImage(lessonImage(action), centerFrac, scale, single);
+        };
+        auto placePair = [&](PromptAction a, PromptAction b)
+        {
+            uint32_t left = lessonImage(a), right = lessonImage(b);
+            if (!left || !right) return false;
+            placeImage(left, 0.297f, 0.54f, false);
+            return placeImage(right, 0.703f, 0.54f, false);
+        };
+        auto placeFallbackLabel = [&](const char* text)
+        {
+            uint32_t image = GetOrCreateKeyPrompt(ctx, base, 0, false, text, ArrowDir::None, true);
+            if (!image) return false;
+            int imgW = int(int32_t(Load32(image + 64)));
+            int imgH = int(int32_t(Load32(image + 68)));
+            float s = (imgW > imgH * 1.25f) ? 0.58f * 0.78f : 0.58f;
+            float local[9] = { s, 0, halfW * (1.0f - s), 0, s, halfH * (1.0f - s), 0, 0, 1 };
+            float final[9];
+            MulMat3(parent, local, final);
+            DrawFittedReplacement(ctx, base, anim, original, image, final, graphics, device);
+            return true;
+        };
+
+        auto drawBase = [&]() -> bool
+        {
+            switch (kind)
+            {
+            case TutorialKind::Fire:
+                return place(PromptAction::A, 0.5f, 0.58f, true);
+
+            case TutorialKind::Nudge:
+            {
+                PromptAction leftAct = PromptAction::LB, rightAct = PromptAction::RB;
+                bool hasPair = resolveNudgePair(leftAct, rightAct);
+                if (usingMouse || (mouse && !hasPair))
+                    return placeFallbackLabel("MWHEEL");
+                if (hasPair)
+                {
+                    return placePair(leftAct, rightAct);
+                }
+                return placeFallbackLabel("AIM");
+            }
+
+            case TutorialKind::SlowAim:
+            {
+                if (device != PromptDevice::Keyboard)
+                {
+                    return placePair(PromptAction::LT, PromptAction::RT);
+                }
+                PromptAction slowAct = PromptAction::LT;
+                if (!ResolveBoundVk(PromptAction::LT, 0))
+                {
+                    if (ResolveBoundVk(PromptAction::RT, 0)) slowAct = PromptAction::RT;
+                    else return placeFallbackLabel(mouse ? "MWHEEL" : "-");
+                }
+                return place(slowAct, 0.5f, 0.58f, true);
+            }
+
+            case TutorialKind::Pause:
+                return place(PromptAction::Start, 0.5f, 0.58f, true);
+
+            case TutorialKind::SpeedUp:
+                return place(PromptAction::X, 0.5f, 0.58f, true);
+
+            case TutorialKind::Aim:
+            default:
+                if (device == PromptDevice::Keyboard && ResolveBoundVk(PromptAction::LStickL, 0)
+                    && ResolveBoundVk(PromptAction::LStickR, 0))
+                {
+                    return placePair(PromptAction::LStickL, PromptAction::LStickR);
+                }
+                if (device == PromptDevice::Keyboard)
+                    return placeFallbackLabel(mouse ? "MOUSE" : "AIM");
+                if (uint32_t stick = PadImage(ctx, base, device, 16, false))
+                {
+                    float local[9] = { 0.58f, 0, halfW * 0.42f, 0, 0.58f, halfH * 0.42f, 0, 0, 1 }, final[9];
+                    MulMat3(parent, local, final);
+                    DrawFittedReplacement(ctx, base, anim, original, stick, final, graphics, device);
+                    return true;
+                }
+                return false;
+            }
+        };
+        if (!drawBase()) return false;
+        replacedAnim = anim;
+        replacedDevice = device;
+        replacedKind = kind;
         return true;
     }
 }
@@ -1375,35 +1903,72 @@ void PromptNotifyKeyboardInput(int vk)
 {
     if (vk <= 0 || vk >= 256 || IsShortcutKey(vk)) return;
     int player = KeyPlayerForVk(vk);
+    if (player < 0) return;
+    if (player == MouseInputPlayer()) MouseAimPadUsed();
     g_lastDevice[player].store(int(PromptDevice::Keyboard), std::memory_order_relaxed);
+}
+
+void PromptNotifyNavigationKey()
+{
+    MouseAimPadUsed();
+    g_lastDevice[0].store(int(PromptDevice::Keyboard), std::memory_order_relaxed);
 }
 
 void PromptNotifyMouseInput()
 {
-    g_lastDevice[0].store(int(PromptDevice::Keyboard), std::memory_order_relaxed);
+    int player = MouseInputPlayer();
+    const auto& settings = GetInputSettings();
+    if (MouseMultiplayerLobbyOpen() && (settings.p2Inputs & kInputMouse))
+    {
+        bool joined = false;
+        player = (settings.p1Inputs & kInputMouse) ? MouseLobbySelection(joined) : 1;
+    }
+    if (settings.mouseAim && ((player ? settings.p2Inputs : settings.p1Inputs) & kInputMouse))
+        g_lastDevice[player].store(kMouseActivity, std::memory_order_relaxed);
 }
 
-void PromptNotifyControllerInput(int player)
+void PromptNotifyControllerInput(int player, int host)
 {
-    if (player < 0 || player > 1) player = 0;
-    g_lastDevice[player].store(int(PromptDevice::Xbox), std::memory_order_relaxed);
+    g_lastDevice[player].store(kHostActivity + host, std::memory_order_relaxed);
+}
+
+void PromptControllerChanged(int host)
+{
+    for (auto& last : g_lastDevice)
+    {
+        int old = kHostActivity + host;
+        last.compare_exchange_strong(old, -1);
+    }
 }
 
 PromptDevice PromptActiveDevice(int player)
 {
     if (player < 0 || player > 1) player = 0;
-    const std::string& mode = GetSettings().buttonPrompts;
+    const std::string& mode = GetInputSettings().buttonPrompts;
     if (mode == "playstation") return PromptDevice::PlayStation;
     if (mode == "switch") return PromptDevice::Switch;
     if (mode == "xbox")     return PromptDevice::Xbox;
     if (mode == "keyboard") return PromptDevice::Keyboard;
 
     int last = g_lastDevice[player].load(std::memory_order_relaxed);
-    if (last == int(PromptDevice::Xbox))     return PromptDevice::Xbox;
-    if (last == int(PromptDevice::Keyboard)) return PromptDevice::Keyboard;
+    const auto& cfg = GetInputSettings();
+    const uint32_t mask = player ? cfg.p2Inputs : cfg.p1Inputs;
+    if (last >= kHostActivity && last < kHostActivity + 2)
+    {
+        int host = last - kHostActivity;
+        if (mask & (kInputController1 << host))
+        {
+            int dev = HostControllerPromptDevice(host);
+            if (dev >= 0) return PromptDevice(dev);
+        }
+    }
+    if (last == kMouseActivity && cfg.mouseAim && (mask & kInputMouse)) return PromptDevice::Keyboard;
+    if (last == int(PromptDevice::Keyboard) && (mask & (kInputKeyboard1 | kInputKeyboard2)))
+        return PromptDevice::Keyboard;
 
-    // Auto default before any input: Xbox if this player has a connected controller, else Keyboard.
-    return PlayerHasConnectedController(player) ? PromptDevice::Xbox : PromptDevice::Keyboard;
+    // Auto default before any input: connected controller's device type, else Keyboard.
+    int connected = PlayerConnectedControllerDevice(player);
+    return connected >= 0 ? PromptDevice(connected) : PromptDevice::Keyboard;
 }
 
 std::string PromptKeyCapLabel(int vk)
@@ -1484,7 +2049,25 @@ PPC_FUNC(sub_8218EF20)
         return;
 
     SpriteInfo info = ClassifyGuestImage(origImg, spriteInst, objInst);
-    if (info.lesson != Lesson::None && DrawLesson(ctx, base, info, gameAnim, origImg, matPtr, graphics))
+    // speechbubble.pam draws speechbubble/bubble first and then dialog_abutton_204x198
+    // inside the same GameAnim. Track that active GameAnim directly so speech bubbles
+    // always get the click icon immediately from frame 1 (even mid-level when gameplay
+    // pauses), while clickable menu/Victory buttons never do.
+    static thread_local uint32_t t_speechBubbleAnim = 0;
+    if (info.speechBubbleBg)
+    {
+        t_speechBubbleAnim = gameAnim;
+        ctx.r3.s64 = 1;
+        return;
+    }
+    if (gameAnim != t_speechBubbleAnim)
+        t_speechBubbleAnim = 0;
+    else if (info.action == PromptAction::A)
+        info.dialogue = true;
+
+    if (info.lesson == Lesson::None && info.action == PromptAction::None) return;
+    NativePromptRefs refs(ctx, base);
+    if (info.lesson != Lesson::None && DrawLesson(ctx, base, info, gameAnim, origImg, matPtr, graphics, refs))
     {
         ctx.r3.s64 = 2;
         return;
@@ -1496,7 +2079,7 @@ PPC_FUNC(sub_8218EF20)
     }
 
     const PromptDevice device = PromptActiveDevice(info.player);
-    uint32_t repImg = ResolveReplacementImage(ctx, base, info, device);
+    uint32_t repImg = ResolveReplacementImage(ctx, base, info, device, refs);
     if (!repImg)
     {
         ctx.r3.s64 = 1;
@@ -1507,7 +2090,7 @@ PPC_FUNC(sub_8218EF20)
     for (int i = 0; i < 9; ++i)
         baseMat[i] = LoadFloat(matPtr + uint32_t(i * 4));
 
-    DrawFittedReplacement(ctx, base, gameAnim, origImg, repImg, baseMat, graphics, device, info.insetDirection);
+    DrawFittedReplacement(ctx, base, gameAnim, origImg, repImg, baseMat, graphics, device, info);
     ctx.r3.s64 = 2; // Tell PopAnim::DrawSprite we already drew the replacement.
 }
 
@@ -1534,7 +2117,8 @@ PPC_FUNC(sub_8218E910)
             if (info.action != PromptAction::None)
             {
                 const PromptDevice device = PromptActiveDevice(info.player);
-                if (uint32_t repImg = ResolveReplacementImage(ctx, base, info, device))
+                NativePromptRefs refs(ctx, base);
+                if (uint32_t repImg = ResolveReplacementImage(ctx, base, info, device, refs))
                 {
                     float baseMat[9] = { 1, 0, 0,  0, 1, 0,  0, 0, 1 };
                     if (PlausibleGuest(matPtr))
@@ -1542,7 +2126,7 @@ PPC_FUNC(sub_8218E910)
                         for (int i = 0; i < 9; ++i)
                             baseMat[i] = LoadFloat(matPtr + uint32_t(i * 4));
                     }
-                    DrawFittedReplacement(ctx, base, gameAnim, origImg, repImg, baseMat, graphics, device, info.insetDirection);
+                    DrawFittedReplacement(ctx, base, gameAnim, origImg, repImg, baseMat, graphics, device, info);
                     return;
                 }
             }
@@ -1578,7 +2162,8 @@ PPC_FUNC(sub_823C1568)
         if (info.action != PromptAction::None)
         {
             const PromptDevice device = PromptActiveDevice(info.player);
-            if (uint32_t repImg = ResolveReplacementImage(ctx, base, info, device))
+            NativePromptRefs refs(ctx, base);
+            if (uint32_t repImg = ResolveReplacementImage(ctx, base, info, device, refs))
             {
                 float sx = LoadFloat(graphics + 16);
                 float sy = LoadFloat(graphics + 20);
@@ -1589,7 +2174,7 @@ PPC_FUNC(sub_823C1568)
                     0.0f, sy,   float(drawY),
                     0.0f, 0.0f, 1.0f
                 };
-                DrawFittedReplacement(ctx, base, 0, origImg, repImg, baseMat, graphics, device, info.insetDirection);
+                DrawFittedReplacement(ctx, base, 0, origImg, repImg, baseMat, graphics, device, info);
                 return;
             }
         }
@@ -1619,7 +2204,8 @@ std::string PromptWorldLabel(bool next)
 {
     auto action = next ? PromptAction::RB : PromptAction::LB;
     if (PromptActiveDevice() == PromptDevice::Keyboard) return ActiveKey(action);
-    return PadName(PromptActiveDevice(), MappedBit(action));
+    int bit = MappedBit(action);
+    return bit < 0 ? "" : PadName(PromptActiveDevice(), bit);
 }
 
 PPC_FUNC_IMPL(__imp__sub_821E7B30); // HowToPlayWidget::Draw
@@ -1645,13 +2231,14 @@ namespace
     std::string ControlName(PromptDevice dev, PromptAction action)
     {
         if (dev == PromptDevice::Keyboard) return ActiveKey(action);
-        return PadName(dev, MappedBit(action));
+        int bit = MappedBit(action);
+        return bit < 0 ? "" : PadName(dev, bit);
     }
 
     bool NeedsDeviceText(PromptDevice dev)
     {
         if (dev != PromptDevice::Xbox) return true;
-        const auto& map = GetSettings().buttonMap;
+        const auto& map = GetInputSettings().buttonMap;
         for (int bit : {4, 8, 9, 12, 13, 14, 15})
             if (map[bit] != (1u << bit)) return true;
         return false;
@@ -1662,16 +2249,31 @@ namespace
         using A = PromptAction;
         auto name = [&](A action) { return ControlName(dev, action); };
         std::string triggers = std::string(PadName(dev, 10)) + " or " + PadName(dev, 11);
-        return "Aim with the left stick.\n\nPress " + name(A::A) + " to fire.\n\nHold " + triggers +
-            " to aim slowly.\n\nTap " + name(A::LB) + " or " + name(A::RB) +
-            " to aim in small steps.\n\nHold " + name(A::X) +
-            " to speed up the bucket and moving pegs.\n\nPress " + name(A::Start) + " to pause.";
+        std::string text = "Aim with the left stick.";
+        auto add = [&](A action, const char* verb, const char* description) {
+            auto binding = name(action);
+            if (!binding.empty()) text += std::string("\n\n") + verb + binding + description;
+        };
+        add(A::A, "Press ", " to fire.");
+        text += "\n\nHold " + triggers + " to aim slowly.";
+        auto left = name(A::LB), right = name(A::RB);
+        if (!left.empty() && !right.empty())
+            text += "\n\nTap " + left + " or " + right + " to aim in small steps.";
+        add(A::X, "Hold ", " to speed up the bucket and moving pegs.");
+        add(A::Start, "Press ", " to pause.");
+        return text;
+    }
+
+    std::string SpeedInstruction(const std::string& key, bool mouse)
+    {
+        if (key.empty()) return mouse ? "Hold right-click" : "";
+        return "Hold " + key + (mouse ? " or right-click" : "");
     }
 
     std::string KeyboardControls()
     {
         using A = PromptAction;
-        const auto& settings = GetSettings();
+        const auto& settings = GetInputSettings();
         bool mouse = settings.mouseAim && (settings.p1Inputs & kInputMouse);
         std::string text;
         auto line = [&](const std::string& value) {
@@ -1695,10 +2297,8 @@ namespace
         if (fine.empty()) fine = pair(A::DPadL, A::DPadR);
         if (!fine.empty()) line("Tap " + fine + " to aim in small steps.");
         if (mouse) line("Use the mouse wheel to fine-tune your aim.");
-        auto speed = ActiveKey(A::X);
-        if (!speed.empty() || mouse)
-            line("Hold " + (speed.empty() ? std::string("the right mouse button") : speed) +
-                 " to speed up the bucket and moving pegs.");
+        auto speed = SpeedInstruction(ActiveKey(A::X), mouse);
+        if (!speed.empty()) line(speed + " to speed up the bucket and moving pegs.");
         auto pause = ActiveKey(A::Start);
         if (!pause.empty()) line("Press " + pause + " to pause.");
         if ((aim.empty() || fire.empty()) && !mouse)
@@ -1758,7 +2358,7 @@ namespace
         };
         static thread_local Copy saved[2];
         auto& copy = saved[topic == 11];
-        const auto& settings = GetSettings();
+        const auto& settings = GetInputSettings();
         auto device = PromptActiveDevice();
         bool replace = NeedsDeviceText(device);
         const auto& last = replace ? copy.replacement : copy.original;
@@ -1814,18 +2414,23 @@ namespace
         using A = PromptAction;
         auto key = [&](A action) { return ControlName(dev, action); };
         const bool kb = dev == PromptDevice::Keyboard;
-        const auto& settings = GetSettings();
+        const auto& settings = GetInputSettings();
         const bool mouse = kb && settings.mouseAim && (settings.p1Inputs & kInputMouse);
         if (id == "MPLobby_InviteB")
         {
-            if (kb)
+            if (settings.mouseAim && (settings.p2Inputs & kInputMouse)) return "Click here to join";
+            if (int vk = ResolveBoundVk(A::A, 1)) return "Press " + PromptKeyCapLabel(vk) + " to join";
+            if (settings.p2Inputs & (kInputController1 | kInputController2))
             {
-                int vk = ResolveBoundVk(A::A, 1);
-                if (vk) return "Press " + PromptKeyCapLabel(vk) + " to join";
-                if (settings.mouseAim && (settings.p2Inputs & kInputMouse)) return "Click here to join";
-                return "Assign Player 2 in Controls";
+                int family = PlayerConnectedControllerDevice(1);
+                if (!settings.buttonMap[12]) return "Bind Player 2's confirm button in Controls";
+                if (family < 0) return "Join with Player 2's controller";
+                auto p2 = PromptActiveDevice(1);
+                if (p2 == PromptDevice::Keyboard) p2 = PromptDevice(family);
+                auto confirm = ControlName(p2, A::A);
+                if (!confirm.empty()) return "Press " + confirm + " on Player 2's controller";
             }
-            return "Press " + key(A::A) + " on another controller";
+            return "Assign Player 2 in Controls";
         }
         if (id == "MPLobby_InviteA") return key(A::X).empty() ? "Invite" : "Press " + key(A::X) + " to invite";
         if (id == "MPInGame_PressToView") return key(A::Y).empty() ? "View other boards" : "Hold " + key(A::Y) + " to view other boards";
@@ -1836,25 +2441,30 @@ namespace
             if (!key(A::Y).empty()) result += "\nPress " + key(A::Y) + " to watch again.";
             return result;
         }
-        if (id == "TutorialAimingText" && kb)
+        if (id == "TutorialAimingText")
         {
+            if (!kb) return "Aim with the left stick.";
             auto left = key(A::LStickL), right = key(A::LStickR);
             if (!left.empty() && !right.empty()) return "Aim with " + left + " and " + right + (mouse ? " or move the mouse." : ".");
             return mouse ? "Move the mouse to aim." : "Bind AimLeft and AimRight in Controls.";
         }
+        if (id == "TutorialFiringText" && !kb && key(A::A).empty()) return "Assign Fire in Controls.";
         if (id == "TutorialFiringText")
             return key(A::A).empty() ? (mouse ? "Left-click to fire." : "Bind A in Controls to fire.") :
                 "Press " + key(A::A) + (mouse ? " or left-click to fire." : " to fire.");
         if (id == "TutorialAimingStepText")
         {
             auto left = key(A::LB), right = key(A::RB);
+            if (!kb && (left.empty() || right.empty())) return "Tap the D-pad to aim in small steps.";
+            if (!kb) return "Tap D-pad, " + left + ", or " + right + " to aim in small steps.";
             if (left.empty() || right.empty()) { left = key(A::DPadL); right = key(A::DPadR); }
-            if (left.empty() || right.empty()) return mouse ? "Scroll to fine-tune your aim." : "Bind fine aim keys in Controls.";
-            return "Tap " + left + " or " + right + " to aim in small steps.";
+            if (left.empty() || right.empty()) return mouse ? "Use the mouse wheel to aim in small steps." : "Bind fine aim keys in Controls.";
+            return "Tap " + left + " or " + right + (mouse ? ", or use the mouse wheel, to aim in small steps." : " to aim in small steps.");
         }
         if (id == "TutorialAimingSlowText")
         {
-            auto slow = kb ? ActiveKey(A::LT) : std::string(PadName(dev, 10));
+            if (!kb) return "Hold " + std::string(PadName(dev, 10)) + " or " + PadName(dev, 11) + " while aiming for better precision.";
+            auto slow = ActiveKey(A::LT);
             if (slow.empty()) slow = ActiveKey(A::RT);
             if (slow.empty()) return mouse ? "Use the mouse wheel for precision." : "Bind a trigger key in Controls.";
             return "Hold " + slow + " while aiming for better precision.";
@@ -1863,12 +2473,61 @@ namespace
             return key(A::Start).empty() ? "Pause to see your objectives." : "Press " + key(A::Start) + " to see your objectives.";
         if (id == "TutorialSpeedUp")
         {
-            auto speed = key(A::X);
-            if (speed.empty() && mouse) speed = "the right mouse button";
-            return speed.empty() ? "Bind X in Controls to speed up moving pegs." : "Hold " + speed + " to speed up moving pegs.";
+            auto speed = SpeedInstruction(key(A::X), mouse);
+            return speed.empty() ? "Bind X in Controls to speed up moving pegs." : speed + " to speed up moving pegs.";
         }
         return {};
     }
+}
+
+// Keep active tutorial instruction labels synced when the player switches between
+// controller and keyboard/mouse (or changes bindings / prompt style) mid-tutorial.
+PPC_FUNC(sub_8218DF10)
+{
+    uint32_t gameAnim  = ctx.r3.u32;
+    uint32_t textEntry = ctx.r4.u32;
+    if (XboxLanguageId() == 1 && PlausibleGuest(gameAnim) && PlausibleGuest(textEntry))
+    {
+        uint32_t nameBegin = Load32(gameAnim + 116);
+        uint32_t nameEnd   = Load32(gameAnim + 120);
+        if (PlausibleGuest(nameEnd) && nameEnd > nameBegin)
+        {
+            uint32_t namePtr = Load32(nameEnd - 4);
+            if (PlausibleGuest(namePtr))
+            {
+                std::string label = LoadCString(namePtr, 48);
+                const char* id = nullptr;
+                if      (label == "aim_label")      id = "TutorialAimingText";
+                else if (label == "firing_label")   id = "TutorialFiringText";
+                else if (label == "nudge_label")    id = "TutorialAimingStepText";
+                else if (label == "slow_aim_label") id = "TutorialAimingSlowText";
+                else if (label == "pause_label")    id = "TutorialObjective";
+                else if (label == "speed_up_label") id = "TutorialSpeedUp";
+                if (id)
+                {
+                    std::string desired = Instruction(id, PromptActiveDevice());
+                    if (!desired.empty())
+                    {
+                        uint32_t wstrAddr = textEntry + 4;
+                        uint32_t curSize  = Load32(wstrAddr + 16);
+                        uint32_t curCap   = Load32(wstrAddr + 20);
+                        uint32_t curData  = curCap >= 8 ? Load32(wstrAddr) : wstrAddr;
+                        bool same = (curSize == desired.size() && PlausibleGuest(curData));
+                        for (uint32_t i = 0; same && i < curSize; ++i)
+                            if (Load16(curData + 2 * i) != uint16_t(uint8_t(desired[i]))) same = false;
+                        if (!same)
+                        {
+                            PPCContext call = ctx;
+                            AssignText(call, base, wstrAddr, std::u16string(desired.begin(), desired.end()));
+                            if (int32_t(Load32(textEntry + 56)) > 0)
+                                CallGuestFn(call, base, __imp__sub_8218DA98, { textEntry });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    __imp__sub_8218DF10(ctx, base);
 }
 
 PPC_FUNC(sub_8229ED20)
@@ -1885,7 +2544,7 @@ PPC_FUNC(sub_8229ED20)
     if (key.rfind("Tutorial", 0) != 0 && key.rfind("MPLobby_", 0) != 0 &&
         key != "Hud_ReplayEnd" && key != "MPInGame_PressToView") return;
     auto dev = PromptActiveDevice();
-    if (!NeedsDeviceText(dev) || XboxLanguageId() != 1) return;
+    if ((key != "MPLobby_InviteB" && !NeedsDeviceText(dev)) || XboxLanguageId() != 1) return;
     auto replacement = Instruction(key, dev);
     if (!replacement.empty())
         AssignText(ctx, base, output, std::u16string(replacement.begin(), replacement.end()));

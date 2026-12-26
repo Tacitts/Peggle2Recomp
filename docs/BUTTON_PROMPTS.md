@@ -4,13 +4,15 @@ Open **F1 > Controls** to change the prompt style. Choosing a style changes the 
 
 | Style | What appears |
 | --- | --- |
-| Auto | Keyboard after mouse or key input, Xbox after controller input |
+| Auto | Mouse icons for supported actions after mouse input, keycaps after keyboard input, and Xbox/PlayStation/Switch glyphs matching the active controller |
 | Keyboard keys | Dark keycaps for the assigned keys |
 | Xbox controller | Native button images, including remapped buttons |
 | PlayStation | Cross at the bottom, Circle at the right, Square at the left and Triangle at the top |
 | Nintendo Switch | B at the bottom, A at the right, Y at the left and X at the top |
 
 PlayStation and Switch use the physical positions reported by the controller driver. Choose either style explicitly when a driver presents the controller as an Xbox device. The style selector does not install drivers or change which button confirms a selection.
+
+In Auto, left-click to advance dialogue or fire, scroll the mouse wheel to aim in small steps, and hold right-click during play to speed up the bucket and moving pegs. The highlighted part of the mouse icon shows which input to use.
 
 ## If menu keys work but aiming does not
 
@@ -28,7 +30,7 @@ Under **Controls > Players**, enable **Keyboard (Key 1)** for Player 1. The defa
 | Change costume | V |
 | Change worlds | Q and E, or Page Up and Page Down when available |
 
-The English controls page updates with the active bindings. Some lobby and tutorial instructions are created when the screen opens. Reopen the screen after changing modes if its wording has not refreshed. Other languages retain the game's translated instructions.
+The English controls page and tutorial banners update live with the active device and bindings. Some lobby instructions are created when the screen opens; reopen the screen after changing modes if its wording has not refreshed. Other languages retain the game's translated instructions.
 
 ## Replace individual icons
 
@@ -36,7 +38,7 @@ Create a `prompts` folder next to `peggle2_settings.ini`. Place a transparent PN
 
 | Subfolder | Example filenames |
 | --- | --- |
-| `keyboard` | `SPACE.png`, `ESC.png`, `ENTER.png`, `SHIFT.png`, `Z.png`, `LT.png` (left arrow), `RT.png` (right arrow) |
+| `keyboard` | `SPACE.png`, `ESC.png`, `ENTER.png`, `SHIFT.png`, `Z.png`, `LMB.png`, `RMB.png`, `MWHEEL.png`, `LT.png` (left arrow), `RT.png` (right arrow) |
 | `xbox` | `A.png`, `B.png`, `X.png`, `Y.png`, `LB.png`, `RB.png`, `START.png`, `BACK.png` |
 | `playstation` | `CROSS.png`, `CIRCLE.png`, `SQUARE.png`, `TRIANGLE.png`, `L1.png`, `R1.png`, `OPTIONS.png`, `SHARE.png` |
 | `switch` | `B.png`, `A.png`, `Y.png`, `X.png`, `L.png`, `R.png`, `PLUS.png`, `MINUS.png` |

@@ -694,7 +694,7 @@ namespace
         return c.found ? c.found : c.primary;
     }
 
-    void UpdateMousePointer(HWND hwnd, LPARAM lp)
+    void UpdateMousePointer(HWND hwnd, LPARAM lp, bool motion = true)
     {
         // Pointer in the game's 1280x720 frame: the same letterbox as PresentFrame (the
         // swap chain is the client area, so this holds for any window size, fullscreen
@@ -712,7 +712,7 @@ namespace
                 ax = (w - kWidth * sx) * 0.5f;
                 ay = (h - kHeight * sy) * 0.5f;
             }
-            MouseAimPointer((float(GET_X_LPARAM(lp)) - ax) / sx, (float(GET_Y_LPARAM(lp)) - ay) / sy);
+            MouseAimPointer((float(GET_X_LPARAM(lp)) - ax) / sx, (float(GET_Y_LPARAM(lp)) - ay) / sy, motion);
         }
     }
 
@@ -722,11 +722,29 @@ namespace
         if (intptr_t r; OverlayWndProc(hwnd, msg, uintptr_t(wp), intptr_t(lp), &r)) return LRESULT(r);
         switch (msg)
         {
+        case WM_SETFOCUS:
+            HostControllerFocus(true);
+            break;
         case WM_MOUSEMOVE:
+        {
+            // Ignore synthetic WM_MOUSEMOVE emitted on fullscreen/window resize when the
+            // physical cursor did not move on screen, so controller prompts don't flip back to mouse.
+            static POINT s_lastScreenCursor{ LONG_MIN, LONG_MIN };
+            POINT pt{};
+            if (GetCursorPos(&pt))
+            {
+                if (pt.x == s_lastScreenCursor.x && pt.y == s_lastScreenCursor.y)
+                {
+                    UpdateMousePointer(hwnd, lp, false);
+                    break;
+                }
+                s_lastScreenCursor = pt;
+            }
             g_lastMouseMove = GetTickCount64();
             if (g_pointerHidden && !MouseCursorHiddenForGameplay()) { g_pointerHidden = false; SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
             UpdateMousePointer(hwnd, lp);
             break;
+        }
         case WM_MOUSEACTIVATE:
             // The click that brings the window to the front doesn't fire.
             if (GetSettings().mouseAim && LOWORD(lp) == HTCLIENT && GetForegroundWindow() != hwnd) return MA_ACTIVATEANDEAT;
@@ -821,9 +839,9 @@ namespace
             g_displayChanged.store(true, std::memory_order_release);
             break;
         case WM_KILLFOCUS:
+            HostControllerFocus(false);
             ClearHostKeys();
-            MouseAimButton(0, false);
-            MouseAimButton(1, false);
+            MouseCancelInput();
             break;
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
@@ -861,6 +879,7 @@ namespace
         g_hwnd = CreateWindowW(wc.lpszClassName, L"Peggle 2", WS_OVERLAPPEDWINDOW,
                                x, y, ww, wh, nullptr, nullptr, wc.hInstance, nullptr);
         if (!g_hwnd) { Log("[render] CreateWindow failed (%lu)", GetLastError()); return false; }
+        if (!g_hiddenTest) InitWinControllers();
         {
             // Black title bar with white text, like the launcher (Windows 11; dark mode elsewhere).
             BOOL dark = TRUE;
@@ -1379,6 +1398,7 @@ namespace
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            if (!g_hiddenTest) UpdateHostSdlController();
             uint64_t frame;
             GuestTextureInfo preview{};
             bool hasPreview;

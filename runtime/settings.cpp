@@ -5,6 +5,8 @@
 #include "platform.h"
 
 #include <algorithm>
+#include <mutex>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -38,7 +40,7 @@ const ShortcutDef kShortcuts[kShortcutCount] = {
 };
 static_assert(sizeof(Settings::shortcuts) / sizeof(Settings::shortcuts[0]) == kShortcutCount, "Settings::shortcuts size mismatch");
 
-Settings::Settings()
+InputSettings::InputSettings()
 {
     for (int i = 0; i < 16; i++) buttonMap[i] = uint16_t(1u << i);
     static const int def[24][2] = {
@@ -55,6 +57,31 @@ Settings::Settings()
 }
 
 static Settings g_settings;
+static std::mutex g_controlsMutex;
+static InputSettings g_controls;
+static std::atomic<uint64_t> g_controlsVersion{1};
+
+void PublishInputSettings()
+{
+    std::lock_guard lock(g_controlsMutex);
+    if (g_controls == g_settings) return;
+    g_controls = g_settings;
+    g_controlsVersion.fetch_add(1, std::memory_order_release);
+}
+
+const InputSettings& GetInputSettings()
+{
+    thread_local InputSettings snapshot;
+    thread_local uint64_t version = 0;
+    if (version != g_controlsVersion.load(std::memory_order_acquire))
+    {
+        std::lock_guard lock(g_controlsMutex);
+        snapshot = g_controls;
+        version = g_controlsVersion.load(std::memory_order_relaxed);
+    }
+    return snapshot;
+}
+
 Settings& GetSettings() { return g_settings; }
 
 std::filesystem::path PortDir()
@@ -90,7 +117,7 @@ void LoadPortSettings()
 {
     g_settings = Settings();
     std::ifstream f(SettingsPath());
-    if (!f) { Log("[settings] %s not found: defaults", SettingsPath().string().c_str()); return; }
+    if (!f) { PublishInputSettings(); Log("[settings] %s not found: defaults", SettingsPath().string().c_str()); return; }
     std::map<std::string, std::string> kv;
     std::string line, section;
     while (std::getline(f, line))
@@ -164,6 +191,16 @@ void LoadPortSettings()
     int p1In = int(s.p1Inputs), p2In = int(s.p2Inputs);
     I("controls.p1_inputs", p1In, 0, 31);
     I("controls.p2_inputs", p2In, 0, 31);
+    // XInput bits 10/11 are reserved. Triggers are separate analog inputs.
+    for (int bit = 0; bit < 16; ++bit)
+    {
+        if (bit == 10 || bit == 11) continue;
+        if (s.buttonMap[bit] & 0x0C00)
+        {
+            s.buttonMap[bit] &= ~0x0C00;
+            if (!s.buttonMap[bit]) s.buttonMap[bit] = uint16_t(1u << bit);
+        }
+    }
     S("controls.button_prompts", s.buttonPrompts);
     if (s.buttonPrompts != "auto" && s.buttonPrompts != "xbox" && s.buttonPrompts != "keyboard" &&
         s.buttonPrompts != "playstation" && s.buttonPrompts != "switch")
@@ -198,6 +235,7 @@ void LoadPortSettings()
     S("extras.update_mode", s.updateMode);
     if (s.updateMode != "ask" && s.updateMode != "auto" && s.updateMode != "off") s.updateMode = "ask";
     S("extras.last_update_check", s.lastUpdateCheck);
+    PublishInputSettings();
     Log("[settings] loaded %s", SettingsPath().string().c_str());
 }
 
@@ -242,7 +280,7 @@ bool SavePortSettings()
     return false;
 }
 
-void ResetPortSettings() { g_settings = Settings(); }
+void ResetPortSettings() { g_settings = Settings(); PublishInputSettings(); }
 
 void ApplySettingsToEnvironment()
 {

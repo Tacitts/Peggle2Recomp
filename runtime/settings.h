@@ -6,7 +6,36 @@
 #include <filesystem>
 #include <string>
 
-struct Settings
+struct InputSettings
+{
+    // [controls]
+    // Controller remap: for each guest button (XINPUT bit order, see kButtonNames), the host
+    // button that drives it.
+    uint16_t buttonMap[16];
+    // Keyboard bindings: virtual-key codes per guest control (kKeyControls order), 2 per control.
+    int keys[24][2];
+    // Window/overlay shortcut keys: virtual-key codes per ShortcutAction (0 = disabled).
+    int shortcuts[5];
+    int deadzone = 0;                  // percent of full stick travel ignored around centre
+    bool invertLX = false, invertLY = false, invertRX = false, invertRY = false;
+    bool mouseAim = true;              // aim at the mouse pointer, left click fires (mouse_aim.cpp)
+    bool mouseAimTrajectory = true;    // true: the ball's path passes through the pointer; false: the barrel points at it
+    bool hideCursorInGameplay = false; // hide the mouse pointer while a level is being played (shown in menus)
+    bool confineCursor = false;        // keep the pointer inside the game window while it has focus
+    // Bitmask of PlayerInputBits assigned to Player 1 and Player 2 (see Controls -> Players).
+    uint32_t p1Inputs = 0x0Fu;         // Mouse | Key 1 | Key 2 | Controller 1
+    uint32_t p2Inputs = 0x00u;         // None by default (assign in Controls -> Players for Local Duel)
+    std::string buttonPrompts = "auto"; // auto, xbox, keyboard, playstation, switch
+
+    InputSettings();
+    bool operator==(const InputSettings&) const = default;
+};
+
+// The overlay owns the editable copy. Guest threads read published control bindings.
+const InputSettings& GetInputSettings();
+void PublishInputSettings();
+
+struct Settings : InputSettings
 {
     // [launcher]
     bool skipLauncher = false;         // start the game directly; the settings stay on F1 (settings_overlay.cpp)
@@ -35,25 +64,6 @@ struct Settings
     bool trial = false;                // run as the XBLA trial
     std::string language = "auto";    // auto, en, fr, de, es, it, ja, ...
 
-    // [controls]
-    // Controller remap: for each guest button (XINPUT bit order, see kButtonNames), the host
-    // button that drives it.
-    uint16_t buttonMap[16];
-    // Keyboard bindings: virtual-key codes per guest control (kKeyControls order), 2 per control.
-    int keys[24][2];
-    // Window/overlay shortcut keys: virtual-key codes per ShortcutAction (0 = disabled).
-    int shortcuts[5];
-    int deadzone = 0;                  // percent of full stick travel ignored around centre
-    bool invertLX = false, invertLY = false, invertRX = false, invertRY = false;
-    bool mouseAim = true;              // aim at the mouse pointer, left click fires (mouse_aim.cpp)
-    bool mouseAimTrajectory = true;    // true: the ball's path passes through the pointer; false: the barrel points at it
-    bool hideCursorInGameplay = false; // hide the mouse pointer while a level is being played (shown in menus)
-    bool confineCursor = false;        // keep the pointer inside the game window while it has focus
-    // Bitmask of PlayerInputBits assigned to Player 1 and Player 2 (see Controls -> Players).
-    uint32_t p1Inputs = 0x0Fu;         // Mouse | Key 1 | Key 2 | Controller 1
-    uint32_t p2Inputs = 0x00u;         // None by default (assign in Controls -> Players for Local Duel)
-    std::string buttonPrompts = "auto"; // auto, xbox, keyboard, playstation, switch
-
     // [extras]
     bool achievementPopups = true;
     bool popupIcon = true;             // the achievement's picture in the pop-up (left of the text)
@@ -62,7 +72,6 @@ struct Settings
     std::string updateMode = "ask";    // ask, auto, off
     std::string lastUpdateCheck;       // release tag seen last
 
-    Settings();
 };
 
 // Guest controls in kKeyControls order (keyboard bindings) and the 16 XINPUT button bits.

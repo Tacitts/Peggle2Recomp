@@ -15,13 +15,14 @@ bool IntroSkipPressingA();   // skip_intro.cpp
 #include <mutex>
 
 #ifdef _WIN32
-#include <mmsystem.h>
 #include <xinput.h>
-#else
+#define SDL_MAIN_HANDLED
+#endif
 #include <SDL.h>
 #include <fstream>
 #include <vector>
-#endif
+#include <array>
+#include <utility>
 
 namespace
 {
@@ -49,91 +50,7 @@ namespace
         y = int16_t(std::clamp(fy * k * 32767.0, -32768.0, 32767.0));
     }
 
-    // Host controllers in use for guest slots 0 (P1) and 1 (P2) (-1: none).
-    // Polling disconnected XInput slots is slow, so only re-scan every 2 s.
-    std::atomic<int> g_hostSlots[2]{ { -1 }, { -1 } };
-    std::mutex g_hostNameLock;
-    std::string g_hostNames[2];
-    std::atomic<bool> g_p2Notified{ false };
-
-#ifdef _WIN32
-    std::string FriendlyXboxName(uint32_t vid, uint32_t pid)
-    {
-        if (vid != 0x045E) return {};
-        switch (pid)
-        {
-        case 0x028E: case 0x028F: case 0x02A1: case 0x0719: return "Xbox 360 Controller";
-        case 0x02D1: case 0x02DD: case 0x02E0: case 0x02EA: case 0x02FD: case 0x02FF: return "Xbox One Controller";
-        case 0x02E3: case 0x0B00: case 0x0B05: case 0x0B22: return "Xbox Elite Controller";
-        case 0x0B12: case 0x0B13: return "Xbox Series X|S Controller";
-        case 0x0B20: case 0x0B21: return "Xbox Adaptive Controller";
-        default: return {};
-        }
-    }
-
-    std::string QueryRegistryOemName(uint16_t vid, uint16_t pid)
-    {
-        if (!vid && !pid) return {};
-        wchar_t subkey[160]{};
-        swprintf_s(subkey,
-                   L"SYSTEM\\CurrentControlSet\\Control\\MediaProperties\\PrivateProperties\\Joystick\\OEM\\VID_%04X&PID_%04X",
-                   unsigned(vid), unsigned(pid));
-        const HKEY roots[2] = { HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE };
-        for (HKEY root : roots)
-        {
-            HKEY hKey = nullptr;
-            if (RegOpenKeyExW(root, subkey, 0, KEY_READ, &hKey) != ERROR_SUCCESS) continue;
-            wchar_t wbuf[128]{};
-            DWORD type = 0, bytes = sizeof(wbuf) - sizeof(wchar_t);
-            LSTATUS rc = RegQueryValueExW(hKey, L"OEMName", nullptr, &type, reinterpret_cast<LPBYTE>(wbuf), &bytes);
-            RegCloseKey(hKey);
-            if (rc == ERROR_SUCCESS && type == REG_SZ && wbuf[0])
-            {
-                int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, nullptr, 0, nullptr, nullptr);
-                if (n > 1)
-                {
-                    std::string out(size_t(n - 1), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out.data(), n, nullptr, nullptr);
-                    return out;
-                }
-            }
-        }
-        return {};
-    }
-
-    // Query connected multimedia joystick devices via winmm (no Raw Input / hid.dll dynamic loading).
-    std::vector<std::string> QueryWindowsXInputNames()
-    {
-        std::vector<std::string> out;
-        UINT maxDevs = joyGetNumDevs();
-        if (maxDevs > 16) maxDevs = 16;
-        for (UINT id = 0; id < maxDevs; ++id)
-        {
-            JOYINFOEX ji{};
-            ji.dwSize = sizeof(ji);
-            ji.dwFlags = JOY_RETURNBUTTONS;
-            if (joyGetPosEx(id, &ji) != JOYERR_NOERROR) continue;
-
-            JOYCAPSW caps{};
-            if (joyGetDevCapsW(id, &caps, sizeof(caps)) != JOYERR_NOERROR) continue;
-
-            std::string name = FriendlyXboxName(caps.wMid, caps.wPid);
-            if (name.empty()) name = QueryRegistryOemName(caps.wMid, caps.wPid);
-            if (name.empty() && caps.szPname[0] && wcscmp(caps.szPname, L"Microsoft PC-joystick driver") != 0)
-            {
-                int n = WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, nullptr, 0, nullptr, nullptr);
-                if (n > 1)
-                {
-                    name.resize(size_t(n - 1));
-                    WideCharToMultiByte(CP_UTF8, 0, caps.szPname, -1, name.data(), n, nullptr, nullptr);
-                }
-            }
-            if (name.empty()) name = "Xbox Controller";
-            out.push_back(std::move(name));
-        }
-        return out;
-    }
-#endif
+    std::atomic<bool> g_p2Notified{false};
 
     void UpdateP2SigninNotification(bool p2Connected)
     {
@@ -146,14 +63,60 @@ namespace
         }
     }
 
-#ifndef _WIN32
-    std::mutex g_sdlPadLock;
-    SDL_GameController* g_sdlPads[2] = { nullptr, nullptr };
-    SDL_JoystickID g_sdlPadIds[2] = { -1, -1 };
-    XINPUT_GAMEPAD g_sdlCachedPads[2]{};
-    bool g_sdlPadConnected[2] = { false, false };
-    std::atomic<uint32_t> g_sdlRumblePacked[2]{ { 0 }, { 0 } };
-    std::atomic<bool> g_sdlRumbleDirty[2]{ { false }, { false } };
+    // SDL handles and event state belong to the window thread. Guest readers
+    // only see complete samples, including the instance, label and controller family.
+    struct HostPad
+    {
+        SDL_JoystickID id = -1;
+        PromptDevice family = PromptDevice::Xbox;
+        std::string name;
+        XINPUT_GAMEPAD state{};
+        uint16_t taps = 0;
+        int tapOwner = -1;
+        uint32_t rumble = 0;
+        bool rumbleDirty = false;
+    };
+    std::mutex g_padLock;
+    HostPad g_pads[2];
+    SDL_GameController* g_sdlPads[2]{};
+    SDL_JoystickID g_sdlPadIds[2]{-1, -1};
+    uint16_t g_frameTaps[2]{};
+    bool g_rescan = true, g_focused = true;
+    int g_overlayPad = -1;
+
+    constexpr uint16_t kButtons[] = {
+        XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
+        XINPUT_GAMEPAD_BACK, 0, XINPUT_GAMEPAD_START,
+        XINPUT_GAMEPAD_LEFT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB,
+        XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER,
+        XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_DOWN,
+        XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT
+    };
+    static_assert(SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1 == std::size(kButtons));
+
+    PromptDevice Family(SDL_GameController* controller)
+    {
+#if SDL_VERSION_ATLEAST(2, 0, 12)
+        switch (SDL_GameControllerGetType(controller))
+        {
+        case SDL_CONTROLLER_TYPE_PS3:
+        case SDL_CONTROLLER_TYPE_PS4:
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        case SDL_CONTROLLER_TYPE_PS5:
+#endif
+            return PromptDevice::PlayStation;
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO:
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+#endif
+            return PromptDevice::Switch;
+        default: break;
+        }
+#endif
+        return PromptDevice::Xbox;
+    }
 
     // Device indices change on hotplug. Keep the live instance ID and remember
     // the preferred slot across launches without writing raw serial numbers.
@@ -176,71 +139,12 @@ namespace
         return v == -32768 ? int16_t(32767) : int16_t(-v);
     }
 
-    bool PollSdlController(int hostIdx, XINPUT_GAMEPAD& pad)
-    {
-        if (hostIdx < 0 || hostIdx >= 2) return false;
-        std::lock_guard<std::mutex> lk(g_sdlPadLock);
-        if (!g_sdlPadConnected[hostIdx]) return false;
-        pad = g_sdlCachedPads[hostIdx];
-        return true;
-    }
-#endif
-
-#ifdef _WIN32
-    void ScanWindowsHostSlots()
-    {
-        static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
-        if (hiddenTest) return;
-        static std::mutex scanLock;
-        static uint64_t nextScan = 0;
-        std::lock_guard<std::mutex> lk(scanLock);
-        uint64_t now = peggle2::plat::TickMs();
-        if (now < nextScan) return;
-        nextScan = now + 2000;
-        int s0 = g_hostSlots[0].load(std::memory_order_relaxed);
-        int s1 = g_hostSlots[1].load(std::memory_order_relaxed);
-        int found[2] = { -1, -1 };
-        int n = 0;
-        XINPUT_STATE st{};
-        for (int i = 0; i < 4 && n < 2; i++)
-            if (XInputGetState(i, &st) == ERROR_SUCCESS) found[n++] = i;
-        if (found[0] != s0) Log("[input] host controller 1 %s", found[0] >= 0 ? "connected" : "not found");
-        if (found[1] != s1) Log("[input] host controller 2 %s", found[1] >= 0 ? "connected" : "not found");
-        g_hostSlots[0].store(found[0], std::memory_order_release);
-        g_hostSlots[1].store(found[1], std::memory_order_release);
-        if (found[0] != s0 || found[1] != s1 || (found[0] >= 0 && g_hostNames[0].empty()) || (found[1] >= 0 && g_hostNames[1].empty()))
-        {
-            auto names = (found[0] >= 0 || found[1] >= 0) ? QueryWindowsXInputNames() : std::vector<std::string>{};
-            std::lock_guard<std::mutex> nl(g_hostNameLock);
-            for (int k = 0; k < 2; ++k)
-            {
-                if (found[k] < 0) g_hostNames[k].clear();
-                else if (size_t(k) < names.size()) g_hostNames[k] = names[size_t(k)];
-                else g_hostNames[k] = "Xbox Controller";
-            }
-        }
-    }
-#endif
-
     void RefreshHostSlots()
     {
-        static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
-        if (hiddenTest) { UpdateP2SigninNotification(IsPlayer2Connected()); return; }
-#ifdef _WIN32
-        ScanWindowsHostSlots();
-#endif
         UpdateP2SigninNotification(IsPlayer2Connected());
     }
 
-    int HostControllerIndexForGuest(int guestUser)
-    {
-        uint32_t mask = guestUser == 0 ? GetSettings().p1Inputs : (guestUser == 1 ? GetSettings().p2Inputs : 0);
-        if (mask & kInputController1) return 0;
-        if (mask & kInputController2) return 1;
-        return -1;
-    }
-
-    void MergeKeyboardColumn(XINPUT_GAMEPAD& pad, const Settings& set, int col, const bool* tapped)
+    void MergeKeyboardColumn(XINPUT_GAMEPAD& pad, const InputSettings& set, int col, const bool* tapped)
     {
         int axis[7] = {};
         for (int i = 0; i < kKeyControlCount; i++)
@@ -260,36 +164,19 @@ namespace
         if (axis[6] > 0) pad.bRightTrigger = 255;
     }
 
-    bool ReadHostController(int hostIdx, XINPUT_GAMEPAD& pad);
+    void ApplyPadSettings(XINPUT_GAMEPAD& pad, const InputSettings& set);
 
-    void MergeHostPadForMask(XINPUT_GAMEPAD& pad, uint32_t mask, const Settings& set, int player)
+    void MergeHostPadForMask(XINPUT_GAMEPAD& pad, uint32_t mask, const InputSettings& set, int player)
     {
-        auto hasPadActivity = [](const XINPUT_GAMEPAD& c) {
-            return c.wButtons != 0 || c.bLeftTrigger > 64 || c.bRightTrigger > 64 ||
-                   std::abs(int(c.sThumbLX)) > 12000 || std::abs(int(c.sThumbLY)) > 12000 ||
-                   std::abs(int(c.sThumbRX)) > 12000 || std::abs(int(c.sThumbRY)) > 12000;
-        };
-        if (mask & kInputController1)
         {
-            XINPUT_GAMEPAD c{};
-            if (ReadHostController(0, c))
+            std::lock_guard lock(g_padLock);
+            for (int i = 0; i < 2; ++i)
             {
-                if (!OverlayOpen() && hasPadActivity(c)) PromptNotifyControllerInput(player);
-                pad.wButtons |= c.wButtons;
-                pad.sThumbLX = MergeAxis(pad.sThumbLX, c.sThumbLX);
-                pad.sThumbLY = MergeAxis(pad.sThumbLY, c.sThumbLY);
-                pad.sThumbRX = MergeAxis(pad.sThumbRX, c.sThumbRX);
-                pad.sThumbRY = MergeAxis(pad.sThumbRY, c.sThumbRY);
-                pad.bLeftTrigger = std::max(pad.bLeftTrigger, c.bLeftTrigger);
-                pad.bRightTrigger = std::max(pad.bRightTrigger, c.bRightTrigger);
-            }
-        }
-        if (mask & kInputController2)
-        {
-            XINPUT_GAMEPAD c{};
-            if (ReadHostController(1, c))
-            {
-                if (!OverlayOpen() && hasPadActivity(c)) PromptNotifyControllerInput(player);
+                auto& host = g_pads[i];
+                if (!(mask & (kInputController1 << i)) || host.id < 0) continue;
+                XINPUT_GAMEPAD c = host.state;
+                if (!OverlayOpen() && host.tapOwner == player) c.wButtons |= std::exchange(host.taps, uint16_t(0));
+                ApplyPadSettings(c, set);
                 pad.wButtons |= c.wButtons;
                 pad.sThumbLX = MergeAxis(pad.sThumbLX, c.sThumbLX);
                 pad.sThumbLY = MergeAxis(pad.sThumbLY, c.sThumbLY);
@@ -307,7 +194,7 @@ namespace
         if (mask & kInputKeyboard2) MergeKeyboardColumn(pad, set, 1, tapped);
     }
 
-    void ApplyPadSettings(XINPUT_GAMEPAD& pad, const Settings& set)
+    void ApplyPadSettings(XINPUT_GAMEPAD& pad, const InputSettings& set)
     {
         uint16_t host = pad.wButtons, mapped = 0;
         for (int i = 0; i < 16; i++) if (host & set.buttonMap[i]) mapped |= uint16_t(1u << i);
@@ -320,34 +207,11 @@ namespace
         if (set.invertRY) pad.sThumbRY = Invert(pad.sThumbRY);
     }
 
-    bool ReadHostController(int hostIdx, XINPUT_GAMEPAD& pad)
-    {
-        pad = {};
-        static const bool hiddenTest = getenv("PEGGLE2_TEST_HIDDEN") != nullptr;
-        if (hiddenTest || hostIdx < 0 || hostIdx >= 2) return false;
-#ifdef _WIN32
-        int slot = g_hostSlots[hostIdx].load(std::memory_order_acquire);
-        if (slot < 0) return false;
-        XINPUT_STATE st{};
-        if (XInputGetState(slot, &st) != ERROR_SUCCESS)
-        {
-            g_hostSlots[hostIdx].store(-1, std::memory_order_release);
-            UpdateP2SigninNotification(IsPlayer2Connected());
-            return false;
-        }
-        pad = st.Gamepad;
-#else
-        if (!PollSdlController(hostIdx, pad)) return false;
-#endif
-        ApplyPadSettings(pad, GetSettings());
-        return true;
-    }
-
     XINPUT_GAMEPAD ReadHostPadP1()
     {
         RefreshHostSlots();
         XINPUT_GAMEPAD pad{};
-        const Settings& set = GetSettings();
+        const InputSettings& set = GetInputSettings();
         MergeHostPadForMask(pad, set.p1Inputs, set, 0);
         return pad;
     }
@@ -409,22 +273,19 @@ namespace
         // Mouse: left click fires (A) while aiming (in menus it clicks, mouse_aim.cpp), right
         // click is B. Aiming with the stick, keys or D-pad hands the aim back
         // from the pointer (mouse_aim.cpp) until the mouse moves again.
-        if ((GetSettings().p1Inputs & kInputMouse) && MouseInputPlayer() == 0)
+        if ((GetInputSettings().p1Inputs & kInputMouse) && MouseInputPlayer() == 0)
         {
             if (MouseAimFireDown()) p.wButtons |= 0x1000;
             if (MouseAimSpeedUpDown()) p.wButtons |= 0x4000;
             if (MouseAimBackDown()) p.wButtons |= 0x2000;
         }
-        if ((GetSettings().p1Inputs | GetSettings().p2Inputs) & kInputMouse)
+        if ((GetInputSettings().p1Inputs | GetInputSettings().p2Inputs) & kInputMouse)
             p.wButtons |= MouseLobbyPulseButtons(0);
         OverlayFilterPad(p);   // the F1 overlay has the input (settings_overlay.cpp)
         if (!OverlayOpen() && AreaNavFeedPad(p.wButtons, p.sThumbLX, p.sThumbLY))
         {
             p.wButtons &= uint16_t(~(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER));
-            MouseAimPadUsed();
         }
-        if (MouseInputPlayer() == 0 && (std::abs(int(p.sThumbLX)) > 8000 || std::abs(int(p.sThumbLY)) > 8000 || (p.wButtons & 0x000F)))
-            MouseAimPadUsed();
         else if (int direction = MouseMenuDirection(); direction && !OverlayOpen())
             p.wButtons |= direction < 0 ? XINPUT_GAMEPAD_DPAD_LEFT : XINPUT_GAMEPAD_DPAD_RIGHT;
 
@@ -435,7 +296,7 @@ namespace
     {
         RefreshHostSlots();
         if (!IsPlayer2Connected()) return false;
-        const Settings& set = GetSettings();
+        const InputSettings& set = GetInputSettings();
         XINPUT_GAMEPAD p{};
         MergeHostPadForMask(p, set.p2Inputs, set, 1);
         if ((set.p2Inputs & kInputMouse) && MouseInputPlayer() == 1)
@@ -446,9 +307,6 @@ namespace
         }
         if (set.p2Inputs & kInputMouse) p.wButtons |= MouseLobbyPulseButtons(1);
         if (OverlayOpen()) p = {};   // keep P2 quiet while F1 settings overlay is open
-        else if (MouseInputPlayer() == 1 && (set.p2Inputs & kInputMouse) &&
-                 (std::abs(int(p.sThumbLX)) > 8000 || std::abs(int(p.sThumbLY)) > 8000 || (p.wButtons & 0x000F)))
-            MouseAimPadUsed();
         WritePad(1, pad, p);
         return true;
     }
@@ -456,25 +314,49 @@ namespace
 
 bool IsHostControllerConnected(int hostIdx)
 {
-#ifdef _WIN32
-    ScanWindowsHostSlots();
-#endif
-    return hostIdx >= 0 && hostIdx < 2 && g_hostSlots[hostIdx].load(std::memory_order_acquire) >= 0;
+    std::lock_guard lock(g_padLock);
+    return hostIdx >= 0 && hostIdx < 2 && g_pads[hostIdx].id >= 0;
 }
 
 std::string HostControllerName(int hostIdx)
 {
-    if (!IsHostControllerConnected(hostIdx)) return {};
-    std::lock_guard<std::mutex> lk(g_hostNameLock);
-    return g_hostNames[hostIdx].empty() ? std::string("Controller") : g_hostNames[hostIdx];
+    std::lock_guard lock(g_padLock);
+    return hostIdx >= 0 && hostIdx < 2 ? g_pads[hostIdx].name : std::string{};
+}
+
+int HostControllerPromptDevice(int hostIdx)
+{
+    std::lock_guard lock(g_padLock);
+    if (hostIdx < 0 || hostIdx > 1 || g_pads[hostIdx].id < 0) return -1;
+    return int(g_pads[hostIdx].family);
+}
+
+bool ReadOverlayController(XINPUT_GAMEPAD& out, int& family)
+{
+    std::lock_guard lock(g_padLock);
+    int i = g_overlayPad;
+    if (i < 0 || g_pads[i].id < 0) i = g_pads[0].id >= 0 ? 0 : 1;
+    if (g_pads[i].id < 0) return false;
+    out = g_pads[i].state;
+    if (g_pads[i].tapOwner == -1) out.wButtons |= std::exchange(g_pads[i].taps, uint16_t(0));
+    family = int(g_pads[i].family);
+    return true;
 }
 
 bool IsPlayer2Connected()
 {
     if (!MouseDuelSessionActive()) return false;
-    uint32_t m = GetSettings().p2Inputs;
-    if (!m) return false;
-    if (m & (kInputMouse | kInputKeyboard1 | kInputKeyboard2)) return true;
+    const auto& cfg = GetInputSettings();
+    uint32_t m = cfg.p2Inputs;
+    if ((m & kInputMouse) && cfg.mouseAim) return true;
+    for (int col = 0; col < 2; ++col)
+    {
+        int key = cfg.keys[10][col]; // Confirm
+        if ((m & (kInputKeyboard1 << col)) && key &&
+            std::find(std::begin(cfg.shortcuts), std::end(cfg.shortcuts), key) == std::end(cfg.shortcuts))
+            return true;
+    }
+    if (!cfg.buttonMap[12]) return false;
     if ((m & kInputController1) && IsHostControllerConnected(0)) return true;
     if ((m & kInputController2) && IsHostControllerConnected(1)) return true;
     return false;
@@ -545,21 +427,17 @@ IMPORT(XamInputSetState)
         ctx.r3.u64 = X_ERROR_DEVICE_NOT_CONNECTED;
         return;
     }
-    int hostIdx = HostControllerIndexForGuest(guestIdx);
-    int slot = (hostIdx >= 0 && hostIdx < 2) ? g_hostSlots[hostIdx].load(std::memory_order_acquire) : -1;
-    if (vib && slot >= 0)
+    if (vib)
     {
-        uint16_t left = Load16(vib + 0);
-        uint16_t right = Load16(vib + 2);
-#ifdef _WIN32
-        XINPUT_VIBRATION v{};
-        v.wLeftMotorSpeed = left;
-        v.wRightMotorSpeed = right;
-        XInputSetState(DWORD(slot), &v);
-#else
-        g_sdlRumblePacked[hostIdx].store((uint32_t(left) << 16) | uint32_t(right), std::memory_order_relaxed);
-        g_sdlRumbleDirty[hostIdx].store(true, std::memory_order_release);
-#endif
+        const auto& cfg = GetInputSettings();
+        const uint32_t mask = guestIdx == 0 ? cfg.p1Inputs : cfg.p2Inputs;
+        std::lock_guard lock(g_padLock);
+        for (int i = 0; i < 2; ++i)
+        {
+            if (!(mask & (kInputController1 << i)) || g_pads[i].id < 0) continue;
+            g_pads[i].rumble = (uint32_t(Load16(vib)) << 16) | Load16(vib + 2);
+            g_pads[i].rumbleDirty = true;
+        }
     }
     ctx.r3.u64 = 0;
 }
@@ -590,20 +468,59 @@ IMPORT(XamInputGetCapabilities)
     ctx.r3.u64 = 0;
 }
 
-#ifndef _WIN32
-// Main-thread SDL2 controller poller (called from render_vk.cpp's SDL event loop).
+// Both render loops forward SDL button edges, including taps shorter than one frame.
+void HostControllerEvent(const void* event)
+{
+    const auto& ev = *static_cast<const SDL_Event*>(event);
+    if (ev.type == SDL_CONTROLLERDEVICEADDED || ev.type == SDL_CONTROLLERDEVICEREMOVED ||
+        ev.type == SDL_CONTROLLERDEVICEREMAPPED) g_rescan = true;
+    if (!g_focused || ev.type != SDL_CONTROLLERBUTTONDOWN || ev.cbutton.button >= std::size(kButtons)) return;
+    for (int i = 0; i < 2; ++i)
+        if (ev.cbutton.which == g_sdlPadIds[i]) g_frameTaps[i] |= kButtons[ev.cbutton.button];
+}
+
+void HostControllerFocus(bool focused)
+{
+    g_focused = focused;
+    if (focused) return;
+    std::lock_guard lock(g_padLock);
+    for (int i = 0; i < 2; ++i)
+    {
+        g_frameTaps[i] = g_pads[i].taps = 0;
+        g_pads[i].state = {};
+        g_pads[i].rumble = 0;
+        g_pads[i].rumbleDirty = true;
+    }
+}
+
+#ifdef _WIN32
+void InitWinControllers()
+{
+    SDL_SetMainReady();
+    SDL_SetHint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0)
+        Log("[input] SDL controller initialization failed: %s", SDL_GetError());
+}
+#endif
+
 void UpdateHostSdlController()
 {
     if (!(SDL_WasInit(SDL_INIT_GAMECONTROLLER) & SDL_INIT_GAMECONTROLLER)) return;
+#ifdef _WIN32
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) HostControllerEvent(&event);
+#endif
     static uint64_t nextScan = 0;
     static std::vector<SDL_JoystickID> previous;
     static bool retry = false;
-    static bool usedSecondSlot = false;
+    static uint32_t lastAssignments = 0;
     bool detached = false;
     for (auto pad : g_sdlPads)
         if (pad && !SDL_GameControllerGetAttached(pad)) detached = true;
 
-    if (detached || peggle2::plat::TickMs() >= nextScan)
+    const auto& settings = GetInputSettings();
+    const uint32_t assignments = (settings.p1Inputs | settings.p2Inputs) & (kInputController1 | kInputController2);
+    if (g_rescan || detached || assignments != lastAssignments || peggle2::plat::TickMs() >= nextScan)
     {
         nextScan = peggle2::plat::TickMs() + 1000;
         std::vector<SDL_JoystickID> devices;
@@ -611,10 +528,7 @@ void UpdateHostSdlController()
         for (int i = 0; i < n; ++i)
             devices.push_back(SDL_IsGameController(i) ? SDL_JoystickGetDeviceInstanceID(i) : -1);
 
-        // Rescan even when both slots are occupied: a preferred pad can return
-        // while a temporary controller is filling its slot.
-        bool useSecondSlot = ((GetSettings().p1Inputs | GetSettings().p2Inputs) & kInputController2) != 0;
-        if (n >= 0 && (retry || detached || devices != previous || useSecondSlot != usedSecondSlot))
+        if (n >= 0 && (g_rescan || retry || detached || devices != previous || assignments != lastAssignments))
         {
             static const auto path = peggle2::plat::DataDir() / "controller_slots.txt";
             static uint64_t preferred[2]{};
@@ -626,7 +540,7 @@ void UpdateHostSdlController()
             }
             struct Candidate { SDL_GameController* pad; SDL_JoystickID id; int index; uint64_t key; };
             std::vector<Candidate> pads;
-            retry = false;
+            g_rescan = retry = false;
             for (int i = 0; i < n; ++i)
             {
                 auto id = devices[i];
@@ -637,24 +551,22 @@ void UpdateHostSdlController()
                 else retry = true;
             }
             previous = std::move(devices);
-            usedSecondSlot = useSecondSlot;
+            lastAssignments = assignments;
 
-            // A lone controller still drives P1 with default single-pad settings.
-            bool solo = pads.size() == 1 && !useSecondSlot;
+            // Preserve every live assignment first. A returning preferred pad
+            // must never displace a controller that is already playing.
             Candidate* selected[2]{};
-            // Keep matching live assignments first (including identical models),
-            // then restore preferences, retain temporary pads, and fill empty slots.
-            for (int pass = 0; pass < 4; ++pass)
+            for (int pass = 0; pass < 3; ++pass)
             {
                 for (int slot = 0; slot < 2; ++slot)
                 {
-                    if (selected[slot] || (solo && slot == 1)) continue;
+                    if (selected[slot]) continue;
+                    if (pads.size() == 1 && assignments && !(assignments & (kInputController1 << slot))) continue;
                     for (auto& c : pads)
                     {
                         if (&c == selected[1 - slot]) continue;
-                        bool same = c.id == g_sdlPadIds[slot];
-                        bool match = c.key == preferred[slot];
-                        if ((pass < 2 && !match) || ((pass == 0 || pass == 2) && !same)) continue;
+                        if (pass == 0 && c.id != g_sdlPadIds[slot]) continue;
+                        if (pass == 1 && c.key != preferred[slot]) continue;
                         selected[slot] = &c;
                         break;
                     }
@@ -668,27 +580,24 @@ void UpdateHostSdlController()
                 auto id = c ? c->id : -1;
                 if (g_sdlPads[slot]) SDL_GameControllerClose(g_sdlPads[slot]);
                 g_sdlPads[slot] = c ? c->pad : nullptr;
-                if (id == g_sdlPadIds[slot])
+                const char* label = c ? SDL_GameControllerName(c->pad) : nullptr;
+                std::string name = c ? (label && *label ? label : "Controller") : "";
+                auto family = c ? Family(c->pad) : PromptDevice::Xbox;
+                bool replaced = id != g_sdlPadIds[slot];
                 {
-                    if (c) g_hostSlots[slot].store(c->index, std::memory_order_release);
-                    continue;
+                    std::lock_guard lock(g_padLock);
+                    auto& host = g_pads[slot];
+                    if (!replaced && family == host.family) continue;
+                    host = {};
+                    host.id = id;
+                    host.family = family;
+                    host.name = name;
                 }
                 g_sdlPadIds[slot] = id;
-                g_sdlRumbleDirty[slot].store(false);
-                g_sdlRumblePacked[slot].store(0);
-                {
-                    std::lock_guard<std::mutex> lk(g_sdlPadLock);
-                    g_sdlPadConnected[slot] = false;
-                    g_sdlCachedPads[slot] = {};
-                }
-                const char* name = c ? SDL_GameControllerName(c->pad) : nullptr;
-                {
-                    std::lock_guard<std::mutex> nl(g_hostNameLock);
-                    g_hostNames[slot] = c ? ((name && *name) ? name : "Controller") : "";
-                }
-                g_hostSlots[slot].store(c ? c->index : -1, std::memory_order_release);
-                Log("[input] host controller %d: %s", slot + 1, c ? (name ? name : "Controller") : "disconnected");
-                if (c && !preferred[slot] && !(solo && c->key == preferred[1]))
+                g_frameTaps[slot] = 0;
+                PromptControllerChanged(slot);
+                Log("[input] host controller %d: %s", slot + 1, c ? name.c_str() : "disconnected");
+                if (c && !preferred[slot] && !(pads.size() == 1 && c->key == preferred[1 - slot]))
                 {
                     preferred[slot] = c->key;
                     changed = true;
@@ -703,29 +612,25 @@ void UpdateHostSdlController()
     for (int s = 0; s < 2; ++s)
     {
         if (!g_sdlPads[s]) continue;
-        if (g_sdlRumbleDirty[s].exchange(false, std::memory_order_acquire))
+        uint32_t packed;
+        bool rumble;
         {
-            uint32_t packed = g_sdlRumblePacked[s].load(std::memory_order_relaxed);
-            SDL_GameControllerRumble(g_sdlPads[s], uint16_t(packed >> 16), uint16_t(packed & 0xFFFF), 1000);
+            std::lock_guard lock(g_padLock);
+            rumble = std::exchange(g_pads[s].rumbleDirty, false);
+            packed = g_pads[s].rumble;
         }
+        if (rumble && SDL_GameControllerRumble(g_sdlPads[s], uint16_t(packed >> 16), uint16_t(packed), 1000) < 0)
+        {
+            static SDL_JoystickID warned[2]{-1,-1};
+            if (warned[s] != g_sdlPadIds[s])
+                Log("[input] controller %d rumble unavailable: %s", s + 1, SDL_GetError());
+            warned[s] = g_sdlPadIds[s];
+        }
+        if (!g_focused) continue;
         XINPUT_GAMEPAD pad{};
-        auto btn = [&](SDL_GameControllerButton b, uint16_t mask) {
-            if (SDL_GameControllerGetButton(g_sdlPads[s], b)) pad.wButtons |= mask;
-        };
-        btn(SDL_CONTROLLER_BUTTON_DPAD_UP, XINPUT_GAMEPAD_DPAD_UP);
-        btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_DOWN);
-        btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_LEFT);
-        btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_RIGHT);
-        btn(SDL_CONTROLLER_BUTTON_START, XINPUT_GAMEPAD_START);
-        btn(SDL_CONTROLLER_BUTTON_BACK, XINPUT_GAMEPAD_BACK);
-        btn(SDL_CONTROLLER_BUTTON_LEFTSTICK, XINPUT_GAMEPAD_LEFT_THUMB);
-        btn(SDL_CONTROLLER_BUTTON_RIGHTSTICK, XINPUT_GAMEPAD_RIGHT_THUMB);
-        btn(SDL_CONTROLLER_BUTTON_LEFTSHOULDER, XINPUT_GAMEPAD_LEFT_SHOULDER);
-        btn(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER);
-        btn(SDL_CONTROLLER_BUTTON_A, XINPUT_GAMEPAD_A);
-        btn(SDL_CONTROLLER_BUTTON_B, XINPUT_GAMEPAD_B);
-        btn(SDL_CONTROLLER_BUTTON_X, XINPUT_GAMEPAD_X);
-        btn(SDL_CONTROLLER_BUTTON_Y, XINPUT_GAMEPAD_Y);
+        for (int b = 0; b < int(std::size(kButtons)); ++b)
+            if (SDL_GameControllerGetButton(g_sdlPads[s], SDL_GameControllerButton(b)))
+                pad.wButtons |= kButtons[b];
         pad.sThumbLX = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPads[s], SDL_CONTROLLER_AXIS_LEFTX), false);
         pad.sThumbLY = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPads[s], SDL_CONTROLLER_AXIS_LEFTY), true);
         pad.sThumbRX = ScaleAxis(SDL_GameControllerGetAxis(g_sdlPads[s], SDL_CONTROLLER_AXIS_RIGHTX), false);
@@ -734,9 +639,39 @@ void UpdateHostSdlController()
         int rt = SDL_GameControllerGetAxis(g_sdlPads[s], SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
         pad.bLeftTrigger = uint8_t(std::clamp(lt * 255 / 32767, 0, 255));
         pad.bRightTrigger = uint8_t(std::clamp(rt * 255 / 32767, 0, 255));
-        std::lock_guard<std::mutex> lk(g_sdlPadLock);
-        g_sdlCachedPads[s] = pad;
-        g_sdlPadConnected[s] = true;
+        const auto& cfg = GetInputSettings();
+        const uint32_t bit = kInputController1 << s;
+        const int player = (cfg.p1Inputs & bit) ? 0 : (cfg.p2Inputs & bit) ? 1 : -1;
+        const bool overlay = OverlayOpen();
+        bool active;
+        {
+            std::lock_guard lock(g_padLock);
+            auto& host = g_pads[s];
+            const auto& prev = host.state;
+            auto moved = [](int cur, int old, int threshold) {
+                return std::abs(cur) > threshold &&
+                       (std::abs(old) <= threshold || std::abs(cur - old) > threshold / 6);
+            };
+            active = g_frameTaps[s] || (pad.wButtons & ~prev.wButtons) ||
+                     moved(pad.sThumbLX, prev.sThumbLX, 8000) || moved(pad.sThumbLY, prev.sThumbLY, 8000) ||
+                     moved(pad.sThumbRX, prev.sThumbRX, 12000) || moved(pad.sThumbRY, prev.sThumbRY, 12000) ||
+                     moved(pad.bLeftTrigger, prev.bLeftTrigger, 64) || moved(pad.bRightTrigger, prev.bRightTrigger, 64);
+            host.state = pad;
+            if (active) g_overlayPad = s;
+            // Overlay edges are consumed by ImGui only. Do not replay P2 actions on join.
+            const int owner = overlay ? -1 : player;
+            if (owner != host.tapOwner) host.taps = 0;
+            host.tapOwner = owner;
+            if (overlay) host.taps = g_frameTaps[s];
+            else if (player == 0 || (player == 1 && MouseDuelSessionActive()))
+                host.taps |= g_frameTaps[s];
+            else host.taps = 0;
+            g_frameTaps[s] = 0;
+        }
+        if (active && player >= 0 && !overlay)
+        {
+            PromptNotifyControllerInput(player, s);
+            if (player == MouseInputPlayer()) MouseAimPadUsed();
+        }
     }
 }
-#endif

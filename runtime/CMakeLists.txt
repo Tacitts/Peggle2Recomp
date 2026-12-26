@@ -153,7 +153,23 @@ if(WIN32)
     add_library(imgui STATIC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
         ${IMGUI}/backends/imgui_impl_win32.cpp ${IMGUI}/backends/imgui_impl_dx12.cpp)
     target_include_directories(imgui PUBLIC ${IMGUI})
-    target_compile_definitions(imgui PUBLIC NOMINMAX)
+    target_compile_definitions(imgui PUBLIC NOMINMAX PRIVATE IMGUI_IMPL_WIN32_DISABLE_GAMEPAD)
+    # Use the same controller API on all platforms. Only SDL's input and event
+    # subsystems are initialized on Windows. Keep the runtime self-contained.
+    include(FetchContent)
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST OFF CACHE BOOL "" FORCE)
+    set(SDL2_DISABLE_SDL2MAIN ON CACHE BOOL "" FORCE)
+    set(SDL_FORCE_STATIC_VCRT ON CACHE BOOL "" FORCE)
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(SDL2
+        URL https://www.libsdl.org/release/SDL2-2.32.10.zip
+        URL_HASH SHA256=12b2dc2eb8f2836100a7916b5d394a0c82f1f7e32693f95f98305403af242f08)
+    FetchContent_MakeAvailable(SDL2)
+    target_link_libraries(Peggle2 PRIVATE SDL2::SDL2-static)
     target_compile_options(imgui PRIVATE $<$<CONFIG:Release>:/O2>)
     target_link_libraries(imgui PUBLIC d3dcompiler dxgi)
 else()
@@ -216,11 +232,35 @@ option(PEGGLE2_DEV_TOOLS "Enable hardware write watchpoint (WatchGuestWrite)" OF
 if (PEGGLE2_DEV_TOOLS)
     target_compile_definitions(Peggle2 PRIVATE PEGGLE2_DEV_TOOLS)
 endif()
+option(PEGGLE2_ASAN "Enable AddressSanitizer on runtime targets (diagnostic build)" OFF)
 target_compile_definitions(Peggle2 PRIVATE NOMINMAX)
 peggle2_optimize(Peggle2)
 
 if(WIN32)
     target_compile_options(Peggle2 PRIVATE $<$<CONFIG:Release>:/O2> -Wno-unused-parameter /Z7)
+    if(PEGGLE2_ASAN)
+        target_compile_options(Peggle2 PRIVATE /fsanitize=address -fno-omit-frame-pointer)
+        target_compile_options(imgui PRIVATE /fsanitize=address -fno-omit-frame-pointer)
+        target_compile_options(XenonUtils PRIVATE /fsanitize=address -fno-omit-frame-pointer)
+        target_compile_options(XenosShaderRecompiler PRIVATE /fsanitize=address -fno-omit-frame-pointer)
+        if(TARGET rl_achievements)
+            target_compile_options(rl_achievements PRIVATE /fsanitize=address -fno-omit-frame-pointer)
+        endif()
+        execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
+                        RESULT_VARIABLE clang_asan_rc
+                        OUTPUT_VARIABLE clang_asan_res OUTPUT_STRIP_TRAILING_WHITESPACE)
+        set(clang_asan_lib "${clang_asan_res}/lib/windows/clang_rt.asan_dynamic-x86_64.lib")
+        set(clang_asan_thunk "${clang_asan_res}/lib/windows/clang_rt.asan_static_runtime_thunk-x86_64.lib")
+        set(clang_asan_dll "${clang_asan_res}/lib/windows/clang_rt.asan_dynamic-x86_64.dll")
+        if(clang_asan_rc EQUAL 0 AND EXISTS "${clang_asan_lib}" AND EXISTS "${clang_asan_thunk}")
+            target_link_libraries(Peggle2 PRIVATE "${clang_asan_lib}" "${clang_asan_thunk}")
+            target_link_options(Peggle2 PRIVATE "/wholearchive:${clang_asan_thunk}")
+        endif()
+        if(clang_asan_rc EQUAL 0 AND EXISTS "${clang_asan_dll}")
+            add_custom_command(TARGET Peggle2 POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${clang_asan_dll}" $<TARGET_FILE_DIR:Peggle2>)
+        endif()
+    endif()
     if(PEGGLE2_PGO_GENERATE)
         execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /clang:-print-resource-dir
                         RESULT_VARIABLE clang_res_rc
@@ -238,7 +278,7 @@ if(WIN32)
     # A Windows (GUI) program: no console window opens with the launcher or the game. WinMain
     # forwards to RunMain; the log goes to peggle2_runtime.log. PEGGLE2_CONSOLE=1 opens a console.
     set_target_properties(Peggle2 PROPERTIES WIN32_EXECUTABLE ON)
-    target_link_libraries(Peggle2 PRIVATE Peggle2Recomp XenonUtils XenosShaderRecompiler ws2_32 dbghelp xinput winmm)
+    target_link_libraries(Peggle2 PRIVATE Peggle2Recomp XenonUtils XenosShaderRecompiler ws2_32 dbghelp winmm)
 
     # Optional: FFmpeg's libavcodec for XMA audio (xma.cpp), from vcpkg at ../vcpkg next to the repo:
     #   vcpkg install "ffmpeg[core,avcodec]:x64-windows-static"

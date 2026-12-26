@@ -1000,7 +1000,9 @@ static int RunMain(int argc, char** argv)
     std::thread(LogFlushThread).detach();
     atexit(LogFlush);
 #ifdef _WIN32
+#if !defined(__SANITIZE_ADDRESS__)
     AddVectoredExceptionHandler(1, CrashHandler);
+#endif
 #else
     {
         struct sigaction sa{};
