@@ -622,3 +622,113 @@ PPC_FUNC(sub_8260BC70)
     { std::lock_guard<std::mutex> sync(XmaDecoderLock()); }
     __imp__sub_8260BC70(ctx, base);
 }
+
+// ---- Main Menu: remove the unused Store ("COMING SOON") button and center the 4 bottom icons ----
+// MainMenuPanel::Init (0x821F6210) builds buttons 0..6 in panel+4 and writes each button's D-pad
+// neighbors at +704 (Up), +708 (Down), +712 (Left), +716 (Right):
+//   0 = Single Player, 2 = Multiplayer,
+//   1 = Leaderboards, 3 = Achievements, 4 = Store (removed), 5 = Help & Options, 6 = Exit.
+// MainMenuPanel::LayoutButtons (0x821F6540) resolves MainMenuLayout via 0x821F68D0 and places the
+// Store button through 0x82234758 (return address 0x821F6654). Skipping that placement keeps the
+// Store widget out of the display container while leaving the map entry intact for panel teardown,
+// and shifting the remaining 4 placeholders inward by 270 design units (84 px at 720p) preserves
+// both the row center and original inter-icon spacing.
+static void InvalidateMainMenuStoreRegion(uint32_t btn)
+{
+    if (btn < 0x10000) return;
+    auto storeF = [](uint32_t addr, float v) {
+        uint32_t u = 0;
+        memcpy(&u, &v, sizeof(u));
+        Store32(addr, u);
+    };
+    const uint32_t region = btn + 112;   // RectSpatial attached by MainMenuState::AddButton (0x82245948)
+    storeF(region + 4, -10000.0f);       // x
+    storeF(region + 8, -10000.0f);       // y
+    storeF(region + 12, 0.0f);           // w
+    storeF(region + 16, 0.0f);           // h
+    storeF(region + 20, -10000.0f);      // x0
+    storeF(region + 24, -10001.0f);      // x1 < x0 => ContainsPoint (0x8225C560) always false
+    storeF(region + 28, -10000.0f);      // y0
+    storeF(region + 32, -10001.0f);      // y1 < y0
+}
+
+PPC_FUNC_IMPL(__imp__sub_821E55A0);   // std::map<int, MainMenuButton>::operator[]
+PPC_FUNC_IMPL(__imp__sub_821F6210);
+PPC_FUNC(sub_821F6210)
+{
+    const uint32_t panel = ctx.r3.u32;
+    __imp__sub_821F6210(ctx, base);
+    if (panel < 0x10000 || Load32(panel) == 0) return;
+
+    const PPCContext saved = ctx;
+    auto findBtn = [&](int32_t id) -> uint32_t {
+        PPCContext c = saved;
+        c.r1.u32 = saved.r1.u32 - 0x200u;
+        const uint32_t keyAddr = c.r1.u32 + 0x100u;
+        Store32(keyAddr, uint32_t(id));
+        c.r3.u64 = panel + 4;
+        c.r4.u64 = keyAddr;
+        __imp__sub_821E55A0(c, base);
+        return c.r3.u32;
+    };
+
+    if (uint32_t mp = findBtn(2)) Store32(mp + 708, 3);        // Multiplayer Down -> Achievements
+    if (uint32_t ach = findBtn(3)) Store32(ach + 716, 5);      // Achievements Right -> Help & Options
+    if (uint32_t opt = findBtn(5)) Store32(opt + 712, 3);      // Help & Options Left -> Achievements
+    if (uint32_t store = findBtn(4))
+    {
+        Store32(store + 704, 2);
+        Store32(store + 708, 3);
+        Store32(store + 712, 3);
+        Store32(store + 716, 5);
+        InvalidateMainMenuStoreRegion(store);
+    }
+    ctx = saved;
+}
+
+PPC_FUNC_IMPL(__imp__sub_821F68D0);
+PPC_FUNC(sub_821F68D0)
+{
+    __imp__sub_821F68D0(ctx, base);
+    const uint32_t layout = ctx.r3.u32;
+    if (layout < 0x10000) return;
+
+    auto storeF = [](uint32_t addr, float v) {
+        uint32_t u = 0;
+        memcpy(&u, &v, sizeof(u));
+        Store32(addr, u);
+    };
+    const int32_t lbX = int32_t(Load32(layout + 292));
+    const int32_t achX = int32_t(Load32(layout + 132));
+    const int32_t optX = int32_t(Load32(layout + 260));
+    const int32_t exitX = int32_t(Load32(layout + 324));
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        Log("[menu] MainMenuLayout bottom-row x: lb=%d ach=%d opt=%d exit=%d", lbX, achX, optX, exitX);
+    }
+    if (lbX == 1102) Store32(layout + 292, 1372);              // Leaderboards (+270 design units / +84 px)
+    if (achX == 1642) Store32(layout + 132, 1912);             // Achievements (+270 design units / +84 px; +540 step)
+    if (optX == 2687)
+    {
+        Store32(layout + 260, 2452);                           // Help & Options (-235 design units / -73 px; +540 step)
+        storeF(layout + 260 + 8, 0.6f);                        // close the presentationDelay gap left by Store
+    }
+    if (exitX == 3235)
+    {
+        Store32(layout + 324, 2992);                           // Exit (-243 design units / -75 px; +540 step)
+        storeF(layout + 324 + 8, 0.7f);
+    }
+}
+
+PPC_FUNC_IMPL(__imp__sub_82234758);
+PPC_FUNC(sub_82234758)
+{
+    if (uint32_t(ctx.lr) == 0x821F6654u)
+    {
+        if (ctx.r4.u32 > 468u) InvalidateMainMenuStoreRegion(ctx.r4.u32 - 468u);
+        return;
+    }
+    __imp__sub_82234758(ctx, base);
+}

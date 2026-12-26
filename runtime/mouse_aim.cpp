@@ -1412,11 +1412,10 @@ static bool MainMenuButtonBounds(float x, float y, float w, float h, Bounds& b)
     static constexpr struct { float x, y, w, h; Bounds hit; } buttons[] = {
         { 488, 100, 464, 131, { 490, 946, 108, 218 } },    // Single Player
         { 529, 233, 474, 152, { 565, 982, 230, 363 } },    // Multiplayer
-        { 344, 448,  68,  46, { 345, 494, 449, 547 } },    // Leaderboards
-        { 493, 429, 178, 149, { 512, 662, 447, 548 } },    // Trophies
-        { 671, 448, 170, 148, { 682, 831, 450, 548 } },    // Coming Soon
-        { 828, 422, 184, 146, { 838, 1002, 438, 547 } },   // Help & Options
-        { 1010, 448, 184, 148, { 1010, 1159, 449, 547 } }, // Exit
+        { 428, 448,  68,  46, { 429, 578, 449, 547 } },    // Leaderboards
+        { 577, 429, 178, 149, { 596, 746, 447, 548 } },    // Trophies
+        { 755, 422, 184, 146, { 765, 929, 438, 547 } },    // Help & Options
+        { 935, 448, 184, 148, { 935, 1084, 449, 547 } },   // Exit
     };
     for (const auto& button : buttons)
     {
