@@ -281,7 +281,11 @@ namespace
             pt = t; pm = m; pv = v;
         }
         if (bestDist < 1e9) return best;
-        return std::clamp(direct, lo, hi);   // out of reach: point at it
+        // No parabolic arc reaches (x, y): either straight down near x == 0 or above the
+        // highest reachable trajectory on that side. Hold the side's upward extreme instead
+        // of falling back to the straight-line angle, which otherwise snaps inward.
+        if (y > 0 && std::fabs(x) < 1.0) return std::clamp(direct, lo, hi);
+        return x >= 0 ? lo : hi;
     }
 }
 
