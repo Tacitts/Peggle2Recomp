@@ -54,5 +54,9 @@ int main()
     std::vector<uint32_t> pixels;
     int w = 0, h = 0;
     assert(!ConvertTrimmedRgbaToArgb(std::vector<uint8_t>(16), 2, 2, false, pixels, w, h));
+    // Local Duel / Peg Party post-match Continue button orb (204x198 + 139x135)
+    auto contBig = ClassifyPathAndAnim("images\\720\\front_end_ui\\Multiplayer\\multiplayer_pegparty\\pegparty_continue_button\\pegparty_continue_button_204x198", "", 64, 62);
+    auto contSmall = ClassifyPathAndAnim("images\\720\\front_end_ui\\Multiplayer\\multiplayer_pegparty\\pegparty_continue_button\\pegparty_continue_button_139x135", "", 44, 42);
+    assert(contBig.action == A::A && !contBig.dialogue && contSmall.action == A::A && !contSmall.dialogue);
     std::puts("PASS: lobby join, input ownership, family swaps, remaps, wheel, right-click and transparent PNG");
 }
