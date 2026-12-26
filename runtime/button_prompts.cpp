@@ -498,7 +498,9 @@ namespace
         {
             info.action = PromptAction::Y;
         }
-        else if (Contains(path, "abutton") || Contains(path, "speechbubble_204x198"))
+        else if (Contains(path, "abutton") || Contains(path, "speechbubble_204x198") ||
+                 Contains(path, "pegparty_continue_button_204x198") ||
+                 Contains(path, "pegparty_continue_button_139x135"))
         {
             info.action = PromptAction::A;
         }
@@ -1735,16 +1737,25 @@ namespace
         const bool usingMouse = mouse && settings.buttonPrompts == "auto" &&
             g_lastDevice[0].load(std::memory_order_relaxed) == kMouseActivity;
 
+        auto fittedWidthFrac = [&](uint32_t image) -> float
+        {
+            float dstW = float(int32_t(Load32(image + 64)));
+            float dstH = float(int32_t(Load32(image + 68)));
+            if (origW <= 0.0f || origH <= 0.0f || dstW <= 0.0f || dstH <= 0.0f) return 0.8f;
+            float fitA[9];
+            BuildFitMatrix(origW, origH, dstW, dstH, device, {}, fitA);
+            return (dstW * fitA[0]) / origW;
+        };
+
         // Right-side "OK" prompt in the Nudge tutorial: replace the Xbox bumper + D-pad
         // with the scroll-wheel mouse icon (when using mouse) or the active key/bumper pair.
         if (info.lesson == Lesson::NudgeOk)
         {
             if (kind != TutorialKind::Nudge) return true;
-            auto drawOkImage = [&](uint32_t image, float cxFrac)
+            auto drawOkImage = [&](uint32_t image, float cxFrac, float s = 0.612f)
             {
                 if (!image) return false;
                 // Uniform scale (198 / (471 * 0.68655) ~= 0.612) matches 204x198 OK button height without squishing.
-                constexpr float s = 0.612f;
                 float cx = origW * cxFrac;
                 float cy = origH * 0.65f;
                 float local[9] = { s, 0, cx - 0.5f * origW * s, 0, s, cy - 0.5f * origH * s, 0, 0, 1 };
@@ -1772,8 +1783,14 @@ namespace
             };
             uint32_t left = okKey(leftAct), right = okKey(rightAct);
             if (!left || !right) return false;
-            drawOkImage(left, 0.34f);
-            return drawOkImage(right, device == PromptDevice::Keyboard ? 0.90f : 0.98f);
+            float wL = fittedWidthFrac(left), wR = fittedWidthFrac(right);
+            float s = std::min(0.612f, 1.24f / std::max(1.0f, wL + wR));
+            float gap = 0.11f;
+            float leftEdge = (wL > 0.9f || wR > 0.9f) ? 0.04f : 0.13f;
+            float cxL = leftEdge + 0.5f * wL * s;
+            float cxR = leftEdge + wL * s + gap + 0.5f * wR * s;
+            drawOkImage(left, cxL, s);
+            return drawOkImage(right, cxR, s);
         }
 
         if (info.lesson != Lesson::Controller) return false;
@@ -1812,8 +1829,13 @@ namespace
         {
             uint32_t left = lessonImage(a), right = lessonImage(b);
             if (!left || !right) return false;
-            placeImage(left, 0.297f, 0.54f, false);
-            return placeImage(right, 0.703f, 0.54f, false);
+            float wL = fittedWidthFrac(left), wR = fittedWidthFrac(right);
+            float gap = 0.09f;
+            float scale = std::min(0.54f, (1.08f - gap) / std::max(0.01f, wL + wR));
+            float total = (wL + wR) * scale + gap;
+            float x0 = 0.5f - total * 0.5f;
+            placeImage(left, x0 + 0.5f * wL * scale, scale, false);
+            return placeImage(right, x0 + wL * scale + gap + 0.5f * wR * scale, scale, false);
         };
         auto placeFallbackLabel = [&](const char* text)
         {
