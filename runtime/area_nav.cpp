@@ -128,11 +128,10 @@ namespace
     std::atomic<float> g_hoverX{ 640.0f }, g_hoverY{ 360.0f };
     std::atomic<bool> g_hoverActive{ false };
 
-    // Mouse wheel accumulator & stationary-mouse hover suppression after a quick-jump.
+    // Game thread: a slide must not select the tile that moves under a parked pointer.
     int g_wheelAccum = 0;
-    std::atomic<uint64_t> g_suppressUntilMs{ 0 };
-    std::atomic<uint64_t> g_suppressMoveSeq{ 0 };
-    std::atomic<uint64_t> g_lastMouseMoves{ 0 };
+    bool g_suppressHover = false;
+    uint64_t g_lastMouseMoves = 0;
 
     // ---- Guest memory & call helpers ----
     bool PlausibleGuest(uint32_t a)
@@ -404,8 +403,14 @@ namespace
 
     // Move stale spatial hit-boxes of off-screen worlds out of the viewport so skipping past
     // worlds in a direct jump or rapid hold can never leave ghost buttons behind the visible cards.
-    void ParkOffscreenWidgets(uint32_t state, uint32_t curArea)
+    void ParkOffscreenWidgets(uint32_t state, uint32_t areaCount)
     {
+        // Hover changes ProgressionNav's selection without scrolling the scene.
+        // sub_821D8D90 stores the scroll destination at scene + 220 on a slide.
+        uint32_t scene = Load32(state + 40);
+        if (!PlausibleGuest(scene)) return;
+        uint32_t leftArea = Load32(scene + 220);
+        if (leftArea >= areaCount) return;
         uint32_t begin = Load32(state + 112);
         uint32_t end = Load32(state + 116);
         if (!PlausibleGuest(begin) || end <= begin || end - begin > 0x2000u) return;
@@ -421,7 +426,7 @@ namespace
             uint32_t tile   = Load32(e + 8);
             if (!PlausibleGuest(panel)) continue;
             uint32_t pArea = Load32(panel + 288);
-            if (pArea == curArea || pArea == curArea + 1u) continue;
+            if (pArea == leftArea || pArea == leftArea + 1u) continue;
             if (PlausibleGuest(widget))
             {
                 Store8(widget + 7, 0);
@@ -491,7 +496,7 @@ namespace
         // Always pass animate = 1 (animate = 0 does not update scene->curArea).
         CallGuestFn(ctx, base, __imp__sub_82265F98, { state, 1 });
 
-        // 5. Focus the Levels tile on the newly selected panel and park off-screen panels' hit-boxes.
+        // 5. Focus the Levels tile on the newly selected panel.
         uint32_t panelWrapper = Load32(state + 48);
         if (PlausibleGuest(panelWrapper))
         {
@@ -500,8 +505,6 @@ namespace
             if (PlausibleGuest(activePanel))
                 CallGuestFn(ctx, base, __imp__sub_821DD960, { activePanel });
         }
-        ParkOffscreenWidgets(state, uint32_t(targetArea));
-
         uint64_t now = peggle2::plat::TickMs();
         {
             std::lock_guard<std::mutex> g(g_snapLock);
@@ -509,8 +512,7 @@ namespace
             g_currentArea = targetArea;
             g_lastJumpMs = now;
         }
-        g_suppressUntilMs.store(now + 520, std::memory_order_relaxed);
-        g_suppressMoveSeq.store(g_lastMouseMoves.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        g_suppressHover = true;
         Log("[area-nav] jump world %u -> %d", oldArea + 1, targetArea + 1);
     }
 
@@ -641,6 +643,7 @@ PPC_FUNC(sub_82264848)   // AreaSelectState::OnEnter
     __imp__sub_82264848(ctx, base);
     uint64_t savedR3 = ctx.r3.u64;
     g_liveState = state;
+    g_suppressHover = false;
     g_everReady = false;
     g_prevStateMode = int32_t(Load32(state + 28));
     g_active.store(false, std::memory_order_relaxed);
@@ -685,6 +688,7 @@ PPC_FUNC(sub_822653F0)   // AreaSelectState::Update
     if (state != g_liveState)
     {
         g_liveState = state;
+        g_suppressHover = false;
         g_everReady = false;
         g_prevStateMode = 0;
         RefreshAreaCatalog(ctx, base, state, true);
@@ -701,7 +705,8 @@ PPC_FUNC(sub_822653F0)   // AreaSelectState::Update
     {
         // Keep current area synced with native D-pad / stick / tile-click changes.
         uint32_t nav = 0, chId = 0, areaBegin = 0, areaCount = 0, curArea = 0;
-        if (ReadAreaVector(state, nav, chId, areaBegin, areaCount, curArea))
+        const bool haveAreas = ReadAreaVector(state, nav, chId, areaBegin, areaCount, curArea);
+        if (haveAreas)
         {
             if (areaCount != g_lastAreaCount)
                 RefreshAreaCatalog(ctx, base, state, false);
@@ -727,9 +732,9 @@ PPC_FUNC(sub_822653F0)   // AreaSelectState::Update
         if (doJump)
             ExecuteJump(ctx, base, state, targetArea);
 
-        // Keep off-screen panels' hit regions parked so only the two visible world cards can be hovered/clicked.
-        if (ReadAreaVector(state, nav, chId, areaBegin, areaCount, curArea))
-            ParkOffscreenWidgets(state, curArea);
+        // Use this frame's validated world list and the scene position after any jump.
+        if (haveAreas)
+            ParkOffscreenWidgets(state, areaCount);
 
         g_active.store(g_lastAreaCount > 1, std::memory_order_relaxed);
     }
@@ -826,15 +831,11 @@ bool AreaNavConsumeWheel(int delta)
 
 bool AreaNavSuppressHover(uint64_t mouseMoves)
 {
-    g_lastMouseMoves.store(mouseMoves, std::memory_order_relaxed);
-    uint64_t until = g_suppressUntilMs.load(std::memory_order_relaxed);
-    if (!until) return false;
-    if (mouseMoves != g_suppressMoveSeq.load(std::memory_order_relaxed))
-    {
-        g_suppressUntilMs.store(0, std::memory_order_relaxed);
-        return false;
-    }
-    return peggle2::plat::TickMs() < until;
+    // MouseMenuUpdate refreshes hover even without movement. Keep the jump
+    // selection until a real move. Explicit clicks already bypass this gate.
+    if (mouseMoves != g_lastMouseMoves) g_suppressHover = false;
+    g_lastMouseMoves = mouseMoves;
+    return g_suppressHover;
 }
 
 bool AreaNavFeedPad(uint16_t buttons, int16_t thumbLX, int16_t thumbLY)
@@ -981,6 +982,7 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
     ImFont* font = ImGui::GetFont();
     float fontBase = ImGui::GetFontSize();
     BarLayout L = ComputeLayout(count);
+    const bool showWheel = hoverOn && GetInputSettings().buttonPrompts == "auto";
 
     // ---- 1. Bottom-center World Quick-Jump Bar ----
     float barRadius = 12.0f * sy;
@@ -1010,6 +1012,25 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
         draw->AddRect(pt(r.x0, r.y0), pt(r.x1, r.y1), border, rad, 0, (hovered ? 2.0f : 1.1f) * sy);
 
         float cy = (r.y0 + r.y1) * 0.5f;
+        float cx = (r.x0 + r.x1) * 0.5f - dir * 8.0f;
+        float arrowX = dir < 0 ? r.x0 + 13.0f : r.x1 - 13.0f;
+        DrawChevron(draw, left + arrowX * sx, top + cy * sy, 6.2f * sy, dir, fg, 2.1f * sy);
+        if (showWheel)
+        {
+            // Match the native mouse prompt, with a single arrow for this wheel direction.
+            float mx = cx - 7.0f;
+            ImU32 accent = enabled ? IM_COL32(107, 223, 255, 255) : fg;
+            draw->AddRectFilled(pt(mx - 9, cy - 13), pt(mx + 9, cy + 13),
+                                IM_COL32(52, 60, 72, 230), 8 * sy);
+            draw->AddRect(pt(mx - 9, cy - 13), pt(mx + 9, cy + 13), fg, 8 * sy, 0, 1.6f * sy);
+            draw->AddLine(pt(mx - 8, cy), pt(mx + 8, cy), fg, sy);
+            draw->AddRectFilled(pt(mx - 2, cy - 10), pt(mx + 2, cy - 2), accent, 2 * sy);
+            float ax = mx + 18;
+            draw->AddLine(pt(ax, cy - 7), pt(ax, cy + 7), accent, 2 * sy);
+            for (float dx : { -5.0f, 5.0f })
+                draw->AddLine(pt(ax + dx, cy + dir * 2), pt(ax, cy + dir * 7), accent, 2 * sy);
+            return;
+        }
         float badgeSize = std::max(11.0f, fontBase * 0.78f);
         ImVec2 tsz = font->CalcTextSizeA(badgeSize, FLT_MAX, 0.0f, badge);
         float maxWidth = (r.x1 - r.x0 - 27.0f) * sx;
@@ -1018,14 +1039,12 @@ void AreaNavDrawOverlay(unsigned width, unsigned height)
             badgeSize *= maxWidth / tsz.x;
             tsz = font->CalcTextSizeA(badgeSize, FLT_MAX, 0.0f, badge);
         }
-        float cx = (r.x0 + r.x1) * 0.5f - dir * 8.0f;
-        float arrowX = dir < 0 ? r.x0 + 13.0f : r.x1 - 13.0f;
-        DrawChevron(draw, left + arrowX * sx, top + cy * sy, 6.2f * sy, dir, fg, 2.1f * sy);
         draw->AddText(font, badgeSize, ImVec2(left + cx * sx - tsz.x * 0.5f,
                                               top + cy * sy - tsz.y * 0.5f), fg, badge);
     };
 
-    auto label = [](bool next) {
+    auto label = [showWheel](bool next) {
+        if (showWheel) return std::string{};
         std::string text = PromptWorldLabel(next);
         int page = next ? VK_NEXT : VK_PRIOR;
         if (text.empty() && !KeyBoundInSettings(page))

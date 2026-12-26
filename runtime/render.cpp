@@ -727,18 +727,26 @@ namespace
             break;
         case WM_MOUSEMOVE:
         {
-            // Ignore synthetic WM_MOUSEMOVE emitted on fullscreen/window resize when the
-            // physical cursor did not move on screen, so controller prompts don't flip back to mouse.
+            // Keep the physical cursor filter for gameplay and other menus.
+            // In Adventure, GetCursorPos may already be at the end of a batch
+            // of queued moves. Compare each event in screen coordinates so a
+            // resize alone doesn't take ownership from the keyboard or pad.
             static POINT s_lastScreenCursor{ LONG_MIN, LONG_MIN };
+            static POINT s_lastEvent{ LONG_MIN, LONG_MIN };
             POINT pt{};
-            if (GetCursorPos(&pt))
+            bool moved = !GetCursorPos(&pt) || pt.x != s_lastScreenCursor.x || pt.y != s_lastScreenCursor.y;
+            s_lastScreenCursor = pt;
+            POINT eventPt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            if (ClientToScreen(hwnd, &eventPt))
             {
-                if (pt.x == s_lastScreenCursor.x && pt.y == s_lastScreenCursor.y)
-                {
-                    UpdateMousePointer(hwnd, lp, false);
-                    break;
-                }
-                s_lastScreenCursor = pt;
+                if (AreaNavActive())
+                    moved = eventPt.x != s_lastEvent.x || eventPt.y != s_lastEvent.y;
+                s_lastEvent = eventPt;
+            }
+            if (!moved)
+            {
+                UpdateMousePointer(hwnd, lp, false);
+                break;
             }
             g_lastMouseMove = GetTickCount64();
             if (g_pointerHidden && !MouseCursorHiddenForGameplay()) { g_pointerHidden = false; SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
