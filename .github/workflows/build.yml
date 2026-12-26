@@ -46,6 +46,7 @@ jobs:
         run: |
           ls -lh build/linux/Peggle2 build/linux/libdxcompiler.so
           ldd build/linux/Peggle2
+          bash tools/tests/run_input_tests.sh build/linux
 
   macos-arm64:
     runs-on: macos-latest

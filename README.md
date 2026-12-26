@@ -49,9 +49,9 @@ A lightweight native port of the Xbox 360 (XBLA) version of Peggle 2 for **Windo
    (`Title ID 58411436`, full game or trial) using the **Install from package...** button, or drag
    the package onto the start screen.
 4. **Install Magical Masters DLC & 1080p HD textures (optional):** click **Install PS4 DLC & HD...**
-   - **Already installed Magical Masters?** If the start screen offers an update, choose **Reinstall DLC only...** and select your original PS4 package. This restores missing moons and bumpers and keeps your saves and base game.
    on the start screen (or drag your PS4 package onto the window) and choose whether to install
    both DLC + 1080p HD, DLC only, or 1080p HD textures only.
+   - **Already installed Magical Masters?** If the start screen offers an update, choose **Reinstall DLC only...** and select your original PS4 package. This restores missing moons and bumpers and keeps your saves and base game.
    - **Required PS4 title:** **Peggle 2: Magical Masters Edition** for PlayStation 4 (US **`CUSA00718`**
      or EU **`CUSA00743`**) as a **fake-signed full base fPKG** (`0000...0000` passcode, ~2 GB) or an
      already-extracted PS4 game folder containing `game_data/main.rsb`.
