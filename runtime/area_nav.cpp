@@ -940,8 +940,8 @@ bool AreaNavHandleKeyDown(int vk, bool repeat)
         if (idx < count) { PromptNotifyNavigationKey(); QueueJumpIndex(idx); }
         return true;
     }
-    if (vk == VK_HOME) { PromptNotifyNavigationKey(); if (!repeat) QueueJumpIndex(0); return true; }
-    if (vk == VK_END)  { if (!repeat) QueueJumpIndex(count - 1); return true; }
+    if (vk == VK_HOME) { if (!repeat) { PromptNotifyNavigationKey(); QueueJumpIndex(0); } return true; }
+    if (vk == VK_END)  { if (!repeat) { PromptNotifyNavigationKey(); QueueJumpIndex(count - 1); } return true; }
     if (vk == VK_PRIOR) { PromptNotifyNavigationKey(); QueueJumpStep(-1); return true; }   // PageUp -> previous world
     if (vk == VK_NEXT)  { PromptNotifyNavigationKey(); QueueJumpStep(+1); return true; }   // PageDown -> next world
     return false;
