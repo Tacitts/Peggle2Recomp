@@ -1,6 +1,7 @@
 // Native multi-threaded C++ 1080p HD atlas pack builder ('P2HD' v1 format).
 // Adapted in part from ChanseyIsTheBest/peggle2-nx tools/hd/build_hd_pack.py (GPL-3.0).
 #include "ps4/hd_builder.h"
+#include "ps4/hd_blocks.h"
 #include "ps4/ptx.h"
 #include "ps4/rsb.h"
 #include "ps4/rton.h"
@@ -222,7 +223,8 @@ void BlitWithExtrusion(uint8_t* dst, uint32_t dw, uint32_t dh,
 struct DecodedAtlas
 {
     uint32_t w = 0, h = 0;
-    std::vector<uint8_t> rgba;
+    std::vector<uint8_t> rgba, bc3;
+    size_t Bytes() const { return rgba.size() + bc3.size(); }
 };
 
 bool LoadRsbTextures(const RsbArchive& rsb, const std::string& groupName,
@@ -392,7 +394,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
 
         // Two-level per-thread cache:
         // 1) rawGroupCache holds the last 2 loaded PS4 RSG groups' raw BC3 buffers (avoids re-inflating zlib!).
-        // 2) decodedCache holds up to 192 MiB of decoded RGBA atlases with LRU eviction.
+        // 2) LRU cache accounts for both decoded pixels and original linear blocks.
         using RawTexMap = std::unordered_map<std::string, std::tuple<std::vector<uint8_t>, uint32_t, uint32_t>>;
         struct RawGroupEntry { std::string grp; RawTexMap texs; uint64_t stamp = 0; };
         std::vector<RawGroupEntry> rawGroupCache;
@@ -436,22 +438,21 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
                 {
                     const auto& raw = std::get<0>(tit->second);
                     uint32_t w = std::get<1>(tit->second), h = std::get<2>(tit->second);
-                    std::vector<uint8_t> untiled;
-                    if (UntilePs4Bc3(raw.data(), raw.size(), w, h, untiled))
+                    if (UntilePs4Bc3(raw.data(), raw.size(), w, h, da.bc3))
                     {
                         da.w = w; da.h = h;
-                        DecodeBc3(untiled.data(), w, h, da.rgba);
+                        DecodeBc3(da.bc3.data(), w, h, da.rgba);
                     }
                 }
             }
 
-            const size_t needed = da.rgba.size();
+            const size_t needed = da.Bytes();
             while (ps4CacheBytes + needed > kMaxCacheBytes && !ps4Cache.empty())
             {
                 auto oldest = ps4Cache.begin();
                 for (auto it = ps4Cache.begin(); it != ps4Cache.end(); ++it)
                     if (it->second.stamp < oldest->second.stamp) oldest = it;
-                ps4CacheBytes -= oldest->second.da.rgba.size();
+                ps4CacheBytes -= oldest->second.da.Bytes();
                 ps4Cache.erase(oldest);
             }
             ps4CacheBytes += needed;
@@ -488,6 +489,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
                     DecodeBc3(raw.data(), w, h, xRgba);
 
                     const uint32_t hw = (w * 3) / 2, hh = (h * 3) / 2;
+                    HdBlocks native(hw, hh);
                     std::vector<uint8_t> hdRgba;
                     auto sit = job.spritesByAtlas.find(atlasName);
                     const bool hasSprites = (sit != job.spritesByAtlas.end() && !sit->second.empty());
@@ -528,11 +530,15 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
                             uint32_t dy = (sp.ay * 3 + 1) / 2;
                             uint32_t dw = std::max(1u, (sp.aw * 3 + 1) / 2);
                             uint32_t dh = std::max(1u, (sp.ah * 3 + 1) / 2);
+                            const SpriteRect dest{dx, dy, dw, dh};
+                            native.Invalidate(dest);
                             const DecodedAtlas* pa = bestRef ? getPs4Atlas(bestRef->group, bestRef->atlas) : nullptr;
                             if (pa)
                             {
                                 CropRgba(pa->rgba.data(), pa->w, pa->h, bestRef->ax, bestRef->ay, bestRef->aw, bestRef->ah, pCrop);
-                                ResizePremulLanczos(pCrop.data(), bestRef->aw, bestRef->ah, dw, dh, pResized);
+                                const SpriteRect source{bestRef->ax, bestRef->ay, bestRef->aw, bestRef->ah};
+                                if (!native.Place(pa->bc3, pa->w, pa->h, source, dest, pCrop, pResized))
+                                    ResizePremulLanczos(pCrop.data(), source.w, source.h, dw, dh, pResized);
                                 BlitWithExtrusion(hdRgba.data(), hw, hh, pResized.data(), dw, dh, int(dx), int(dy));
                                 ++replaced;
                             }
@@ -549,8 +555,8 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
 
                     BleedTransparentRgb(hdRgba.data(), hw, hh, 8, 4);
 
-                    std::vector<uint8_t> bc3;
-                    EncodeBc3(hdRgba.data(), hw, hh, bc3);
+                    auto& bc3 = native.bytes;
+                    EncodeBc3(hdRgba.data(), hw, hh, bc3, native.Mask());
 
                     std::vector<uint32_t> chunkSizes;
                     std::vector<uint8_t> compressedChunks;

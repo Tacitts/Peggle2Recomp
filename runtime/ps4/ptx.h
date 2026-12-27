@@ -16,7 +16,10 @@ bool UntilePs4Bc3(const uint8_t* src, size_t srcLen, uint32_t w, uint32_t h, std
 void DecodeBc3(const uint8_t* blocks, uint32_t w, uint32_t h, std::vector<uint8_t>& outRgba);
 
 // Encode RGBA8 (w*h*4 bytes, w and h multiples of 4) to linear row-major BC3 blocks.
-void EncodeBc3(const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>& outBlocks);
+// Optional mask has one byte per block. Nonzero entries keep the corresponding
+// already populated 16 bytes in outBlocks, without another lossy encode.
+void EncodeBc3(const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>& outBlocks,
+               const uint8_t* keepBlocks = nullptr);
 
 // Premultiplied-alpha separable Lanczos-3 resize from (sw, sh) to (dw, dh).
 void ResizePremulLanczos(const uint8_t* srcRgba, uint32_t sw, uint32_t sh,
