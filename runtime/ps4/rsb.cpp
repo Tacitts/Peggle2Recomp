@@ -857,16 +857,21 @@ bool RsbWriter::Write(const std::filesystem::path& outPath, std::string& error) 
             }
         }
     }
-    std::fclose(out);
+    if (std::fclose(out) != 0) ok = false;
     if (!ok)
     {
         std::filesystem::remove(tmpPath, ec);
         error = "Write error while writing modded main.rsb.";
         return false;
     }
-    std::filesystem::remove(outPath, ec);
+    // Replace in one same-directory rename so failure leaves the old DLC intact.
     std::filesystem::rename(tmpPath, outPath, ec);
-    if (ec) { error = "Could not finalize output RSB file."; return false; }
+    if (ec)
+    {
+        error = "Could not finalize output RSB file: " + ec.message();
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
     return true;
 }
 

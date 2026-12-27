@@ -384,10 +384,8 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
     uint64_t curOff = dataStart;
     HdBuildStats stats{};
 
-    const unsigned hc = std::thread::hardware_concurrency();
-    const unsigned maxPolite = hc >= 4 ? std::min(hc - 2u, std::max(1u, (hc * 3u) / 4u))
-                                       : std::max(1u, hc > 1u ? hc - 1u : 1u);
-    const unsigned numThreads = std::max(1u, std::min<unsigned>(maxPolite, uint32_t(jobs.size())));
+    const auto limits = HdLimitsFor(std::thread::hardware_concurrency(), jobs.size(),
+                                    peggle2::plat::TotalPhysicalMemoryBytes());
 
     auto worker = [&]() {
         peggle2::plat::SetCurrentThreadBelowNormal();
@@ -400,7 +398,6 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
         std::vector<RawGroupEntry> rawGroupCache;
 
         struct DecodedEntry { DecodedAtlas da; uint64_t stamp = 0; };
-        constexpr size_t kMaxCacheBytes = 192u << 20;
         std::unordered_map<std::string, DecodedEntry> ps4Cache;
         size_t ps4CacheBytes = 0;
         uint64_t lruClock = 0;
@@ -447,7 +444,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
             }
 
             const size_t needed = da.Bytes();
-            while (ps4CacheBytes + needed > kMaxCacheBytes && !ps4Cache.empty())
+            while (ps4CacheBytes + needed > limits.cacheBytesPerWorker && !ps4Cache.empty())
             {
                 auto oldest = ps4Cache.begin();
                 for (auto it = ps4Cache.begin(); it != ps4Cache.end(); ++it)
@@ -612,7 +609,7 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
     };
 
     std::vector<std::thread> threads;
-    for (unsigned i = 0; i < numThreads; ++i) threads.emplace_back(worker);
+    for (unsigned i = 0; i < limits.workers; ++i) threads.emplace_back(worker);
     for (auto& t : threads) t.join();
 
     if (cancel && cancel->load(std::memory_order_relaxed))
@@ -650,16 +647,21 @@ bool BuildHdPack(const std::filesystem::path& x360RsbPath,
     bool ok = (peggle2::plat::Fseek64(out, 0, SEEK_SET) == 0) &&
               std::fwrite(hdr, sizeof(hdr), 1, out) == 1 &&
               std::fwrite(index.data(), sizeof(peggle2::hd::Entry), index.size(), out) == index.size();
-    std::fclose(out);
+    if (std::fclose(out) != 0) ok = false;
     if (!ok)
     {
         std::filesystem::remove(tmpPath, ec);
         error = "Write error creating peggle2_hd.pack.";
         return false;
     }
-    std::filesystem::remove(outPackPath, ec);
+    // Replace in one same-directory rename so failure leaves the old pack intact.
     std::filesystem::rename(tmpPath, outPackPath, ec);
-    if (ec) { error = "Could not move peggle2_hd.pack into place."; return false; }
+    if (ec)
+    {
+        error = "Could not move peggle2_hd.pack into place: " + ec.message();
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
     if (outStats) *outStats = stats;
     return true;
 }

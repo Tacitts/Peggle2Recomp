@@ -111,7 +111,7 @@ namespace
 static int ShowDialog(const std::string& title, const std::string& text, bool question);
 static constexpr char kDlcReinstallNotice[] =
     "Magical Masters update recommended (restores Jimmy's Trials music and level art). "
-    "Choose \"Reinstall DLC only...\" on the start screen and select your original PS4 package. "
+    "Reinstall from your original PS4 package on the start screen. "
     "Your saves and base game stay intact.";
 
 static void DrawDialogs();
@@ -999,6 +999,26 @@ namespace
         }
     }
 
+    void PickAndInstallPs4(int mode)
+    {
+        RunAsync([mode] {
+            std::filesystem::path file;
+            if (!PickPs4Package(g_hwnd, file)) return;
+            const auto gameDir = g_startGameDir.empty() ? PortDir() / "game" : g_startGameDir;
+            std::string summary, error;
+            if (InstallPs4ContentFrom(file, gameDir, mode, summary, error))
+            {
+                g_dlcIconsReload = true;
+                g_dlcAchDirty = true;
+                OverlayMessage("PS4 content installed", summary);
+            }
+            else
+            {
+                OverlayMessage("PS4 install failed", error);
+            }
+        });
+    }
+
     // Start screen: whether the game is installed, and installing it from the player's package.
     void InstallStatus()
     {
@@ -1021,7 +1041,9 @@ namespace
         else
         {
             const char* btnLabel = found ? "Reinstall from package..." : "Install from package...";
-            const char* hdLabel = (peggle2::hd::PackExists() || MagicalMastersInstalled(g_startGameDir))
+            const bool hasHd = peggle2::hd::PackExists();
+            const bool mismatch = found && hasHd && peggle2::hd::SourceMismatch();
+            const char* hdLabel = (hasHd || MagicalMastersInstalled(g_startGameDir))
                 ? "PS4 DLC & HD..." : "Install PS4 DLC & HD...";
             const char* scLabel = "Desktop shortcut";
             float padX = ImGui::GetStyle().FramePadding.x * 2.0f + 6.0f * g_fontScale;
@@ -1038,26 +1060,6 @@ namespace
             ImGui::BeginDisabled(g_busy.load());
             if (found)
             {
-                auto pickAndInstall = [](int mode) {
-                    RunAsync([mode] {
-                        std::filesystem::path file;
-                        if (PickPs4Package(g_hwnd, file))
-                        {
-                            std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
-                            std::string summary, error;
-                            if (InstallPs4ContentFrom(file, gameDir, mode, summary, error))
-                            {
-                                g_dlcIconsReload = true;
-                                g_dlcAchDirty = true;
-                                OverlayMessage("PS4 content installed", summary);
-                            }
-                            else
-                            {
-                                OverlayMessage("PS4 install failed", error);
-                            }
-                        }
-                    });
-                };
                 if (ImGui::Button(hdLabel, ImVec2(hdW, 0)))
                     ImGui::OpenPopup("ps4_install_mode");
                 if (ImGui::BeginPopup("ps4_install_mode"))
@@ -1065,7 +1067,6 @@ namespace
                     const bool hasDlc = MagicalMastersInstalled(g_startGameDir);
                     const bool dlcIncompat = MagicalMastersDlcIncompatible(g_startGameDir);
                     const bool dlcOld = MagicalMastersDlcNeedsUpdate(g_startGameDir);
-                    const bool hasHd  = peggle2::hd::PackExists();
                     const bool dlcOn  = GetSettings().magicalMastersDlc;
                     const bool hdOn   = GetSettings().hdTextures;
 
@@ -1084,7 +1085,10 @@ namespace
                             ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f), "Installed (disabled in Settings)");
                     };
                     statusLine("Magical Masters DLC:", hasDlc, dlcOn, dlcIncompat, dlcOld);
-                    statusLine("1080p HD Textures:  ", hasHd, hdOn, false, false);
+                    if (mismatch)
+                        ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.42f, 1.0f), "1080p HD Textures:  DLC mismatch (rebuild needed)");
+                    else
+                        statusLine("1080p HD Textures:  ", hasHd, hdOn, false, false);
                     ImGui::Separator();
 
                     const char* bothLbl = (hasDlc && hasHd)
@@ -1096,9 +1100,9 @@ namespace
                     const char* hdItemLbl = hasHd
                         ? "Reinstall 1080p HD textures only"
                         : "Install 1080p HD textures only (works on vanilla)";
-                    if (ImGui::MenuItem(bothLbl)) pickAndInstall(0);
-                    if (ImGui::MenuItem(dlcLbl)) pickAndInstall(1);
-                    if (ImGui::MenuItem(hdItemLbl)) pickAndInstall(2);
+                    if (ImGui::MenuItem(bothLbl)) PickAndInstallPs4(0);
+                    if (ImGui::MenuItem(dlcLbl)) PickAndInstallPs4(1);
+                    if (ImGui::MenuItem(hdItemLbl)) PickAndInstallPs4(2);
                     ImGui::EndPopup();
                 }
                 ImGui::SameLine();
@@ -1124,27 +1128,19 @@ namespace
                     : kDlcReinstallNotice);
                 ImGui::PopStyleColor();
                 ImGui::BeginDisabled(g_busy.load());
-                if (ImGui::SmallButton(incompat ? "Reinstall DLC now..." : "Reinstall DLC only..."))
-                {
-                    RunAsync([] {
-                        std::filesystem::path file;
-                        if (PickPs4Package(g_hwnd, file))
-                        {
-                            std::filesystem::path gameDir = g_startGameDir.empty() ? (PortDir() / "game") : g_startGameDir;
-                            std::string summary, error;
-                            if (InstallPs4ContentFrom(file, gameDir, 1, summary, error))
-                            {
-                                g_dlcIconsReload = true;
-                                g_dlcAchDirty = true;
-                                OverlayMessage("PS4 content installed", summary);
-                            }
-                            else
-                            {
-                                OverlayMessage("PS4 install failed", error);
-                            }
-                        }
-                    });
-                }
+                const char* reinstall = hasHd ? "Reinstall DLC + HD..." :
+                    (incompat ? "Reinstall DLC now..." : "Reinstall DLC only...");
+                if (ImGui::SmallButton(reinstall)) PickAndInstallPs4(hasHd ? 0 : 1);
+                ImGui::EndDisabled();
+            }
+            else if (mismatch)
+            {
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.78f, 0.42f, 1.0f));
+                ImGui::TextWrapped("HD textures do not match the current DLC installation. Rebuild them from your PS4 package.");
+                ImGui::PopStyleColor();
+                ImGui::BeginDisabled(g_busy.load());
+                if (ImGui::SmallButton("Rebuild HD textures...")) PickAndInstallPs4(2);
                 ImGui::EndDisabled();
             }
         }

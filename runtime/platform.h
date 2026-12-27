@@ -28,6 +28,7 @@
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <malloc/malloc.h>
+#include <sys/sysctl.h>
 #elif defined(__linux__)
 #include <malloc.h>
 #endif
@@ -38,6 +39,26 @@
 
 namespace peggle2::plat
 {
+    inline uint64_t TotalPhysicalMemoryBytes()
+    {
+#ifdef _WIN32
+        MEMORYSTATUSEX status{};
+        status.dwLength = sizeof(status);
+        return GlobalMemoryStatusEx(&status) ? status.ullTotalPhys : 0;
+#elif defined(__APPLE__)
+        uint64_t bytes = 0;
+        size_t size = sizeof(bytes);
+        return sysctlbyname("hw.memsize", &bytes, &size, nullptr, 0) == 0 && size == sizeof(bytes) ? bytes : 0;
+#elif defined(__linux__)
+        const long pages = sysconf(_SC_PHYS_PAGES);
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        if (pages <= 0 || pageSize <= 0 || uint64_t(pages) > UINT64_MAX / uint64_t(pageSize)) return 0;
+        return uint64_t(pages) * uint64_t(pageSize);
+#else
+        return 0;
+#endif
+    }
+
     inline uint64_t TickMs()
     {
 #ifdef _WIN32

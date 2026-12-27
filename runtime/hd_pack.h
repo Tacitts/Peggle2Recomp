@@ -69,4 +69,7 @@ void Reset();
 // True if peggle2_hd.pack currently exists on disk.
 bool PackExists();
 
+// Installed HD pack was built against a different DLC installation.
+bool SourceMismatch();
+
 } // namespace peggle2::hd

@@ -157,8 +157,7 @@ void EncodeBc3ColorBlock(const uint8_t rgba[16 * 4], uint8_t out[8])
 
     // Weight pixels by alpha so transparent or near-transparent texels cannot
     // distort endpoints for visible art. For fully transparent blocks that hold
-    // bled border RGB (alpha == 0), weight non-black pixels equally so GPU
-    // bilinear filtering across a block boundary keeps the bled edge color.
+    // bled border RGB (alpha == 0), black is also a valid edge color.
     float w[16];
     float wsum = 0.0f;
     float mr = 0.0f, mg = 0.0f, mb = 0.0f;
@@ -167,11 +166,7 @@ void EncodeBc3ColorBlock(const uint8_t rgba[16 * 4], uint8_t out[8])
     {
         const int r = rgba[i * 4 + 0], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
         const uint8_t a = rgba[i * 4 + 3];
-        float wi = 0.0f;
-        if (anyAlpha)
-            wi = float(a) * (1.0f / 255.0f);
-        else if (r | g | b)
-            wi = 1.0f;
+        const float wi = anyAlpha ? float(a) * (1.0f / 255.0f) : 1.0f;
         w[i] = wi;
         if (wi > 0.0f)
         {

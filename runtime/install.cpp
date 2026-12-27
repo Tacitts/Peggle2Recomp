@@ -13,6 +13,7 @@
 #include "hd_pack.h"
 #include "ps4/fpkg.h"
 #include "ps4/hd_builder.h"
+#include "ps4/hd_source.h"
 #include "ps4/dlc_builder.h"
 
 #include <atomic>
@@ -357,6 +358,7 @@ bool InstallGamePackageFrom(const std::filesystem::path& file, std::string& erro
         return false;
     }
     InvalidateMagicalMastersCache();
+    peggle2::hd::Reset();
     peggle2::plat::TrimHeap();
     Log("[install] installed %.1f MB into %s", g_done.load() / 1048576.0, out.string().c_str());
     return true;
@@ -526,6 +528,15 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
             if (vf) vf << kMagicalMastersDlcVersion << "\n";
         }
         InvalidateMagicalMastersCache();
+        // Record immediately, even if a following HD build fails or is cancelled.
+        ok = peggle2::ps4::RecordDlcBuild(modRsb, error);
+        peggle2::hd::Reset();
+        if (!ok)
+        {
+            if (extractedTemp) fs::remove(tempRsb, ec);
+            g_ps4Installing.store(false, std::memory_order_release);
+            return false;
+        }
     }
     const uint64_t tDlcDone = peggle2::plat::TickMs();
 
@@ -534,7 +545,8 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
     if (wantHd)
     {
         peggle2::hd::Reset();   // close any open handle to peggle2_hd.pack before replacing it on Windows
-        const fs::path& targetRsb = fs::is_regular_file(modRsb, ec) ? modRsb : x360Rsb;
+        const bool useDlc = fs::is_regular_file(modRsb, ec);
+        const fs::path& targetRsb = useDlc ? modRsb : x360Rsb;
         fs::path outPack = gameDir / "hd_textures" / "peggle2_hd.pack";
         const double baseF = wantDlc ? 0.55 : 0.30;
         const double spanF = 1.0 - baseF;
@@ -547,13 +559,14 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
                 SetPs4Status(f, buf);
             },
             &g_ps4Cancel, &hdStats, error);
+        if (ok) ok = peggle2::ps4::RecordHdSource(outPack, useDlc ? modRsb : fs::path{}, error);
+        peggle2::hd::Reset();
         if (!ok)
         {
             if (extractedTemp) fs::remove(tempRsb, ec);
             g_ps4Installing.store(false, std::memory_order_release);
             return false;
         }
-        peggle2::hd::Reset();
     }
 
     if (extractedTemp) fs::remove(tempRsb, ec);

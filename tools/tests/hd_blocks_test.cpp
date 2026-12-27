@@ -1,5 +1,6 @@
 // clang++ -std=c++20 -Iruntime tools/tests/hd_blocks_test.cpp runtime/ps4/ptx.cpp
 #include "ps4/hd_blocks.h"
+#include "ps4/hd_builder.h"
 #include "ps4/ptx.h"
 #include <cassert>
 #include <cmath>
@@ -9,6 +10,16 @@
 #include <vector>
 
 using namespace peggle2::ps4;
+
+static_assert(HdLimitsFor(12, 100, 0).workers == 9);
+static_assert(HdLimitsFor(12, 100, 1ull << 30).workers == 1);
+static_assert(HdLimitsFor(12, 100, 4ull << 30).workers == 2);
+static_assert(HdLimitsFor(12, 100, 8ull << 30).workers == 5);
+static_assert(HdLimitsFor(12, 100, 16ull << 30).workers == 9);
+static_assert(HdLimitsFor(12, 2, 16ull << 30).workers == 2);
+static_assert(HdLimitsFor(0, 100, 0).workers == 1);
+static_assert(HdLimitsFor(12, 100, 8ull << 30).cacheBytesPerWorker == (96u << 20));
+static_assert(HdLimitsFor(12, 100, (8ull << 30) + 1).cacheBytesPerWorker == (192u << 20));
 
 static void TestEncodeBc3Quality()
 {
@@ -98,6 +109,16 @@ static void TestEncodeBc3Quality()
         EncodeBc3(bledRgba.data(), 4, 4, bc3);
         DecodeBc3(bc3.data(), 4, 4, dec);
         assert(dec[0] <= 8 && std::abs(int(dec[1]) - 220) <= 6 && std::abs(int(dec[2]) - 220) <= 6);
+    }
+
+    // Black and red can both be intentional bleed colors in a transparent block.
+    {
+        std::vector<uint8_t> rgba(16 * 4, 0), bc3, dec;
+        for (int i = 0; i < 16; ++i)
+            if (i % 4 >= 2) rgba[i * 4] = 255;
+        EncodeBc3(rgba.data(), 4, 4, bc3);
+        DecodeBc3(bc3.data(), 4, 4, dec);
+        assert(dec == rgba);
     }
 }
 

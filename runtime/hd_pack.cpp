@@ -1,5 +1,6 @@
 // Peggle 2: HD atlas pack reader ('P2HD' v1 format, adapted from ChanseyIsTheBest/peggle2-nx, GPL-3.0).
 #include "hd_pack.h"
+#include "ps4/hd_source.h"
 #include "runtime.h"
 #include "settings.h"
 #include "xenos.h"
@@ -35,7 +36,8 @@ std::FILE* g_file = nullptr;
 bool g_tried = false;
 std::atomic<bool> g_openTried{ false };
 std::atomic<bool> g_packAvailable{ false };
-std::atomic<int> g_packExistsCache{ -1 };   // -1 = unknown, 0 = missing, 1 = present
+enum class PackStatus { Unknown, Missing, Installed, Mismatch };
+std::atomic<PackStatus> g_packStatus{ PackStatus::Unknown };
 uint32_t g_chunk = 0;
 std::vector<Entry> g_entries;
 std::vector<uint32_t> g_sizes;
@@ -104,7 +106,7 @@ std::filesystem::path FindPackPath()
         if (std::filesystem::is_regular_file(p, ec)) return p;
     }
     const std::filesystem::path candidates[] = {
-        g_gameDir / "hd_textures" / "peggle2_hd.pack",
+        (g_gameDir.empty() ? PortDir() / "game" : g_gameDir) / "hd_textures" / "peggle2_hd.pack",
         PortDir() / "hd_textures" / "peggle2_hd.pack",
         PortDir() / "peggle2_hd.pack",
     };
@@ -115,6 +117,21 @@ std::filesystem::path FindPackPath()
         if (std::filesystem::is_regular_file(p, ec)) return p;
     }
     return {};
+}
+
+// The launcher queries this every frame. Reset invalidates it after either build.
+PackStatus InstalledPackStatus()
+{
+    const auto cached = g_packStatus.load();
+    if (cached != PackStatus::Unknown) return cached;
+    std::lock_guard<std::mutex> lock(g_lock);
+    const auto pack = FindPackPath();
+    const auto game = g_gameDir.empty() ? PortDir() / "game" : g_gameDir;
+    const auto mod = game / "mods" / "magical_masters" / "main.rsb";
+    const auto status = pack.empty() ? PackStatus::Missing :
+        (peggle2::ps4::HdSourceMismatch(pack, mod) ? PackStatus::Mismatch : PackStatus::Installed);
+    g_packStatus.store(status);
+    return status;
 }
 
 void CloseLocked(const char* why)
@@ -246,11 +263,12 @@ uint64_t HashBytes(const uint8_t* data, size_t bytes)
 
 bool PackExists()
 {
-    int c = g_packExistsCache.load(std::memory_order_acquire);
-    if (c >= 0) return c != 0;
-    bool exists = !FindPackPath().empty();
-    g_packExistsCache.store(exists ? 1 : 0, std::memory_order_release);
-    return exists;
+    return InstalledPackStatus() != PackStatus::Missing;
+}
+
+bool SourceMismatch()
+{
+    return InstalledPackStatus() == PackStatus::Mismatch;
 }
 
 void Reset()
@@ -260,7 +278,7 @@ void Reset()
     CloseLocked(nullptr);
     g_tried = false;
     g_openTried.store(false, std::memory_order_release);
-    g_packExistsCache.store(-1, std::memory_order_release);
+    g_packStatus.store(PackStatus::Unknown);
     g_ramCache.clear();
     g_ramCacheBytes = 0;
 }

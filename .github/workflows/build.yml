@@ -12,12 +12,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Test update, save preservation, and HD texture blocks
+      - name: Test updates, saves, HD texture blocks and DLC matching
         run: |
           c++ -std=c++20 -Iruntime runtime/update_files.cpp tools/tests/update_files_test.cpp -o "$RUNNER_TEMP/update-tests"
           "$RUNNER_TEMP/update-tests"
-          c++ -std=c++20 -O2 -Iruntime runtime/ps4/ptx.cpp tools/tests/hd_blocks_test.cpp -o "$RUNNER_TEMP/hd-blocks-tests"
+          c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iruntime runtime/ps4/ptx.cpp tools/tests/hd_blocks_test.cpp -o "$RUNNER_TEMP/hd-blocks-tests"
           "$RUNNER_TEMP/hd-blocks-tests"
+          c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iruntime tools/tests/hd_source_test.cpp -o "$RUNNER_TEMP/hd-source-tests"
+          "$RUNNER_TEMP/hd-source-tests"
 
       - name: Clone third-party dependencies
         run: |
@@ -55,12 +57,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Test update, save preservation, and HD texture blocks
+      - name: Test updates, saves, HD texture blocks and DLC matching
         run: |
           c++ -std=c++20 -Iruntime runtime/update_files.cpp tools/tests/update_files_test.cpp -o "$RUNNER_TEMP/update-tests"
           "$RUNNER_TEMP/update-tests"
-          c++ -std=c++20 -O2 -Iruntime runtime/ps4/ptx.cpp tools/tests/hd_blocks_test.cpp -o "$RUNNER_TEMP/hd-blocks-tests"
+          c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iruntime runtime/ps4/ptx.cpp tools/tests/hd_blocks_test.cpp -o "$RUNNER_TEMP/hd-blocks-tests"
           "$RUNNER_TEMP/hd-blocks-tests"
+          c++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Iruntime tools/tests/hd_source_test.cpp -o "$RUNNER_TEMP/hd-source-tests"
+          "$RUNNER_TEMP/hd-source-tests"
 
       - name: Clone third-party dependencies
         run: |
