@@ -14,6 +14,25 @@ set(SIMDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/XenonRecomp/thirdparty/
 
 file(GLOB PPC_SOURCES ${PPC_DIR}/ppc_recomp.*.cpp ${PPC_DIR}/ppc_func_mapping.cpp)
 
+# "I'd Hit That" advertises 300 green pegs. Fix only the shot-complete
+# comparison in a build copy so regenerating the guest code keeps the fix.
+set(shot_source "${PPC_DIR}/ppc_recomp.9.cpp")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${shot_source}")
+file(READ "${shot_source}" shot_code)
+string(REPLACE
+    "// 821C6B24 cmplwi cr6,r11,1000\n\tctx.cr6.compare<uint32_t>(ctx.r11.u32, 1000, ctx.xer);"
+    "// 821C6B24 cmplwi cr6,r11,300\n\tctx.cr6.compare<uint32_t>(ctx.r11.u32, 300, ctx.xer);"
+    fixed_shot_code "${shot_code}")
+if(fixed_shot_code STREQUAL shot_code)
+    message(FATAL_ERROR "Check the green peg comparison at 821C6B24 after regeneration")
+endif()
+list(REMOVE_ITEM PPC_SOURCES "${shot_source}")
+set(fixed_source "${CMAKE_CURRENT_BINARY_DIR}/ppc_recomp.9.cpp")
+file(CONFIGURE OUTPUT "${fixed_source}" CONTENT "${fixed_shot_code}" @ONLY)
+list(APPEND PPC_SOURCES "${fixed_source}")
+unset(shot_code)
+unset(fixed_shot_code)
+
 set(PEGGLE2_CPU "sandybridge" CACHE STRING "CPU target for guest and runtime (x86_64 only)")
 set_property(CACHE PEGGLE2_CPU PROPERTY STRINGS sandybridge haswell native)
 option(PEGGLE2_PGO_GENERATE "Collect LLVM profile counters" OFF)
