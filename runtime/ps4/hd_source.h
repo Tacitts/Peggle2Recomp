@@ -22,11 +22,23 @@ inline std::string ReadStamp(const std::filesystem::path& file)
 
 inline bool WriteStamp(const std::filesystem::path& file, const std::string& stamp, std::string& error)
 {
-    std::ofstream out(file, std::ios::trunc);
-    out << stamp << '\n';
-    out.close();
-    if (out) return true;
-    error = "Content was built but the installer could not write " + file.filename().string() + ".";
+    // Never truncate the installed stamp on a short write or a full disk.
+    auto tmp = file;
+    tmp += ".tmp";
+    std::ofstream out(tmp, std::ios::trunc);
+    std::error_code ec;
+    if (out)
+    {
+        out << stamp << '\n';
+        out.close();
+        if (out)
+        {
+            std::filesystem::rename(tmp, file, ec);
+            if (!ec) return true;
+        }
+        std::filesystem::remove(tmp, ec);
+    }
+    error = "The installer could not update " + file.filename().string() + ". Check free space and write permissions.";
     return false;
 }
 
@@ -38,6 +50,29 @@ inline bool RecordDlcBuild(const std::filesystem::path& modRsb, std::string& err
     auto stamp = "dlc-" + std::to_string(id);
     if (stamp == ReadStamp(file)) stamp += "-new"; // Coarse or adjusted system clock.
     return WriteStamp(file, stamp, error);
+}
+
+// Publish the new identity before swapping in the RSB. A crash between the
+// two renames can request an extra HD rebuild, never validate a stale pack.
+inline bool CommitDlcBuild(const std::filesystem::path& staged, const std::filesystem::path& modRsb,
+                           std::string& error)
+{
+    namespace fs = std::filesystem;
+    const auto file = modRsb.parent_path() / "dlc_stamp.txt";
+    const auto previous = ReadStamp(file);
+    std::error_code ec;
+    if (RecordDlcBuild(modRsb, error))
+    {
+        fs::rename(staged, modRsb, ec);
+        if (!ec) return true;
+        error = "Could not install main.rsb: " + ec.message();
+        // The old RSB is still installed. Restore its stamp when possible.
+        std::string ignored;
+        if (!previous.empty()) WriteStamp(file, previous, ignored);
+        else fs::remove(file, ec);
+    }
+    fs::remove(staged, ec);
+    return false;
 }
 
 inline bool RecordHdSource(const std::filesystem::path& pack, const std::filesystem::path& modRsb,

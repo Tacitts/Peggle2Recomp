@@ -134,117 +134,45 @@ void EncodeBc3AlphaBlock(const uint8_t alpha[16], uint8_t out[8])
     for (int i = 0; i < 6; ++i) out[2 + i] = uint8_t((bestBits >> (8 * i)) & 0xFFu);
 }
 
-void EncodeBc3ColorBlock(const uint8_t rgba[16 * 4], uint8_t out[8])
+inline uint16_t PackPixel565(uint32_t p)
 {
-    int minR = 255, minG = 255, minB = 255;
-    int maxR = 0, maxG = 0, maxB = 0;
-    bool anySolid = false;
-    bool anyAlpha = false;
-    bool anyRgb = false;
-    for (int i = 0; i < 16; ++i)
-    {
-        const uint8_t a = rgba[i * 4 + 3];
-        if (a >= 8) anySolid = true;
-        if (a > 0) anyAlpha = true;
-        if (rgba[i * 4 + 0] | rgba[i * 4 + 1] | rgba[i * 4 + 2]) anyRgb = true;
-    }
-    if (!anyAlpha && !anyRgb)
-    {
-        // Fully transparent black 4x4 block — emit constant zero color block in O(1).
-        std::memset(out, 0, 8);
-        return;
-    }
+    return Pack565(p & 255, (p >> 8) & 255, (p >> 16) & 255);
+}
 
-    // Weight pixels by alpha so transparent or near-transparent texels cannot
-    // distort endpoints for visible art. For fully transparent blocks that hold
-    // bled border RGB (alpha == 0), black is also a valid edge color.
-    float w[16];
-    float wsum = 0.0f;
-    float mr = 0.0f, mg = 0.0f, mb = 0.0f;
-    const uint8_t seedAlpha = anySolid ? 8 : 1;
-    for (int i = 0; i < 16; ++i)
+void EncodeBc3ColorBlock(const uint32_t (&pixels)[16], uint8_t out[8])
+{
+    // RGBA bytes are packed as 0xAABBGGRR on our little-endian targets.
+    // Ignore near-transparent outliers when choosing endpoints. When a whole
+    // block is transparent, preserve its border colors (including black).
+    uint32_t alphaBits = 0;
+    for (auto p : pixels) alphaBits |= p >> 24;
+    const uint32_t cutoff = (alphaBits >= 8 ? 8u : alphaBits ? 1u : 0u) << 24;
+
+    // Put each channel in the high byte as a sort key, keeping the complete
+    // RGB value below it. The widest channel gives two real colors as seeds
+    // without a per-block covariance matrix or power iteration.
+    uint32_t loR = ~0u, loG = ~0u, loB = ~0u, hiR = 0, hiG = 0, hiB = 0;
+    for (auto p : pixels)
     {
-        const int r = rgba[i * 4 + 0], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
-        const uint8_t a = rgba[i * 4 + 3];
-        const float wi = anyAlpha ? float(a) * (1.0f / 255.0f) : 1.0f;
-        w[i] = wi;
-        if (wi > 0.0f)
-        {
-            wsum += wi;
-            mr += wi * float(r);
-            mg += wi * float(g);
-            mb += wi * float(b);
-            if (!anyAlpha || a >= seedAlpha)
-            {
-                if (r < minR) minR = r;
-                if (r > maxR) maxR = r;
-                if (g < minG) minG = g;
-                if (g > maxG) maxG = g;
-                if (b < minB) minB = b;
-                if (b > maxB) maxB = b;
-            }
-        }
+        const uint32_t rgb = p & 0xffffff;
+        const uint32_t r = rgb | (p << 24);
+        const uint32_t g = rgb | ((p & 0xff00) << 16);
+        const uint32_t b = rgb | ((p & 0xff0000) << 8);
+        loR = std::min(loR, p < cutoff ? ~0u : r);
+        hiR = std::max(hiR, p < cutoff ? 0u : r);
+        loG = std::min(loG, p < cutoff ? ~0u : g);
+        hiG = std::max(hiG, p < cutoff ? 0u : g);
+        loB = std::min(loB, p < cutoff ? ~0u : b);
+        hiB = std::max(hiB, p < cutoff ? 0u : b);
     }
-
-    // Fast path for flat blocks (vast majority of cartoon fills & bleed halos).
-    if (minR == maxR && minG == maxG && minB == maxB)
-    {
-        uint16_t c = Pack565(minR, minG, minB);
-        out[0] = uint8_t(c & 0xFF); out[1] = uint8_t(c >> 8);
-        out[2] = uint8_t(c & 0xFF); out[3] = uint8_t(c >> 8);
-        out[4] = out[5] = out[6] = out[7] = 0;
-        return;
-    }
-
-    const float invW = 1.0f / wsum;
-    mr *= invW; mg *= invW; mb *= invW;
-
-    // Alpha-weighted 3x3 covariance matrix and power iteration for principal axis.
-    float crr = 0.0f, crg = 0.0f, crb = 0.0f, cgg = 0.0f, cgb = 0.0f, cbb = 0.0f;
-    for (int i = 0; i < 16; ++i)
-    {
-        const float wi = w[i];
-        if (wi == 0.0f) continue;
-        const float dr = float(rgba[i * 4 + 0]) - mr;
-        const float dg = float(rgba[i * 4 + 1]) - mg;
-        const float db = float(rgba[i * 4 + 2]) - mb;
-        crr += wi * dr * dr;
-        crg += wi * dr * dg;
-        crb += wi * dr * db;
-        cgg += wi * dg * dg;
-        cgb += wi * dg * db;
-        cbb += wi * db * db;
-    }
-
-    float ax = 1.0f, ay = 0.0f, az = 0.0f;
-    float bestVar = crr;
-    if (cgg > bestVar) { bestVar = cgg; ax = 0.0f; ay = 1.0f; az = 0.0f; }
-    if (cbb > bestVar) { ax = 0.0f; ay = 0.0f; az = 1.0f; }
-    for (int it = 0; it < 6; ++it)
-    {
-        const float nx = crr * ax + crg * ay + crb * az;
-        const float ny = crg * ax + cgg * ay + cgb * az;
-        const float nz = crb * ax + cgb * ay + cbb * az;
-        const float len2 = nx * nx + ny * ny + nz * nz;
-        if (len2 < 1e-10f) break;
-        const float invLen = 1.0f / std::sqrt(len2);
-        ax = nx * invLen; ay = ny * invLen; az = nz * invLen;
-    }
-
-    float minP = 1e30f, maxP = -1e30f;
-    int minI = 0, maxI = 0;
-    for (int i = 0; i < 16; ++i)
-    {
-        if (anyAlpha ? (rgba[i * 4 + 3] < seedAlpha) : (w[i] == 0.0f)) continue;
-        const float p = (float(rgba[i * 4 + 0]) - mr) * ax
-                      + (float(rgba[i * 4 + 1]) - mg) * ay
-                      + (float(rgba[i * 4 + 2]) - mb) * az;
-        if (p < minP) { minP = p; minI = i; }
-        if (p > maxP) { maxP = p; maxI = i; }
-    }
-
-    auto evalPair = [&](uint16_t c0, uint16_t c1, uint32_t& outMask) -> float {
-        if (c0 < c1) std::swap(c0, c1);
+    auto span = [](uint32_t lo, uint32_t hi) { return (hi >> 24) - (lo >> 24); };
+    uint32_t lo = loR, hi = hiR;
+    if (span(loG, hiG) > span(lo, hi)) { lo = loG; hi = hiG; }
+    if (span(loB, hiB) > span(lo, hi)) { lo = loB; hi = hiB; }
+    uint16_t bestC0 = PackPixel565(hi), bestC1 = PackPixel565(lo);
+    if (bestC0 < bestC1) std::swap(bestC0, bestC1);
+    uint32_t bestMask = 0;
+    auto evalPair = [&](uint16_t c0, uint16_t c1, uint32_t& outMask) -> int {
         uint8_t pr[4], pg[4], pb[4];
         Unpack565(c0, pr[0], pg[0], pb[0]);
         Unpack565(c1, pr[1], pg[1], pb[1]);
@@ -256,10 +184,12 @@ void EncodeBc3ColorBlock(const uint8_t rgba[16 * 4], uint8_t out[8])
         pb[3] = uint8_t((pb[0] + 2 * pb[1]) / 3);
 
         uint32_t mask = 0;
-        float err = 0.0f;
+        // At most 16 * 3 * 255^3, within signed 32 bits.
+        int err = 0;
         for (int i = 0; i < 16; ++i)
         {
-            const int r = rgba[i * 4 + 0], g = rgba[i * 4 + 1], b = rgba[i * 4 + 2];
+            const uint32_t p = pixels[i];
+            const int r = p & 255, g = (p >> 8) & 255, b = (p >> 16) & 255;
             int dr0 = r - pr[0], dg0 = g - pg[0], db0 = b - pb[0];
             int d0 = dr0 * dr0 + dg0 * dg0 + db0 * db0;
             int dr1 = r - pr[1], dg1 = g - pg[1], db1 = b - pb[1];
@@ -274,64 +204,48 @@ void EncodeBc3ColorBlock(const uint8_t rgba[16 * 4], uint8_t out[8])
             if (d2 < bestD) { bestD = d2; bestIdx = 2; }
             if (d3 < bestD) { bestD = d3; bestIdx = 3; }
             mask |= uint32_t(bestIdx) << (2 * i);
-            err += w[i] * float(bestD);
+            err += (alphaBits ? int(p >> 24) : 1) * bestD;
         }
         outMask = mask;
         return err;
     };
 
-    uint16_t bestC0 = Pack565(rgba[maxI * 4 + 0], rgba[maxI * 4 + 1], rgba[maxI * 4 + 2]);
-    uint16_t bestC1 = Pack565(rgba[minI * 4 + 0], rgba[minI * 4 + 1], rgba[minI * 4 + 2]);
-    if (bestC0 < bestC1) std::swap(bestC0, bestC1);
-    uint32_t bestMask = 0;
-    float bestErr = evalPair(bestC0, bestC1, bestMask);
-
-    // Two-pass alpha-weighted least-squares endpoint refinement (monotonic: only accept lower error).
-    static constexpr float kA[4] = { 1.0f, 0.0f, 2.0f / 3.0f, 1.0f / 3.0f };
-    static constexpr float kB[4] = { 0.0f, 1.0f, 1.0f / 3.0f, 2.0f / 3.0f };
-    for (int pass = 0; pass < 2 && bestErr > 0.0f; ++pass)
+    // Alpha-weighted least squares. Scale interpolation weights by three
+    // so all per-pixel sums are integer reductions the compiler can vectorize.
+    int bestErr = bestC0 == bestC1 ? 0 : evalPair(bestC0, bestC1, bestMask);
+    for (int pass = 0; pass < 2 && bestErr > 0; ++pass)
     {
-        float aa = 0.0f, bb = 0.0f, ab = 0.0f;
-        float ar = 0.0f, ag = 0.0f, ab_ = 0.0f;
-        float br = 0.0f, bg = 0.0f, bb_ = 0.0f;
+        int aa = 0, ab = 0, bb = 0;
+        int ar = 0, ag = 0, aBlue = 0, br = 0, bg = 0, bBlue = 0;
         for (int i = 0; i < 16; ++i)
         {
-            const float wi = w[i];
-            if (wi == 0.0f) continue;
-            const uint32_t idx = (bestMask >> (2 * i)) & 3u;
-            const float a = kA[idx], bv = kB[idx];
-            const float r = float(rgba[i * 4 + 0]);
-            const float g = float(rgba[i * 4 + 1]);
-            const float b = float(rgba[i * 4 + 2]);
-            aa += wi * a * a;
-            bb += wi * bv * bv;
-            ab += wi * a * bv;
-            ar += wi * a * r; ag += wi * a * g; ab_ += wi * a * b;
-            br += wi * bv * r; bg += wi * bv * g; bb_ += wi * bv * b;
+            const uint32_t p = pixels[i];
+            const int r = p & 255, g = (p >> 8) & 255, b = (p >> 16) & 255;
+            const int weight = alphaBits ? int(p >> 24) : 1;
+            const int index = (bestMask >> (2 * i)) & 3;
+            // BC3 indices 0, 1, 2, 3 use 0, 3, 1, 2 thirds of endpoint B.
+            const int v = (index & 1) ? 3 - (index >> 1) : (index >> 1);
+            const int u = 3 - v;
+            const int wu = weight * u, wv = weight * v;
+            aa += wu * u; ab += wu * v; bb += wv * v;
+            ar += wu * r; ag += wu * g; aBlue += wu * b;
+            br += wv * r; bg += wv * g; bBlue += wv * b;
         }
-        const float det = aa * bb - ab * ab;
-        if (det <= 1e-5f) break;
-        const float invDet = 1.0f / det;
-        uint16_t nc0 = Pack565(int((bb * ar - ab * br) * invDet + 0.5f),
-                               int((bb * ag - ab * bg) * invDet + 0.5f),
-                               int((bb * ab_ - ab * bb_) * invDet + 0.5f));
-        uint16_t nc1 = Pack565(int((aa * br - ab * ar) * invDet + 0.5f),
-                               int((aa * bg - ab * ag) * invDet + 0.5f),
-                               int((aa * bb_ - ab * ab_) * invDet + 0.5f));
-        if (nc0 < nc1) std::swap(nc0, nc1);
-        if (nc0 == bestC0 && nc1 == bestC1) break;
-        uint32_t nmask = 0;
-        const float nerr = evalPair(nc0, nc1, nmask);
-        if (nerr < bestErr)
-        {
-            bestC0 = nc0; bestC1 = nc1; bestMask = nmask; bestErr = nerr;
-        }
-        else
-        {
-            break;
-        }
+        const float det = float(aa) * bb - float(ab) * ab;
+        if (det <= 0) break;
+        const float scale = 3.0f / det;
+        auto solve = [=](int diagonal, int x, int y) {
+            return int((float(diagonal) * x - float(ab) * y) * scale + 0.5f);
+        };
+        auto c0 = Pack565(solve(bb, ar, br), solve(bb, ag, bg), solve(bb, aBlue, bBlue));
+        auto c1 = Pack565(solve(aa, br, ar), solve(aa, bg, ag), solve(aa, bBlue, aBlue));
+        if (c0 < c1) std::swap(c0, c1);
+        if (c0 == bestC0 && c1 == bestC1) break;
+        uint32_t mask;
+        const int err = evalPair(c0, c1, mask);
+        if (err >= bestErr) break;
+        bestC0 = c0; bestC1 = c1; bestMask = mask; bestErr = err;
     }
-
     if (bestC0 == bestC1) bestMask = 0;
     out[0] = uint8_t(bestC0 & 0xFF); out[1] = uint8_t(bestC0 >> 8);
     out[2] = uint8_t(bestC1 & 0xFF); out[3] = uint8_t(bestC1 >> 8);
@@ -454,24 +368,26 @@ void EncodeBc3(const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>
         for (uint32_t bx = 0; bx < bw; ++bx)
         {
             if (keepBlocks && keepBlocks[size_t(by) * bw + bx]) continue;
-            uint8_t blkRgba[16 * 4];
-            uint8_t blkA[16];
+            uint32_t pixels[16];
             for (int py = 0; py < 4; ++py)
-            {
-                const uint8_t* row = rgba + (size_t(by * 4 + py) * w + bx * 4) * 4;
-                for (int px = 0; px < 4; ++px)
-                {
-                    int k = py * 4 + px;
-                    blkRgba[k * 4 + 0] = row[px * 4 + 0];
-                    blkRgba[k * 4 + 1] = row[px * 4 + 1];
-                    blkRgba[k * 4 + 2] = row[px * 4 + 2];
-                    blkRgba[k * 4 + 3] = row[px * 4 + 3];
-                    blkA[k] = row[px * 4 + 3];
-                }
-            }
+                std::memcpy(pixels + py * 4, rgba + (size_t(by * 4 + py) * w + bx * 4) * 4, 16);
             uint8_t* dst = outBlocks.data() + (size_t(by) * bw + bx) * 16;
+            // Most atlas backgrounds are flat. Skip both encoders in that case.
+            uint32_t diff = 0;
+            for (auto p : pixels) diff |= p ^ pixels[0];
+            if (!diff)
+            {
+                const uint16_t c = PackPixel565(pixels[0]);
+                std::memset(dst, 0, 16);
+                dst[0] = dst[1] = uint8_t(pixels[0] >> 24);
+                dst[8] = dst[10] = uint8_t(c);
+                dst[9] = dst[11] = uint8_t(c >> 8);
+                continue;
+            }
+            uint8_t blkA[16];
+            for (int i = 0; i < 16; ++i) blkA[i] = uint8_t(pixels[i] >> 24);
             EncodeBc3AlphaBlock(blkA, dst);
-            EncodeBc3ColorBlock(blkRgba, dst + 8);
+            EncodeBc3ColorBlock(pixels, dst + 8);
         }
     }
 }

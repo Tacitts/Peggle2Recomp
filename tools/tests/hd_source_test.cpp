@@ -3,6 +3,9 @@
 
 #include <cassert>
 #include <cstdio>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace peggle2::ps4;
@@ -31,8 +34,38 @@ int main()
     assert(!ReadStamp(dlcStamp).empty() && ReadStamp(dlcStamp) == ReadStamp(hdStamp));
     assert(!HdSourceMismatch(pack, mod));
 
-    // DLC-only rebuild or cancellation between the two builds.
-    assert(RecordDlcBuild(mod, error));
+    // A failed metadata write must leave the original DLC and its matching HD
+    // pack installed, even if the replacement RSB has already been built.
+    const auto staged = mod.parent_path() / "main.rsb.staged";
+    const auto stampTmp = mod.parent_path() / "dlc_stamp.txt.tmp";
+    const auto original = ReadStamp(dlcStamp);
+    std::ofstream(staged) << "replacement";
+    fs::create_directory(stampTmp);
+    assert(!CommitDlcBuild(staged, mod, error) && !error.empty());
+    assert(!fs::exists(staged) && ReadStamp(mod) == "legacy");
+    assert(ReadStamp(dlcStamp) == original && !HdSourceMismatch(pack, mod));
+    fs::remove(stampTmp);
+#ifdef _WIN32
+    // Windows rejects a rename over a read-only stamp, even with a writable directory.
+    assert(SetFileAttributesW(dlcStamp.c_str(), FILE_ATTRIBUTE_READONLY));
+    std::ofstream(staged) << "replacement";
+    assert(!CommitDlcBuild(staged, mod, error));
+    assert(SetFileAttributesW(dlcStamp.c_str(), FILE_ATTRIBUTE_NORMAL));
+    assert(!fs::exists(stampTmp) && !fs::exists(staged));
+    assert(ReadStamp(mod) == "legacy" && ReadStamp(dlcStamp) == original);
+    assert(!HdSourceMismatch(pack, mod));
+#endif
+
+    // A missing staged file forces the final rename to fail after stamping.
+    assert(!CommitDlcBuild(staged, mod, error));
+    assert(ReadStamp(dlcStamp) == original && ReadStamp(mod) == "legacy");
+    assert(!HdSourceMismatch(pack, mod));
+
+    // Successful retry, followed by cancellation before the HD rebuild.
+    std::ofstream(staged) << "replacement";
+    assert(CommitDlcBuild(staged, mod, error));
+    assert(ReadStamp(mod) == "replacement" && !fs::exists(staged));
+    assert(ReadStamp(dlcStamp) != original);
     assert(HdSourceMismatch(pack, mod));
     fs::remove(hdStamp);
     assert(HdSourceMismatch(pack, mod));

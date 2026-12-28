@@ -510,13 +510,17 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
     {
         const double baseF = wantHd ? 0.20 : 0.30;
         const double spanF = wantHd ? 0.35 : 0.70;
+        auto staged = modRsb;
+        staged += ".staged";
         bool ok = peggle2::ps4::BuildMagicalMastersMod(
-            x360Rsb, ps4Rsb, modRsb,
+            x360Rsb, ps4Rsb, staged,
             [baseF, spanF](uint32_t step, uint32_t total, const std::string& msg) {
                 double f = baseF + spanF * (total ? double(step) / double(total) : 1.0);
                 SetPs4Status(f, msg);
             },
             &g_ps4Cancel, &dlcStats, error);
+        if (ok) ok = peggle2::ps4::CommitDlcBuild(staged, modRsb, error);
+        peggle2::hd::Reset();
         if (!ok)
         {
             if (extractedTemp) fs::remove(tempRsb, ec);
@@ -528,15 +532,6 @@ bool InstallPs4ContentFrom(const std::filesystem::path& ps4Input, const std::fil
             if (vf) vf << kMagicalMastersDlcVersion << "\n";
         }
         InvalidateMagicalMastersCache();
-        // Record immediately, even if a following HD build fails or is cancelled.
-        ok = peggle2::ps4::RecordDlcBuild(modRsb, error);
-        peggle2::hd::Reset();
-        if (!ok)
-        {
-            if (extractedTemp) fs::remove(tempRsb, ec);
-            g_ps4Installing.store(false, std::memory_order_release);
-            return false;
-        }
     }
     const uint64_t tDlcDone = peggle2::plat::TickMs();
 

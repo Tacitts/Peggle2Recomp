@@ -23,6 +23,38 @@ static_assert(HdLimitsFor(12, 100, (8ull << 30) + 1).cacheBytesPerWorker == (192
 
 static void TestEncodeBc3Quality()
 {
+    // Flat blocks bypass both fits. Keep their alpha and all RGB channels,
+    // including the color under a completely transparent border.
+    for (int a : {0, 1, 7, 8, 128, 255})
+    {
+        std::vector<uint8_t> rgba(16 * 4), bc3(16, 255), dec;
+        for (int i = 0; i < 16; ++i)
+        {
+            rgba[4 * i] = 33;
+            rgba[4 * i + 1] = 178;
+            rgba[4 * i + 2] = 247;
+            rgba[4 * i + 3] = uint8_t(a);
+        }
+        EncodeBc3(rgba.data(), 4, 4, bc3);
+        DecodeBc3(bc3.data(), 4, 4, dec);
+        assert(dec == rgba);
+    }
+
+    // Each channel can supply the widest range. All four palette entries
+    // must be selected correctly, including for non-opaque blocks.
+    for (int channel = 0; channel < 3; ++channel)
+    {
+        std::vector<uint8_t> rgba(16 * 4), bc3, dec;
+        for (int i = 0; i < 16; ++i)
+        {
+            rgba[4 * i + channel] = uint8_t((i % 4) * 85);
+            rgba[4 * i + 3] = 128;
+        }
+        EncodeBc3(rgba.data(), 4, 4, bc3);
+        DecodeBc3(bc3.data(), 4, 4, dec);
+        assert(dec == rgba);
+    }
+
     // 1. Red (255,0,0) vs Cyan (0,255,255) — exercises the (+,-,-) RGB diagonal
     //    that the old if/else-if covariance code could never represent.
     {
