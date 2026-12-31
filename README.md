@@ -91,7 +91,6 @@ tools.
 
 - **[Tacitts](https://github.com/Tacitts):** project lead, testing and releases
 - **[qurao](https://github.com/qurao):** native mouse support, skip-intro, and Dear ImGui in-game settings overlay
-- **Claude (Anthropic):** co-developer of the runtime, renderer, audio and launcher
 - **PopCap Games:** made Peggle 2
 
 Built on the work of:
@@ -120,3 +119,7 @@ Third-party license notices are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_
 
 Peggle is a trademark of PopCap Games / Electronic Arts. This project isn't affiliated with or
 endorsed by them.
+
+## AI disclosure
+
+This project was built with the help of AI coding tools.
