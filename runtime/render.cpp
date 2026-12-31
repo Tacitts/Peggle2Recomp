@@ -507,6 +507,7 @@ namespace
                          g_windowedRect.bottom - g_windowedRect.top, flags);
         }
         g_fullscreen = !g_fullscreen;
+        GetSettings().fullscreen = g_fullscreen;
         if (!GetSettings().mouseAim) ShowCursor(g_fullscreen ? FALSE : TRUE);   // the pointer aims: keep it
         Log("[render] %s", g_fullscreen ? "fullscreen" : "windowed");
     }
@@ -802,7 +803,7 @@ namespace
             if (vk == VK_LSHIFT || vk == VK_RSHIFT) vk = VK_SHIFT;
             if (vk == VK_LCONTROL || vk == VK_RCONTROL) vk = VK_CONTROL;
             if (vk == VK_LMENU || vk == VK_RMENU) vk = VK_MENU;
-            const Settings& set = GetSettings();
+            Settings& set = GetSettings();
             // Window controls (not passed to the game): Fullscreen shortcut or Alt+Enter.
             if ((set.shortcuts[kShortcutFullscreen] && vk == set.shortcuts[kShortcutFullscreen]) ||
                 (wp == VK_RETURN && (lp & (1 << 29))))
@@ -812,12 +813,12 @@ namespace
             }
             if (set.shortcuts[kShortcutFpsCounter] && vk == set.shortcuts[kShortcutFpsCounter])
             {
-                if (!(lp & (1 << 30))) g_showFps = !g_showFps.load();
+                if (!(lp & (1 << 30))) { bool v = !g_showFps.load(); g_showFps = v; set.fpsCounter = v; }
                 return 0;
             }
             if (set.shortcuts[kShortcutPerfOverlay] && vk == set.shortcuts[kShortcutPerfOverlay])
             {
-                if (!(lp & (1 << 30))) g_showPerf = !g_showPerf.load();
+                if (!(lp & (1 << 30))) { bool v = !g_showPerf.load(); g_showPerf = v; set.perfOverlay = v; }
                 return 0;
             }
             if (set.shortcuts[kShortcutSettings] && vk == set.shortcuts[kShortcutSettings])
