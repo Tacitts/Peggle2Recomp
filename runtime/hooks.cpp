@@ -732,3 +732,65 @@ PPC_FUNC(sub_82234758)
     }
     __imp__sub_82234758(ctx, base);
 }
+
+// ---- Menu transition background smear fix ---------------------------------------------------
+// FadeTransition::Start (0x82222450, vtable 0x820DB63C) immediately calls
+// MenuBackground::SetState(newScene->UsesBackground()) (0x821FA9E8). When leaving a menu scene
+// for LoadingScene (UsesBackground() == 0), that clears the looping 'idle' state (frames 88..387,
+// 5.0 s at 60 fps) of main_menu_background.pam before oldScene has finished sliding out (State 1)
+// and fading to black (State 2). If 'idle' reaches frame 387 during those ~55 frames, AnimState
+// switches to frame 0 ('stop', 0 active sprites) and MenuBackground stops drawing; because menu
+// frames never clear EDRAM color, the sliding UI leaves stacked ghost trails over the frozen
+// background. Deferring SetState(0) until FadeTransition enters State 3 (screen fully faded out)
+// keeps 'idle' looping until MenuBackground is no longer drawn.
+static thread_local bool g_inFadeTransitionStart = false;
+static uint32_t g_deferredMenuBgStop = 0;
+
+PPC_FUNC_IMPL(__imp__sub_821FA9E8);   // MenuBackground::SetState(bg, state)
+PPC_FUNC_IMPL(__imp__sub_82222450);   // FadeTransition / SharedBgTransition::Start
+PPC_FUNC_IMPL(__imp__sub_82222088);   // FadeTransition::Update
+
+PPC_FUNC(sub_82222450)
+{
+    const uint32_t trans = ctx.r3.u32;
+    const bool isFade = (trans >= 0x10000u && Load32(trans) == 0x820DB63Cu);
+    const bool prev = g_inFadeTransitionStart;
+    g_inFadeTransitionStart = isFade;
+    __imp__sub_82222450(ctx, base);
+    g_inFadeTransitionStart = prev;
+}
+
+PPC_FUNC(sub_821FA9E8)
+{
+    const uint32_t bg = ctx.r3.u32;
+    const uint32_t newState = ctx.r4.u32;
+    if (g_inFadeTransitionStart && newState == 0u && bg >= 0x10000u && Load32(bg + 288) != 0u)
+    {
+        g_deferredMenuBgStop = bg;
+        return;
+    }
+    if (newState != 0u && bg == g_deferredMenuBgStop)
+        g_deferredMenuBgStop = 0;
+    __imp__sub_821FA9E8(ctx, base);
+}
+
+PPC_FUNC(sub_82222088)
+{
+    const uint32_t trans = ctx.r3.u32;
+    const uint32_t prevState = (trans >= 0x10000u) ? Load32(trans + 4) : 0u;
+    __imp__sub_82222088(ctx, base);
+    if (g_deferredMenuBgStop != 0u && trans >= 0x10000u)
+    {
+        const uint32_t newState = Load32(trans + 4);
+        if (prevState <= 2u && newState >= 3u)
+        {
+            const uint32_t bg = g_deferredMenuBgStop;
+            g_deferredMenuBgStop = 0;
+            PPCContext c = ctx;
+            c.r1.u32 = ctx.r1.u32 - 0x100u;
+            c.r3.u64 = bg;
+            c.r4.u64 = 0;
+            __imp__sub_821FA9E8(c, base);
+        }
+    }
+}
